@@ -7,7 +7,7 @@ import pytest
 import torch
 
 import nnsight
-from nnsight.modeling.vllm.store import Store, export, read
+from nnsight.modeling.vllm.store import Store, export, read, records
 
 
 def test_tensors_come_back_as_written_after_the_ring_wraps(tmp_path):
@@ -18,6 +18,18 @@ def test_tensors_come_back_as_written_after_the_ring_wraps(tmp_path):
     store.flush()
     for tensor, record in zip(tensors, where):
         assert torch.equal(read(record), tensor)
+    assert records(store.path) == where
+
+
+def test_the_bytes_between_tensors_are_zero(tmp_path):
+    store = Store(str(tmp_path), capacity=4096)
+    first = store.put(torch.full((1000,), 7, dtype=torch.uint8))
+    second = store.put(torch.full((10,), 9, dtype=torch.uint8))
+    store.flush()
+    with open(store.path, "rb") as file:
+        data = file.read()
+    assert second["offset"] == 4096 and data[4096:4106] == bytes([9]) * 10
+    assert not any(data[4106:])
 
 
 def test_a_full_ring_holds_the_caller_until_the_writer_drains(tmp_path, monkeypatch):

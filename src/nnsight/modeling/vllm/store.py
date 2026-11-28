@@ -23,6 +23,7 @@ here is the allocator's own pool under a byte budget in place of a ring.
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 from collections import deque
@@ -70,6 +71,9 @@ class Store:
             # A filesystem without direct I/O (tmpfs): through the page cache.
             self.file = os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o644)
         self.offset = -(-os.fstat(self.file).st_size // _BLOCK) * _BLOCK
+        # One line per tensor, appended once its bytes are written: what the
+        # file holds is what the index lists, whatever happened to the process.
+        self.index = open(self.path.removesuffix(".bin") + ".idx", "a")
         self.capacity = capacity // _BLOCK * _BLOCK
         self.arena = torch.empty(self.capacity, dtype=torch.uint8)
         self.stream = None
@@ -78,7 +82,7 @@ class Store:
             self.stream = torch.cuda.Stream()
         self.bytes = memoryview(self.arena.numpy())
         self.head = 0
-        # Regions not yet on disk, oldest first: [start, room, file offset, copied].
+        # Regions not yet on disk, oldest first: [start, room, file offset, copied, record].
         self.pending: deque[list] = deque()
         # Tensors copied on the device and waiting for the drain: (entry, tensor, event).
         self.staged: deque[tuple] = deque()
@@ -114,10 +118,13 @@ class Store:
         with self.changed:
             found: list = []
             self._wait(lambda: found.append(self._reserve(room)) or found[-1] is not None)
-            entry = [found[-1], room, self.offset, False]
+            where = {"file": self.path, "offset": self.offset, "shape": list(tensor.shape), "dtype": str(tensor.dtype)}
+            entry = [found[-1], room, self.offset, False, where]
             self.pending.append(entry)
             self.head = entry[0] + room
-            where = {"file": self.path, "offset": self.offset, "shape": list(tensor.shape), "dtype": str(tensor.dtype)}
+            # The ring is reused, and a region is written whole: without this the
+            # bytes after the tensor would be an earlier request's.
+            self.arena[entry[0] + size : entry[0] + room].zero_()
             self.offset += room
             if tensor.is_cuda:
                 self._wait(lambda: self.staged_bytes == 0 or self.staged_bytes + size <= self.staging)
@@ -173,7 +180,7 @@ class Store:
                 while not (self.pending and self.pending[0][3]):
                     self.changed.wait()
                 # Every copied region that follows the first one in the ring goes in one write.
-                start, room, offset, _ = self.pending[0]
+                start, room, offset, _, _ = self.pending[0]
                 count, end = 1, start + room
                 while count < len(self.pending) and self.pending[count][3] and self.pending[count][0] == end:
                     end += self.pending[count][1]
@@ -184,14 +191,16 @@ class Store:
                 data, offset = data[written:], offset + written
             with self.changed:
                 for _ in range(count):
-                    self.pending.popleft()
+                    self.index.write(json.dumps(self.pending.popleft()[4]) + "\n")
                 self.changed.notify_all()
 
     def flush(self) -> None:
         """Return once every tensor handed to `put` is in the file."""
         with self.changed:
             self._wait(lambda: not self.pending)
+            self.index.flush()
         os.fsync(self.file)
+        os.fsync(self.index.fileno())
 
 
 _store: Optional[Store] = None
@@ -223,6 +232,12 @@ def flush() -> None:
     """Wait for this process's exports to reach the file (the worker's side of ``export_flush``)."""
     if _store is not None:
         _store.flush()
+
+
+def records(path: str) -> list[dict]:
+    """Every tensor written to the export file at ``path``, in order, from its index."""
+    with open(path.removesuffix(".bin") + ".idx") as index:
+        return [json.loads(line) for line in index]
 
 
 def read(where: dict) -> torch.Tensor:
