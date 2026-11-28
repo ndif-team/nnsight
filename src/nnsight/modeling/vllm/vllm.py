@@ -24,13 +24,14 @@ import contextlib
 import os
 import re
 from collections.abc import Iterable, Mapping
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
 
 from ...intervention.eproperty import eproperty
 from ...intervention.serialization import dumps
 from ..mixins.remotable import Remotable
+from .store import EXPORT_DIR
 
 if TYPE_CHECKING:
     from torch.nn import Module
@@ -100,9 +101,14 @@ class VLLM(Remotable):
         *args: Any,
         mode: str = "sync",
         taps: Iterable[str] = (),
+        export_dir: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
         self.vllm_entrypoint = None
+        # Where the workers write what a block hands to `store.export`. They
+        # read it from the environment, which they inherit.
+        if export_dir is not None:
+            os.environ[EXPORT_DIR] = os.path.abspath(export_dir)
         self.tokenizer = None
         # Locations a CUDA-graph engine serves, as patterns until dispatch
         # resolves them against the module tree (see `_resolve_taps`). Empty
@@ -928,6 +934,11 @@ class VLLM(Remotable):
             raise
         self._collect(mediators, outputs)
         return outputs
+
+    def export_flush(self) -> None:
+        """Return once every tensor a block exported is in its file (see `store.export`)."""
+        # ponytail: synchronous engine only; the async engine needs an awaited call.
+        self.vllm_entrypoint.llm_engine.collective_rpc("nnsight_export_flush")
 
     def _abort_unfinished(self) -> None:
         """Abort what a run that raised part-way left in the synchronous engine.

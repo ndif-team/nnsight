@@ -1,0 +1,71 @@
+"""`store.export`: tensors leave the worker through a file instead of the collect reply."""
+
+import threading
+
+import pytest
+import torch
+
+import nnsight
+from nnsight.modeling.vllm.store import Store, export, read
+
+
+def test_tensors_come_back_as_written_after_the_ring_wraps(tmp_path):
+    store = Store(str(tmp_path), capacity=4096)
+    tensors = [torch.randn(rows, 37, dtype=dtype) for rows, dtype in [(3, torch.float32), (7, torch.bfloat16), (1, torch.float16)] * 20]
+    tensors.append(torch.empty(0, 37))
+    where = [store.put(tensor) for tensor in tensors]
+    store.flush()
+    for tensor, record in zip(tensors, where):
+        assert torch.equal(read(record), tensor)
+
+
+def test_a_full_ring_holds_the_caller_until_the_writer_drains(tmp_path):
+    store = Store(str(tmp_path), capacity=1024)
+    gate = threading.Event()
+    write = store.file.write
+    store.file.write = lambda data: (gate.wait(), write(data))[1]
+    first, second = torch.ones(100, dtype=torch.float64), torch.zeros(100, dtype=torch.float64)
+    records = [store.put(first)]
+    blocked = threading.Thread(target=lambda: records.append(store.put(second)))
+    blocked.start()
+    blocked.join(0.3)
+    assert blocked.is_alive()
+    gate.set()
+    blocked.join(5)
+    store.flush()
+    assert torch.equal(read(records[0]), first) and torch.equal(read(records[1]), second)
+
+
+def test_a_tensor_larger_than_the_ring_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="does not fit"):
+        Store(str(tmp_path), capacity=64).put(torch.zeros(100))
+
+
+@pytest.fixture(scope="module")
+def exporting(tmp_path_factory):
+    from nnsight.modeling.vllm import VLLM
+
+    if not torch.cuda.is_available():
+        pytest.skip("vLLM tests need a GPU")
+    directory = tmp_path_factory.mktemp("exports")
+    return VLLM("gpt2", tensor_parallel_size=1, gpu_memory_utilization=0.1, dispatch=True, export_dir=str(directory))
+
+
+def test_exported_layers_match_the_saved_ones(exporting):
+    model = exporting
+    prompts = ["The Eiffel Tower is in the city of", "Madison Square Garden is located in"]
+    with model.trace(temperature=0.0, max_tokens=1) as tracer:
+        for prompt in prompts:
+            with tracer.invoke(prompt):
+                where, kept = [], []
+                for block in model.transformer.h:
+                    hidden = block.output[0]
+                    where.append(export(hidden))
+                    kept.append(hidden.clone())
+                where, kept = nnsight.save(where), nnsight.save(kept)
+    model.export_flush()
+    assert len(where) == len(kept) == len(prompts)
+    for records, tensors in zip(where, kept):
+        assert len(records) == len(model.transformer.h)
+        for record, tensor in zip(records, tensors):
+            assert torch.equal(read(record), tensor.cpu())
