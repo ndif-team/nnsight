@@ -16,8 +16,9 @@ no tensor::
     model.export_flush()
     first = read(where[0])
 
-The design follows DMI-Lib (arXiv 2605.11093), without its device-side ring:
-the copy to host memory here is synchronous.
+The stages follow DMI-Lib (arXiv 2605.11093): a copy on the device, an
+asynchronous transfer to pinned host memory, and a writer. The device side
+here is the allocator's own pool under a byte budget in place of a ring.
 """
 
 from __future__ import annotations
@@ -35,93 +36,162 @@ EXPORT_DIR = "NNSIGHT_VLLM_EXPORT_DIR"
 #: Bytes of pinned host memory between the copy and the writer (default 4 GiB).
 EXPORT_BUFFER = "NNSIGHT_VLLM_EXPORT_BUFFER"
 
-_ALIGN = 8
+#: Bytes of device memory that may hold tensors waiting for their copy (default 2 GiB).
+EXPORT_STAGING = "NNSIGHT_VLLM_EXPORT_STAGING"
+
+# Direct I/O needs the memory address, the length and the file offset of every
+# write to be multiples of the device's block size.
+_BLOCK = 4096
 
 
 class Store:
     """One process's append-only file of exported tensors.
 
-    `put` reserves a region of a pinned ring, copies the tensor into it and
-    returns; one thread writes the regions to the file in the order they were
-    reserved, so a tensor's file offset is known when `put` returns. A full
-    ring blocks `put`, which holds the forward to the disk's rate instead of
-    growing host memory.
+    Three stages, each bounded, so a slow stage slows the one before it
+    instead of growing memory:
+
+    1. `put` copies the tensor on its own device (a kernel the forward does
+       not wait for), reserves a region of a pinned host ring and a file
+       offset, and returns.
+    2. A drain thread copies each staged tensor to its region on a stream of
+       its own, so the forward's stream never carries the transfer.
+    3. A writer thread writes the ring's regions to the file in the order
+       they were reserved, with direct I/O where the filesystem has it:
+       the bytes go from pinned memory to the device without a pass through
+       the page cache.
     """
 
-    def __init__(self, directory: str, capacity: int = 4 << 30) -> None:
+    def __init__(self, directory: str, capacity: int = 4 << 30, staging: int = 2 << 30) -> None:
         os.makedirs(directory, exist_ok=True)
         self.path = os.path.join(directory, f"{os.getpid()}.bin")
-        self.file = open(self.path, "ab")
-        self.offset = self.file.tell()
-        self.capacity = capacity
-        self.arena = torch.empty(capacity, dtype=torch.uint8)
+        try:
+            self.file = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_DIRECT, 0o644)
+        except OSError:
+            # A filesystem without direct I/O (tmpfs): through the page cache.
+            self.file = os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o644)
+        self.offset = -(-os.fstat(self.file).st_size // _BLOCK) * _BLOCK
+        self.capacity = capacity // _BLOCK * _BLOCK
+        self.arena = torch.empty(self.capacity, dtype=torch.uint8)
+        self.stream = None
         if torch.cuda.is_available():
             self.arena = self.arena.pin_memory()
+            self.stream = torch.cuda.Stream()
         self.bytes = memoryview(self.arena.numpy())
         self.head = 0
-        # Regions not yet on disk, oldest first: [start, size, copied].
+        # Regions not yet on disk, oldest first: [start, room, file offset, copied].
         self.pending: deque[list] = deque()
+        # Tensors copied on the device and waiting for the drain: (entry, tensor, event).
+        self.staged: deque[tuple] = deque()
+        self.staging, self.staged_bytes = staging, 0
         self.changed = threading.Condition()
         self.error: Optional[BaseException] = None
-        threading.Thread(target=self._write, daemon=True, name="nnsight-export").start()
+        for stage in (self._drain, self._write):
+            threading.Thread(target=self._guard, args=(stage,), daemon=True, name=f"nnsight-export{stage.__name__}").start()
 
-    def _reserve(self, size: int) -> Optional[int]:
-        """Where ``size`` bytes fit in the ring now, or ``None`` while they do not."""
+    def _reserve(self, room: int) -> Optional[int]:
+        """Where ``room`` bytes fit in the ring now, or ``None`` while they do not."""
         if not self.pending:
             return 0
         tail = self.pending[0][0]
         if self.head > tail:
-            if self.head + size <= self.capacity:
+            if self.head + room <= self.capacity:
                 return self.head
-            return 0 if size <= tail else None
-        return self.head if self.head + size <= tail else None
+            return 0 if room <= tail else None
+        return self.head if self.head + room <= tail else None
+
+    def _wait(self, ready) -> None:
+        """Wait, holding `changed`, until ``ready()`` or a stage has failed."""
+        while not ready() and self.error is None:
+            self.changed.wait()
+        if self.error is not None:
+            raise RuntimeError("the export store failed") from self.error
 
     def put(self, tensor: torch.Tensor) -> dict:
         size = tensor.numel() * tensor.element_size()
-        room = -(-size // _ALIGN) * _ALIGN
+        room = max(-(-size // _BLOCK) * _BLOCK, _BLOCK)
         if room > self.capacity:
             raise ValueError(f"a {size}-byte tensor does not fit the {self.capacity}-byte export buffer ({EXPORT_BUFFER})")
         with self.changed:
-            while (start := self._reserve(room)) is None and self.error is None:
-                self.changed.wait()
-            if self.error is not None:
-                raise RuntimeError("the export writer failed") from self.error
-            entry = [start, size, False]
+            found: list = []
+            self._wait(lambda: found.append(self._reserve(room)) or found[-1] is not None)
+            entry = [found[-1], room, self.offset, False]
             self.pending.append(entry)
-            self.head = start + room
+            self.head = entry[0] + room
             where = {"file": self.path, "offset": self.offset, "shape": list(tensor.shape), "dtype": str(tensor.dtype)}
-            self.offset += size
-        if size:
-            self.arena[start : start + size].view(tensor.dtype).view(tensor.shape).copy_(tensor)
+            self.offset += room
+            if tensor.is_cuda:
+                self._wait(lambda: self.staged_bytes == 0 or self.staged_bytes + size <= self.staging)
+                self.staged_bytes += size
+        if tensor.is_cuda:
+            copy = tensor.clone()
+            done = torch.cuda.Event()
+            done.record()
+            with self.changed:
+                self.staged.append((entry, copy, done))
+                self.changed.notify_all()
+            return where
+        self._region(entry, tensor).copy_(tensor)
         with self.changed:
-            entry[2] = True
+            entry[3] = True
             self.changed.notify_all()
         return where
 
-    def _write(self) -> None:
+    def _region(self, entry: list, tensor: torch.Tensor) -> torch.Tensor:
+        size = tensor.numel() * tensor.element_size()
+        return self.arena[entry[0] : entry[0] + size].view(tensor.dtype).view(tensor.shape)
+
+    def _guard(self, stage) -> None:
         try:
-            while True:
-                with self.changed:
-                    while not (self.pending and self.pending[0][2]):
-                        self.changed.wait()
-                    start, size, _ = self.pending[0]
-                self.file.write(self.bytes[start : start + size])
-                with self.changed:
-                    self.pending.popleft()
-                    self.changed.notify_all()
+            stage()
         except BaseException as error:
             with self.changed:
                 self.error = error
                 self.changed.notify_all()
 
+    def _drain(self) -> None:
+        while True:
+            with self.changed:
+                while not self.staged:
+                    self.changed.wait()
+                entry, copy, done = self.staged.popleft()
+            # The transfer waits for the device copy and runs on this stream,
+            # so nothing is queued on the forward's.
+            with torch.cuda.stream(self.stream):
+                done.wait(self.stream)
+                self._region(entry, copy).copy_(copy, non_blocking=True)
+            self.stream.synchronize()
+            size = copy.numel() * copy.element_size()
+            del copy
+            with self.changed:
+                entry[3] = True
+                self.staged_bytes -= size
+                self.changed.notify_all()
+
+    def _write(self) -> None:
+        while True:
+            with self.changed:
+                while not (self.pending and self.pending[0][3]):
+                    self.changed.wait()
+                # Every copied region that follows the first one in the ring goes in one write.
+                start, room, offset, _ = self.pending[0]
+                count, end = 1, start + room
+                while count < len(self.pending) and self.pending[count][3] and self.pending[count][0] == end:
+                    end += self.pending[count][1]
+                    count += 1
+            data = self.bytes[start:end]
+            while data:
+                written = os.pwrite(self.file, data, offset)
+                data, offset = data[written:], offset + written
+            with self.changed:
+                for _ in range(count):
+                    self.pending.popleft()
+                self.changed.notify_all()
+
     def flush(self) -> None:
         """Return once every tensor handed to `put` is in the file."""
         with self.changed:
-            while self.pending and self.error is None:
-                self.changed.wait()
-            if self.error is not None:
-                raise RuntimeError("the export writer failed") from self.error
-        self.file.flush()
+            self._wait(lambda: not self.pending)
+        os.fsync(self.file)
 
 
 _store: Optional[Store] = None
@@ -141,7 +211,11 @@ def export(tensor: torch.Tensor) -> Optional[dict]:
         return None
     global _store
     if _store is None:
-        _store = Store(os.environ[EXPORT_DIR], int(os.environ.get(EXPORT_BUFFER, 4 << 30)))
+        _store = Store(
+            os.environ[EXPORT_DIR],
+            int(os.environ.get(EXPORT_BUFFER, 4 << 30)),
+            int(os.environ.get(EXPORT_STAGING, 2 << 30)),
+        )
     return _store.put(tensor)
 
 

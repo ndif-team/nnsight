@@ -1,5 +1,6 @@
 """`store.export`: tensors leave the worker through a file instead of the collect reply."""
 
+import os
 import threading
 
 import pytest
@@ -10,7 +11,7 @@ from nnsight.modeling.vllm.store import Store, export, read
 
 
 def test_tensors_come_back_as_written_after_the_ring_wraps(tmp_path):
-    store = Store(str(tmp_path), capacity=4096)
+    store = Store(str(tmp_path), capacity=3 * 4096)
     tensors = [torch.randn(rows, 37, dtype=dtype) for rows, dtype in [(3, torch.float32), (7, torch.bfloat16), (1, torch.float16)] * 20]
     tensors.append(torch.empty(0, 37))
     where = [store.put(tensor) for tensor in tensors]
@@ -19,11 +20,10 @@ def test_tensors_come_back_as_written_after_the_ring_wraps(tmp_path):
         assert torch.equal(read(record), tensor)
 
 
-def test_a_full_ring_holds_the_caller_until_the_writer_drains(tmp_path):
-    store = Store(str(tmp_path), capacity=1024)
+def test_a_full_ring_holds_the_caller_until_the_writer_drains(tmp_path, monkeypatch):
+    store = Store(str(tmp_path), capacity=4096)
     gate = threading.Event()
-    write = store.file.write
-    store.file.write = lambda data: (gate.wait(), write(data))[1]
+    monkeypatch.setattr(os, "pwrite", lambda *args, pwrite=os.pwrite: (gate.wait(), pwrite(*args))[1])
     first, second = torch.ones(100, dtype=torch.float64), torch.zeros(100, dtype=torch.float64)
     records = [store.put(first)]
     blocked = threading.Thread(target=lambda: records.append(store.put(second)))
