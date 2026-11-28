@@ -208,7 +208,7 @@ otherwise fold a sweep's per-request values into one.
 
 `collect_nnsight(request_ids, finished_request_ids, outputs=None)` runs on the
 worker and returns
-`pickle.dumps({engine_id: {"error", "sequences": {index: {"saves", "registered"}}}})`. In one
+`{engine_id: {"error", "sequences": {index: {"saves", "registered"}}}}` in the wire form of `wire.pack`: the structure pickled with a slot where each tensor was, and each tensor as a byte string. In one
 loop over one `Request` record per in-flight request (its traced worker, its
 registered copies, what they left behind, any deserialization error) it harvests
 what finished, takes the registered values, serves `tracer.result`, throws
@@ -314,10 +314,12 @@ defaults `enable_prefix_caching=False`; `_warn_if_prefix_caching` warns when an
 edit is installed on an engine built with it on.
 
 **Logits and saves.** vLLM's sampler copies its logits before it scales them, so
-a saved `model.logits` stays what the block read. Pickling a tensor writes its whole storage, and a block's
-reads are rows narrowed out of the step's buffers, so `collect_nnsight` ships
-each saved view as a copy of itself (`collect.dumps_compact`, a pickler whose
-`reducer_override` clones a tensor that views a larger storage).
+a saved `model.logits` stays what the block read. A block's reads are rows narrowed out of the step's
+buffers, so `collect_nnsight` ships each saved tensor as a byte string of its own elements
+(`wire.pack`: a view is cloned, a device tensor is copied to pinned host memory once), which
+msgpack carries natively and vLLM's multiprocess executor can pickle. A tensor inside a container
+`pack` does not walk (a dataclass, an output object) stays in the pickled structure, written as a
+copy of itself (`collect.dumps_compact`). The client rebuilds each tensor on the device it was saved on.
 
 ## Serving over HTTP — the `serve/` package
 
@@ -333,7 +335,7 @@ the meta model, and a server holds one dispatched async `VLLM`.
   `RequestModel.serialize(tracer)` blob, `_build_tracer` deserializes it
   (`RequestModel.deserialize`, plus restoring `tracer.node`), calls `prepare` +
   `_attach_mediators`, runs each invoke through the engine, collects saves via
-  `collect_nnsight`, and `torch.save`s `{"saves", "error"}` back (saved values only;
+  `collect_nnsight` (onto the host), and sends `{"saves", "error"}` back as a `wire.frame` (saved values only;
   a build or runtime error rides `error` with its real type + traceback). Worker
   building is synchronous (all before the first `await`), so concurrent requests
   never interleave on the shared interleaver. `POST /v1/nnsight/register/{id}` and
@@ -343,7 +345,7 @@ the meta model, and a server holds one dispatched async `VLLM`.
 - `serve/http.py` — the headers, timeouts, and non-200 handling both client halves
   share: `LocalServeBackend` sending a trace and `ServeRegistration` sending a block.
 - `serve/backend.py` — `LocalServeBackend(Backend)`, the client side of `serve=url`:
-  serializes the trace, POSTs it, `torch.load`s the result, `raise_deferred`s any
+  serializes the trace, POSTs it, `unframe`s the result into CPU tensors, `raise_deferred`s any
   error, `mark`s the saves, and `push`es them into the caller's frame — so reading a
   `.save()`d variable after the block works exactly as locally.
 

@@ -93,9 +93,8 @@ def tensor_parallel_parameter_probe() -> None:
 
 async def async_registration_and_foreign_leak() -> None:
     """Exercise untested async registration and inspect a foreign request's save."""
-    import pickle
-
     from nnsight.modeling.vllm import VLLM
+    from nnsight.modeling.vllm.engines.engine import collected_from
     from vllm import SamplingParams
 
     model = VLLM("gpt2", mode="async", dispatch=True,
@@ -125,7 +124,7 @@ async def async_registration_and_foreign_leak() -> None:
         replies = await engine.collective_rpc(
             "collect_nnsight", args=(request_ids, request_ids)
         )
-        collected = pickle.loads(next(r for r in replies if r is not None))
+        collected = collected_from(replies)
         print("ASYNC_FOREIGN delayed_collect_count=", len(collected))
         print("ASYNC_FOREIGN delayed_collect_tags=",
               {key: value["registered"]["tag"] for key, value in collected.items()})
