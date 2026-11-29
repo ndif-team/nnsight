@@ -143,3 +143,37 @@ def test_head_weight_row_reads_every_decode_step(smollm_pp2):
         for _ in tracer.iter[:3]:
             rows.append(float(model.lm_head.param("weight")[42].float().sum()))
     assert len(rows) == 3 and rows[0] == rows[1] == rows[2]
+
+
+BLOOM = "bigscience/bloom-560m"
+
+
+@pytest.fixture(scope="module")
+def bloom_pp2():
+    """Reads its ALiBi slopes back as a list while constructing, which the
+    meta build of the whole tree has to allow on every stage."""
+    if not _cached(BLOOM):
+        pytest.skip(f"{BLOOM} is not in the local HuggingFace cache")
+    if torch.cuda.device_count() < 2:
+        pytest.skip("PP=2 needs 2 GPUs")
+    if "CUDA_VISIBLE_DEVICES" not in os.environ:
+        gpus = free_gpus()
+        if len(gpus) < 2:
+            pytest.skip(f"PP=2 needs 2 free GPUs, found {gpus}")
+        os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(gpus[:2])
+    from nnsight.modeling.vllm import VLLM
+
+    return VLLM(BLOOM, pipeline_parallel_size=2, gpu_memory_utilization=0.15, dispatch=True)
+
+
+def test_a_model_that_reads_a_table_while_constructing_builds_under_pp(bloom_pp2):
+    model = bloom_pp2
+    blocks = model.transformer.h
+    with model.trace("The capital of France is", temperature=0.0, max_tokens=1):
+        early = blocks[1].output.clone().save()
+        late = blocks[len(blocks) - 2].output.clone().save()
+        # held on the last stage, so the first stage's copy asks that stage for it
+        weight = model.transformer.ln_f.param("weight").clone().save()
+    assert torch.isfinite(early.float()).all() and torch.isfinite(late.float()).all()
+    assert not torch.equal(early, late)
+    assert weight.shape == (early.shape[-1],)

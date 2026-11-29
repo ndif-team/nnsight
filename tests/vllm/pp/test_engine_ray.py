@@ -1,11 +1,9 @@
 """Pipeline parallelism on vLLM's Ray executor.
 
-Under Ray the forward runs on one thread of the worker actor (Ray's compiled
-graph) and ``collect_nnsight`` arrives on another. A block's greenlet and the
-saved-id set belong to the forward thread, so collect must only read what the
-forward thread recorded. These tests run the shapes that end a request with
-a value from the last stage, which is where a collect-time resume would be
-tempting, against a PP=2 engine driven over Ray.
+These tests run the shapes that end a request with a value from the last
+stage against a PP=2 engine driven over Ray. Ray's compiled-graph executor,
+which ran the forward and ``collect_nnsight`` on different threads of the
+worker actor, is refused by the worker, so both run on one thread here.
 
 Skipped unless Ray is installed and two GPUs are free.
 """

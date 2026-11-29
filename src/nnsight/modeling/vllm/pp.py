@@ -237,6 +237,8 @@ def build_meta_tree(vllm_config: Any) -> nn.Module:
     from vllm.model_executor.layers.rotary_embedding import _ROPE_DICT
     from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 
+    from .vllm import VLLM
+
     config = copy.deepcopy(vllm_config)
     config.parallel_config.pipeline_parallel_size = 1
     config.parallel_config.world_size = config.parallel_config.tensor_parallel_size
@@ -250,7 +252,8 @@ def build_meta_tree(vllm_config: Any) -> nn.Module:
     real_pp = parallel_state._PP
     parallel_state._PP = _SoleStage()
     try:
-        model = loader.load_model(config, config.model_config)
+        with VLLM._meta_values():
+            model = loader.load_model(config, config.model_config)
     finally:
         parallel_state._PP = real_pp
         _ROPE_DICT.clear()

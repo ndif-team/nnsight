@@ -93,6 +93,19 @@ def unpack(tensor_dict: dict[str, Any]) -> list[tuple]:
     return [(kind, stage, req, ordinal, provider, tree_map(from_ref, payload)) for kind, stage, req, ordinal, provider, payload in meta]
 
 
+def _cuda_device(value: Any) -> Optional[torch.device]:
+    """The CUDA device of the first tensor in ``value`` that is on one, or None."""
+    devices: list[torch.device] = []
+
+    def note(leaf: Any) -> Any:
+        if isinstance(leaf, torch.Tensor) and leaf.is_cuda:
+            devices.append(leaf.device)
+        return leaf
+
+    tree_map(note, value)
+    return devices[0] if devices else None
+
+
 def to_host(value: Any) -> Any:
     """``value`` with every tensor copied to the host, on the calling thread's stream."""
     return tree_map(lambda t: t.detach().to("cpu", copy=True) if isinstance(t, torch.Tensor) else t, value)
@@ -300,8 +313,11 @@ class Link:
             if self.resolver is None:
                 raise AttributeError(f"stage {self.rank} answers no parameter requests")
             value = self.resolver(envelope["provider"])
-            if torch.cuda.is_available():
-                with torch.cuda.stream(torch.cuda.Stream()):
+            device = _cuda_device(value)
+            if device is not None:
+                # The receive thread's current device is the process's first,
+                # which need not be this stage's.
+                with torch.cuda.device(device), torch.cuda.stream(torch.cuda.Stream(device)):
                     value = to_host(value)
                     torch.cuda.current_stream().synchronize()
             else:
