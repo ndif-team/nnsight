@@ -20,6 +20,8 @@ from typing import Any
 
 from vllm.v1.engine.llm_engine import LLMEngine
 
+from ..wire import unpack
+
 
 def attach(output: Any, entry: dict) -> None:
     """Put a request's collected values on its output.
@@ -52,7 +54,18 @@ def attach(output: Any, entry: dict) -> None:
     ]
 
 
-async def acollect(engine: Any, request_id: str, output: Any = None) -> dict | None:
+def collected_from(replies: list, device: Any = None) -> dict:
+    """The values in the replies to a ``collect_nnsight`` call, by request id.
+
+    Only the first tensor-parallel rank replies with values; the rest reply
+    ``None``. The reply is the wire form of [`pack`][nnsight.modeling.vllm.wire.pack];
+    tensors land on the device they were saved on, or on ``device`` when given.
+    """
+    reply = next(reply for reply in replies if reply is not None)
+    return unpack(reply["meta"], reply["buffers"], device)
+
+
+async def acollect(engine: Any, request_id: str, output: Any = None, device: Any = None) -> dict | None:
     """One finished request's collected values.
 
     The awaitable form, for the engines whose ``collective_rpc`` is a coroutine.
@@ -60,12 +73,13 @@ async def acollect(engine: Any, request_id: str, output: Any = None) -> dict | N
     and needs in order to serve ``tracer.result``; without one this is simply the
     call that winds the request's workers up and frees what they held. Every rank
     is called, since each has workers to wind up, but only the first
-    tensor-parallel rank replies with values; the rest reply ``None``.
+    tensor-parallel rank replies with values; the rest reply ``None``. Tensors
+    land on ``device`` when given (see `collected_from`).
     """
     ids = [request_id]
     args = (ids, ids) if output is None else (ids, ids, pickle.dumps({request_id: output}))
     replies = await engine.collective_rpc("collect_nnsight", args=args)
-    return pickle.loads(next(reply for reply in replies if reply is not None)).get(request_id)
+    return collected_from(replies, device).get(request_id)
 
 
 class NNsightLLMEngine(LLMEngine):
@@ -115,8 +129,7 @@ class NNsightLLMEngine(LLMEngine):
         replies = self.engine_core.collective_rpc(
             "collect_nnsight", args=(finished, finished, pickle.dumps(by_id))
         )
-        # Only the first tensor-parallel rank replies with values (see `acollect`).
-        collected = pickle.loads(next(reply for reply in replies if reply is not None))
+        collected = collected_from(replies)
         for output in outputs:
             entry = collected.get(output.request_id)
             if entry is not None:

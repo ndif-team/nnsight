@@ -247,7 +247,7 @@ otherwise fold a sweep's per-request values into one.
 
 `collect_nnsight(request_ids, finished_request_ids, outputs=None)` runs on the
 worker and returns
-`pickle.dumps({engine_id: {"error", "sequences": {index: {"saves", "registered"}}}})`. In one
+`{engine_id: {"error", "sequences": {index: {"saves", "registered"}}}}` in the wire form of `wire.pack`: the structure pickled with a slot where each tensor was, and each tensor as a byte string. In one
 loop over one `Request` record per in-flight request (its traced worker, its
 registered copies, what they left behind, any deserialization error) it harvests
 what finished, takes the registered values, serves `tracer.result`, throws
@@ -353,10 +353,12 @@ defaults `enable_prefix_caching=False`; `_warn_if_prefix_caching` warns when an
 edit is installed on an engine built with it on.
 
 **Logits and saves.** vLLM's sampler copies its logits before it scales them, so
-a saved `model.logits` stays what the block read. Pickling a tensor writes its whole storage, and a block's
-reads are rows narrowed out of the step's buffers, so `collect_nnsight` ships
-each saved view as a copy of itself (`collect.dumps_compact`, a pickler whose
-`reducer_override` clones a tensor that views a larger storage).
+a saved `model.logits` stays what the block read. A block's reads are rows narrowed out of the step's
+buffers, so `collect_nnsight` ships each saved tensor as a byte string of its own elements
+(`wire.pack`: a view is cloned, a device tensor is copied to pinned host memory once), which
+msgpack carries natively and vLLM's multiprocess executor can pickle. A tensor inside a container
+`pack` does not walk (a dataclass, an output object) stays in the pickled structure, written as a
+copy of itself (`collect.dumps_compact`). The client rebuilds each tensor on the device it was saved on.
 
 ## Serving over HTTP — the `serve/` package
 
@@ -371,7 +373,7 @@ the meta model, and a server holds one dispatched async `VLLM`.
 - `serve/server.py`: a FastAPI app. `POST /v1/nnsight/generate` unpickles
   `(prompts, params, lora_requests)` (one entry per invoke), submits each invoke to
   `model.vllm_entrypoint.generate`, collects saves via `acollect` (`collect_nnsight`),
-  and returns `torch.save({"saves": all_saves, "error": first_error})` (saved values
+  and returns `{"saves": all_saves, "error": first_error}` as a `wire.frame` (saved values
   only; an unpickling, generation, or worker intervention error is returned in `error`
   with its original type name and traceback). Each invoke's serialized `Mediator` arrives
   in `SamplingParams.extra_args["nnsight_mediator"]` and passes through the server to
@@ -387,7 +389,7 @@ the meta model, and a server holds one dispatched async `VLLM`.
   `SamplingParams.extra_args["nnsight_mediator"]` (errors in `prepare` or
   `_attach_mediators` raise here before anything is sent), cancels the client's
   interleaver, clears `shared_locals`, pickles and POSTs the request tuple,
-  `torch.load`s the response, calls `raise_deferred` on `error`, marks the saved values
+  `unframe`s the response into CPU tensors, calls `raise_deferred` on `error`, marks the saved values
   with `mark`, and writes them into the caller's frame with `push`.
 
 ## Lifecycle (sync, end-to-end)

@@ -16,7 +16,7 @@ returns the saved values, which are written into the caller's frame::
     logits                                                     # pushed back here
 
 ``api_key`` (optional) is sent as the ``ndif-api-key`` header. The server's response
-is a ``torch.save`` payload of ``{"saves": {name: value}, "error": <deferred or None>}``.
+is a ``wire.frame`` of ``{"saves": {name: value}, "error": <deferred or None>}``.
 Only saved values are returned, so read generated tokens by saving ``tracer.result``.
 Errors during ``tracer.prepare`` or ``_attach_mediators`` (such as an invoke without a
 prompt or an unknown sampling argument) raise in the client before the request is sent.
@@ -29,11 +29,8 @@ reached raises ``httpx.ConnectError``.
 
 from __future__ import annotations
 
-import io
 import pickle
 from typing import TYPE_CHECKING, Any, Optional
-
-import torch
 
 from ....tracing.backend import Backend
 
@@ -74,6 +71,7 @@ class LocalServeBackend(Backend):
         import httpx
 
         from ....intervention.errors import raise_deferred
+        from ..wire import unframe
         from . import http
 
         with httpx.Client(timeout=http.timeout()) as client:
@@ -84,9 +82,9 @@ class LocalServeBackend(Backend):
             )
         http.check(response)
 
-        result = torch.load(
-            io.BytesIO(response.content), map_location="cpu", weights_only=False
-        )
+        # A bytearray, so the tensors cut from it are writable views; on CPU, as
+        # a served value has no device of the caller's.
+        result = unframe(bytearray(response.content), device="cpu")
         # Raised before the push, so a trace that errors binds nothing (a
         # tracer.stop() is control flow and stays silent).
         raise_deferred(result.get("error"))
