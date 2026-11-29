@@ -26,7 +26,7 @@ from typing import Callable
 import torch
 
 from ...intervention.interleaver import Call
-from .batching import _FALSY
+from .interleaver import _FALSY
 
 #: Env var: set to a falsy spelling to run every module call for its caller alone.
 COALESCE = "NNSIGHT_VLLM_COALESCE"
