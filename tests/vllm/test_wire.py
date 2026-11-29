@@ -38,6 +38,12 @@ class TestPack:
         assert out[("k", 1)][1].numel() == 0
         assert len(buffers) == 5
 
+    def test_what_was_set_on_a_tensor_comes_back_with_it(self):
+        tensor = torch.arange(6.0)
+        tensor.origin = ("decoder_blocks.3", 7)
+        meta, buffers = pack({"kept": tensor})
+        assert unpack(meta, raw(buffers))["kept"].origin == ("decoder_blocks.3", 7)
+
     def test_a_view_ships_only_its_own_elements(self):
         full = torch.randn(8, 50304)
         row = full[-1:, :]

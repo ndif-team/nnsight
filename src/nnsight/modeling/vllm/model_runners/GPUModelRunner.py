@@ -845,11 +845,19 @@ class NNsightGPUModelRunner(GPUModelRunner):
                 "a module attached with rows='span' is called through the coalescer, "
                 f"and this engine was built with {COALESCE} off."
             )
-        attached = self.nnsight_model._add_envoy(name, module.to(self.device))
-        # A block refers to a module by its path; requests from now on can
-        # name the new ones.
+        # The tree is closed to request blocks, which would change the model
+        # under every other request. This call is the engine's own way in.
+        interleaver = self.nnsight_model.interleaver
+        interleaver.shared = False
+        try:
+            attached = self.nnsight_model._add_envoy(name, module.to(self.device))
+        finally:
+            interleaver.shared = True
+        # A block refers to a module or an envoy by its path; requests from now
+        # on can name the new ones.
         for envoy in attached.modules():
             self.nnsight_persistent_objects[f"Module:{envoy.path}"] = envoy._module
+            self.nnsight_persistent_objects[f"Envoy:{envoy.path}"] = envoy
         if rows is not None and coalescer is not None:
             coalescer.register(module, rows)
 

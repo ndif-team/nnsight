@@ -160,7 +160,7 @@ def test_a_module_serialized_with_another_tree_is_sent_with_its_weights(qwen_ref
     # Serializing a tree leaves that tree's path on each of its modules.
     holder = NNsight(torch.nn.Sequential())
     holder.reader = Dictionary(qwen_ref.model.norm.weight.shape[0], features=8, seed=6)
-    dumps(holder)
+    dumps(holder, tree=holder)
     module = holder.reader._module
     qwen_ref.attach("carried_dictionary", module, rows="token")
 

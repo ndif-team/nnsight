@@ -66,8 +66,10 @@ class Slot:
     """Where a tensor went: its index in ``buffers``, and what it looked like."""
 
     def __init__(
-        self, index: int, dtype: torch.dtype, shape: tuple, device: str, nbytes: int
+        self, index: int, dtype: torch.dtype, shape: tuple, device: str, nbytes: int, attributes: dict
     ) -> None:
+        #: What was set on the tensor object (a kernel site's ``provenance``), which pickling it would have kept.
+        self.attributes = attributes
         self.index = index
         self.dtype = dtype
         self.shape = shape
@@ -100,7 +102,7 @@ def pack(value: Any) -> tuple[bytes, list[torch.Tensor]]:
             tensor, pending = host, True
         slot = Slot(
             len(buffers), x.dtype, tuple(x.shape), str(x.device),
-            tensor.numel() * tensor.element_size(),
+            tensor.numel() * tensor.element_size(), dict(vars(x)),
         )
         buffers.append(tensor)
         return slot
@@ -133,6 +135,7 @@ def _rebuild(tree: Any, buffers: Sequence[Any], device: Optional[Union[str, torc
         target = x.device if device is None else str(device)
         if str(tensor.device) != target:
             tensor = tensor.to(target)
+        vars(tensor).update(x.attributes)
         return tensor
 
     return _walk(tree, leaf, {})
