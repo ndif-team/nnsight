@@ -48,8 +48,10 @@ import torch
 from greenlet import GreenletExit, getcurrent, greenlet
 
 from ..tracing.util import Scope
+from .devices import Devices
 
 if TYPE_CHECKING:
+    from .coalesce import Coalescer
     from .eproperty import WriteBack
     from .envoy import Envoy
     from .fragments import Fragments
@@ -65,12 +67,17 @@ class Event(enum.Enum):
 
     ``BARRIER`` is the odd one: it names no location, so the model side never
     serves it — another worker does, on its way past the same barrier.
+
+    ``CALL`` names no location either: the worker is waiting for the result of
+    a module call, which [`Interleaver.settle`][nnsight.intervention.interleaver.Interleaver.settle]
+    runs once the workers served alongside it have parked too.
     """
 
     VALUE = "VALUE"  # read a location:  (Event.VALUE, location)
     SWAP = "SWAP"  # replace a location: (Event.SWAP, location, value)
     SKIP = "SKIP"  # skip a computation: (Event.SKIP, location, value)
     BARRIER = "BARRIER"  # wait for the other blocks: (Event.BARRIER, None)
+    CALL = "CALL"  # call a module: (Event.CALL, None, None, Call)
 
 
 class Pending(NamedTuple):
@@ -111,6 +118,14 @@ def counted(location: str) -> str:
     if location.endswith(".kernel"):
         return location[: -len(".kernel")] + ".output"
     return location
+
+
+class Call(NamedTuple):
+    """A module call a worker is parked on: the callee envoy and its arguments."""
+
+    envoy: Any
+    args: tuple
+    kwargs: dict
 
 
 class EarlyStopException(Exception):
@@ -306,6 +321,13 @@ class Mediator:
         self.presaved = state["presaved"]
 
     @classmethod
+    def running(cls) -> Optional["Mediator"]:
+        """The mediator whose worker is running now, or ``None`` on the model's
+        side of a run or outside one."""
+        mediator = getattr(getcurrent(), "mediator", None)
+        return None if mediator is None else mediator()
+
+    @classmethod
     def current(cls, what: str) -> "Mediator":
         """The mediator whose worker is running now.
 
@@ -319,10 +341,10 @@ class Mediator:
         taken for "no such attribute" and comes back out of ``__getattr__`` as one,
         naming the property instead of the reason.
         """
-        mediator = getattr(getcurrent(), "mediator", None)
+        mediator = cls.running()
         if mediator is None:
             raise ValueError(f"Cannot access `{what}` outside of interleaving")
-        return mediator()
+        return mediator
 
     @classmethod
     def event(cls, event: Event, location: str, *rest: Any) -> Any:
@@ -415,6 +437,17 @@ class Mediator:
         """
         getcurrent().parent.switch(Pending(Event.BARRIER, None))
 
+    @classmethod
+    def call(cls, envoy: Any, args: tuple, kwargs: dict) -> Any:
+        """Call ``envoy``'s module from inside a worker, through the interleaver.
+
+        Parks until [`Interleaver.settle`][nnsight.intervention.interleaver.Interleaver.settle]
+        has run the call, alone or as one call shared with the other workers
+        parked on the same module, and returns this worker's result. An error the
+        call raised for this worker is raised here.
+        """
+        return getcurrent().parent.switch(Pending(Event.CALL, None, None, Call(envoy, args, kwargs)))
+
     @property
     def alive(self) -> bool:
         """Whether the worker exists and still has intervention code left to run.
@@ -466,9 +499,17 @@ class Mediator:
         another worker's greenlet, e.g. an ``Envoy.__call__(hook=True)`` adapter
         run whose submodule controllers serve a second worker mid-call.
         """
+        return self._resume(self.worker.switch, *args)
+
+    def throw(self, error: BaseException) -> Any:
+        """Resume the worker by raising ``error`` where it is parked; return the
+        next event it parks on. `switch` for a park that failed."""
+        return self._resume(self.worker.throw, error)
+
+    def _resume(self, enter: Callable, *args: Any) -> Any:
         self.worker.parent = getcurrent()
         try:
-            return self.worker.switch(*args)
+            return enter(*args)
         except BaseException as exception:
             # The worker raised. Its traceback right now holds only the
             # intervention frames; stash it before the re-raise unwinds the
@@ -519,7 +560,14 @@ class Mediator:
             if self.iteration:
                 self.iteration = None
             if pending.event is Event.VALUE:  # serve this worker only its rows
-                served = value if batcher is None else batcher.narrow(value, self.batch_group)
+                if batcher is None:
+                    served = value
+                else:
+                    if self.batch_group is None:
+                        # A worker over the whole batch reads what the workers
+                        # before it left, their replacements included.
+                        value = batcher.assemble_swap(value)
+                    served = batcher.narrow(value, self.batch_group)
                 # What the worker is about to get, seen before it gets it: the
                 # block may change it in place before it parks again.
                 if self.interleaver is not None:
@@ -530,11 +578,17 @@ class Mediator:
                 if self.interleaver is not None:
                     self.interleaver.served(self, provider, served)
             elif pending.event is Event.SWAP:  # splice its edit back into the batch
+                refused = None
                 if batcher is None:
                     value = pending.value
                 else:
-                    value = batcher.widen(value, self.batch_group, pending.value)
-                self.pending = self.switch()
+                    try:
+                        value = batcher.gather_swap(value, self.batch_group, pending.value)
+                    except ValueError as error:
+                        # A replacement that does not fit its rows is the
+                        # block's mistake: raise it at the line that assigned.
+                        refused = error
+                self.pending = self.switch() if refused is None else self.throw(refused)
                 if self.interleaver is not None:
                     self.interleaver.served(self, provider, None, event=Event.SWAP)
             elif pending.event is Event.SKIP:  # gather per-invoke replacements
@@ -683,12 +737,24 @@ class Interleaver:
         # rather than a subclass because *when* to gather is a property of this
         # class and *what* to gather is a property of the runtime.
         self.fragments: Optional["Fragments"] = fragments
+        # Weak reference to the root envoy of the model tree, set by `Envoy.__init__`.
+        # None when this interleaver is not attached to a model tree (e.g. backward).
+        self.root: Any = None
+        # Device view for the current run when the root model's parameters span
+        # multiple devices (see intervention/devices.py), or None on a single
+        # device. Created in `__enter__` and cleared on exit.
+        self.devices: Optional[Devices] = None
         # The batcher for the current run (combined-input assembly + narrow/widen),
         # or None when not batching. Owned by the tracer and registered here for the
         # run by `Envoy.interleave` (see intervention/envoy.py); each mediator reads
         # it for its row scoping. Cleared by cancel().
         self.batcher: Any = None
         self.interleaving = False
+        # True when one envoy tree serves many requests at once; only
+        # `NNsightGPUModelRunner` sets it. When True,
+        # `Envoy._add_envoy` refuses attaching new `nn.Module` attributes so one
+        # request cannot mutate the shared `nn.Module` tree seen by other requests.
+        self.shared = False
         # Whether a module's handoff has anything to reach: recomputed with the
         # worker list (`reindex`), and the gate every module checks before handing
         # off, so a run with no workers costs a module one attribute test. A
@@ -707,6 +773,10 @@ class Interleaver:
         # of a run shared by several workers sets this so one worker's error ends
         # only its own run instead of tearing down the others'.
         self.defer_exceptions = False
+        # What runs the module calls workers park on (see intervention/coalesce.py),
+        # or None, in which case a worker runs its own module calls where it
+        # makes them. Set by a runtime whose workers share a forward.
+        self.coalescer: Optional["Coalescer"] = None
 
     def reindex(self) -> None:
         """Rebuild the parked set, cache routes and `busy` from `mediators`.
@@ -753,14 +823,31 @@ class Interleaver:
         self.interleaving = True
         self.sourced.clear()
         try:
+            # Set up `devices` before starting workers so weight reads before
+            # the first park are copied to the serving device. If `mediators` is
+            # empty on entry (e.g. when a driver adds workers mid-run),
+            # `self.devices` remains None.
+            root = self.root() if self.root is not None else None
+            self.devices = (
+                Devices.of(root) if root is not None and self.mediators else None
+            )
             for mediator in self.mediators:
                 if mediator.worker is not None:
                     continue
                 mediator.start(self)
+            # A block can call a module before its first read.
+            stopped = self.settle(self.mediators)
+            if stopped is not None:
+                raise stopped
+            # Write back any weight copies edited in place before the workers'
+            # first park, before the model forward starts.
+            if self.devices is not None:
+                self.devices.settle()
         except BaseException:
             # A worker that errors on start (e.g. invoking mid-run) means __exit__
             # won't run to clear the flag, so reset it here or it leaks to the next run.
             self.interleaving = False
+            self.devices = None
             raise
         # After the workers have parked, so this run's index describes this run's
         # workers — including any registered by appending to the list rather than
@@ -786,6 +873,7 @@ class Interleaver:
         from . import kernel  # lazy: kernel imports this module
 
         kernel.uninstall()
+        self.devices = None
         # An EarlyStopException means an intervention asked to halt the run; it
         # has done its job unwinding the model, so swallow it here.
         return exc_type is EarlyStopException
@@ -859,6 +947,13 @@ class Interleaver:
         if self.fragments is not None and self.fragments.enabled and self.fragments.fragmented(provider) and (observers or self._ready(provider)):
             value, undo = self.fragments.whole(provider, value)
 
+        # On a multi-device model, move tensors in `value` to the serving device
+        # before serving workers or caches. `restore` copies in-place edits back
+        # and returns tensors on the devices expected by the forward pass.
+        restore = None
+        if self.devices is not None and (observers or self._ready(provider)):
+            value, restore = self.devices.serve(provider, value)
+
         # Serving one worker can release another into parking here (a barrier),
         # so keep serving until nobody is parked on this visit.
         served = False
@@ -869,18 +964,16 @@ class Interleaver:
                 try:
                     value = mediator.handle(provider, value)
                 except Exception as exception:
-                    if self.defer_exceptions:
-                        mediator.exception = exception
-                    elif isinstance(exception, EarlyStopException):
-                        # An early stop is control flow, not an error: the worker
-                        # asked to halt what comes *after* this location, not to
-                        # abandon it. Hold the stop until the visit is finished —
-                        # counted, assembled, cached, and served to the workers
-                        # parked here alongside — and raise it at the end.
-                        stopped = exception
-                    else:
-                        raise
-                    mediator.pending = None
+                    # An early stop is control flow, not an error: the worker
+                    # asked to halt what comes *after* this location, not to
+                    # abandon it. Hold the stop until the visit is finished:
+                    # counted, assembled, cached, and served to the workers
+                    # parked here alongside. Raise it at the end.
+                    stopped = self._failed(mediator, exception) or stopped
+            # The workers just served may have parked on module calls. Run those
+            # now, shared where they can be; a worker resumed from one can park
+            # on this visit again, which the loop then serves.
+            stopped = self.settle(self.mediators) or stopped
         if served:
             self._reindex_parked()
         self.counts[provider] = occurrence + 1
@@ -889,8 +982,10 @@ class Interleaver:
         # value; concatenate them into the combined output (see
         # Batcher.gather_skip). A future-iteration waiter has no gathered skip,
         # but retaining this gate preserves the previous provider-level behaviour.
+        # Likewise the replacements the workers assigned: each one's rows are
+        # written into the value here, in one pass (see Batcher.gather_swap).
         if self.batcher is not None:
-            value = self.batcher.assemble_skip(value)
+            value = self.batcher.assemble_swap(self.batcher.assemble_skip(value))
 
         for mediator, cache, selected in observers:
             served = (
@@ -900,6 +995,13 @@ class Interleaver:
             )
             cache.observe_selected(selected, served)
             self.served(mediator, provider, served, selected=selected)
+
+        # Restore tensors to their original devices (copying back any in-place
+        # edits), then write back any weight copies edited during this visit.
+        if restore is not None:
+            value = restore(value)
+        if self.devices is not None:
+            self.devices.settle()
 
         # Back to the piece the model's own forward expects, carrying whatever the
         # workers left behind — so an edit to the assembled tensor reaches the
@@ -977,6 +1079,61 @@ class Interleaver:
         location and to answer what the worker asks of them next.
         """
 
+    def _failed(self, mediator: Mediator, exception: Exception) -> Optional[EarlyStopException]:
+        """A worker raised while it was being run. Apply this run's policy.
+
+        Under ``defer_exceptions`` it is recorded on the worker. Otherwise an early stop is returned for the
+        caller to raise once it has finished what it was doing, and anything else
+        is raised again from here.
+        """
+        if self.defer_exceptions:
+            mediator.exception = exception
+        elif not isinstance(exception, EarlyStopException):
+            raise exception
+        mediator.pending = None
+        return None if self.defer_exceptions else exception
+
+    def settle(self, mediators: list) -> Optional[EarlyStopException]:
+        """Run the module calls ``mediators`` are parked on, until none is.
+
+        Each round hands every parked call to the coalescer, which runs calls of
+        one module as one call where it can, and resumes each caller with its
+        result or its error. A resumed worker may park on another call, which the
+        next round runs, so workers that make the same chain of calls stay
+        together through it.
+
+        Whoever switches into workers calls this afterwards: `handle` for a
+        visit, `__enter__` for workers that call a module before their first
+        read, and a driver that starts or resumes workers itself. Returns an
+        early stop a worker raised, for the caller to raise when it is done.
+        Does nothing on a run with no coalescer, where no worker parks on a call.
+        """
+        stopped = None
+        if self.coalescer is None:
+            return stopped
+        while calls := [
+            (mediator, pending.value)
+            for mediator in mediators
+            if (pending := mediator.pending) is not None and pending.event is Event.CALL
+        ]:
+            outcomes = self.coalescer.run(calls)
+            # No caller is parked on its call from here on: a module that one
+            # resumed worker runs can visit a location another is yet to be
+            # resumed at, and must not find that worker's finished call there.
+            for mediator, _ in calls:
+                mediator.pending = None
+            for mediator, outcome in outcomes:
+                try:
+                    if outcome.error is None:
+                        mediator.pending = mediator.switch(outcome.value)
+                    else:
+                        mediator.pending = mediator.throw(outcome.error)
+                except Exception as exception:
+                    stopped = self._failed(mediator, exception) or stopped
+            # The resumed workers are parked somewhere new.
+            self._reindex_parked()
+        return stopped
+
     def check_dangling_mediators(self) -> None:
         """Surface any worker still parked after the run.
 
@@ -1038,4 +1195,5 @@ class Interleaver:
         # place they would tie the model to its own interleaver in a cycle.
         self.observers = {}
         self.batcher = None
+        self.devices = None
 

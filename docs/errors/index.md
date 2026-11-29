@@ -77,6 +77,10 @@ module never fired.
 | `OutOfOrderError` | ``'<path>.kernel.i0' was requested but the model already ran past it; a `.kernel` site is served only when the module's forward reaches a registered fused kernel`` | [kernel.md](../usage/kernel.md#ordering) |
 | `UserWarning` | ``kernel site '<site>' materializes <x> GiB in <dtype>; pass heads=, query= or key= to request a slice`` (``pass tokens=, heads=`` on `states`; ``pass tokens=, slot= or expert=`` on MoE sites) | [kernel.md](../usage/kernel.md#sites) |
 | `UserWarning` | ``<holder> no longer holds the kernel shim of '<function>'; left as it is``; ``<holder> could not be restored to '<function>': <error>`` (a holder that the trace replaced with a kernel shim was overwritten before the trace exited) | [kernel.md](../usage/kernel.md#limits) |
+| `AttributeError` | ``Cannot set '<name>' on '<path>'; a child envoy takes no new attributes …`` | [envoy.md](../concepts/envoy.md#changing-the-tree) |
+| `AttributeError` | ``Cannot attach '<name>' to '<path>'; this envoy tree is shared by every request this engine serves`` | [vllm.md](../models/vllm.md) |
+| `pickle.PicklingError` | ``Cannot write envoy '<path>' with no model to name it from …`` / ``Envoy '<path>' belongs to a different model …`` | [serialization.md](../developing/serialization.md#envoys-by-reference) |
+| `UnknownPersistentIdError` | ``'<id>': the receiver has no object under this id …`` | [serialization.md](../developing/serialization.md#envoys-by-reference) |
 | `AttributeError` | ``module 'nnsight' has no attribute 'list'`` (or `apply`, `session`, …); ``'Tensor' object has no attribute 'value'`` | [migrating-to-0.8.md](../reference/migrating-to-0.8.md) |
 | `NNsightDeprecationWarning` | ``<name> is deprecated; use <replacement> instead.`` | [migrating-to-0.8.md](../reference/migrating-to-0.8.md#deprecated--warn-under-nnsightdeprecationwarning) |
 

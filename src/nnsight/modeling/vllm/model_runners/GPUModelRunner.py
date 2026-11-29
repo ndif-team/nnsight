@@ -41,10 +41,12 @@ from ....intervention.interleaver import Mediator, OutOfOrderError, dangling_unw
 from ....intervention.serialization import loads
 from ....tracing.tracer import _local, inc
 from ..batching import VLLMBatcher
-from ..collect import dumps_compact
+from ....intervention.coalesce import Coalescer
+from ..coalesce import COALESCE, coalesce_enabled, tokenwise
 from ..fragments import VLLMFragments
 from ..interleaver import VLLMInterleaver
 from ..kernel import register_kernels
+from ..wire import pack, raw
 from ..vllm import VLLM
 
 if TYPE_CHECKING:
@@ -371,6 +373,9 @@ class Requests:
         interleaver.mediators = scheduled
         interleaver.reindex()  # swapped mid-run: the indexes and `busy` follow the new list
         self.nrows = len(spans)
+        # A block can call a module before its first read, so the workers
+        # started above may be parked on calls.
+        interleaver.settle(scheduled)
 
     def unflatten(self, model: "VLLM") -> None:
         """Re-point each worker from its tokens to its row.
@@ -439,6 +444,8 @@ class Requests:
             # Raised by the block after its read: this request's error, deferred
             # like any other, not the collect's, which every request in it shares.
             mediator.exception = exception
+        # The block may go on to call a module with what it read.
+        mediator.interleaver.settle([mediator])
 
     def finish_dangling(self, mediator: Any, taps: frozenset = frozenset(), quiet: bool = False) -> None:
         """Surface a worker still parked when its request has finished.
@@ -569,6 +576,13 @@ class NNsightGPUModelRunner(GPUModelRunner):
         # No envoy: the spans come from the scheduler rather than from an invoke,
         # so the row math never looks at a tree — and there is none to hand it yet.
         interleaver.batcher = VLLMBatcher(None)
+        # This worker reuses one envoy tree across all requests, so refuse attaching
+        # new `nn.Module` attributes inside request blocks.
+        interleaver.shared = True
+        # The requests of a step share its forward: run the module calls their
+        # blocks make once for all of them where the call is token-wise.
+        if coalesce_enabled():
+            interleaver.coalescer = Coalescer(tokenwise())
         # A worker's error must end only its own request, not tear down the engine
         # every other request shares.
         interleaver.defer_exceptions = True
@@ -580,8 +594,9 @@ class NNsightGPUModelRunner(GPUModelRunner):
         self._pipeline_scheduled: list = []
         self._pipeline_sent: dict = {}
         # The map that resolves a serialized request's persistent ids (the interleaver,
-        # every module, the tokenizer) back to this worker's objects. The tree is fixed
-        # after load, so build it once here rather than walk it every step in `add`.
+        # every module and envoy, the tokenizer) to this worker's objects. The tree changes
+        # only in `nnsight_attach`, so build it once here rather than walk it every
+        # step in `add`.
         self.nnsight_persistent_objects = (
             self.nnsight_model._remoteable_persistent_objects()
         )
@@ -938,7 +953,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
         across the group, so each holds the same values, and pickling them on
         every rank would only be thrown away. Under pipeline parallelism each
         stage replies, and the engine merges the replies (see
-        [`merge_collected`][nnsight.modeling.vllm.engines.engine.merge_collected]).
+        [`collected_from`][nnsight.modeling.vllm.engines.engine.collected_from]).
 
         A registered block's values are kept apart from the trace's own because
         they are not the same kind of thing: a name a *trace* saved on several
@@ -1037,24 +1052,34 @@ class NNsightGPUModelRunner(GPUModelRunner):
             primary = entry["sequences"].get(0, {"saves": {}, "registered": {}})
             entry["saves"], entry["registered"] = primary["saves"], primary["registered"]
 
-        # Saves may still be device work in flight; they are about to be pickled.
-        torch.cuda.synchronize()
+        # Saves may still be device work in flight; they are about to be copied out.
+        # With none, the wait would only stall the engine loop behind the step
+        # async scheduling already has in flight.
+        if any(
+            sequence["saves"] or sequence["registered"]
+            for entry in collected.values()
+            for sequence in entry["sequences"].values()
+        ):
+            torch.cuda.synchronize()
 
+        # Tensors leave as byte strings, each owning only its own elements, which
+        # msgpack carries natively; the structure around them is pickled.
         try:
-            return dumps_compact(collected)
+            meta, buffers = pack(collected)
         except Exception:
             # A value that will not pickle is its own request's error. Raised from
             # here it would fail the whole collect, and at tp > 1 leave the other
             # ranks' replies queued for the next call to read as its own.
             for request_id, entry in collected.items():
                 try:
-                    dumps_compact(entry)
+                    pack(entry)
                 except Exception as exception:
                     collected[request_id] = {
                         "error": capture_exception(exception),
                         "sequences": {}, "saves": {}, "registered": {},
                     }
-            return dumps_compact(collected)
+            meta, buffers = pack(collected)
+        return {"meta": meta, "buffers": raw(buffers)}
 
     # ------------------------------------------------------------------
     # Worker-side RPC entry points (called by name via collective_rpc)
@@ -1073,6 +1098,35 @@ class NNsightGPUModelRunner(GPUModelRunner):
         self.nnsight_requests.register(
             registration_id, payload, self.nnsight_persistent_objects, name=name
         )
+
+    def nnsight_attach(self, name: str, payload: bytes, rows: str | None) -> None:
+        """Add a module to the model's tree as ``model.<name>`` (`VLLM.attach`).
+
+        Runs on all ranks, so every rank holds the module and registers it
+        alike, and the ranks share the same calls of it.
+        """
+        module = loads(payload, persistent_objects=self.nnsight_persistent_objects)
+        coalescer = self.nnsight_model.interleaver.coalescer
+        if rows == "span" and coalescer is None:
+            raise ValueError(
+                "a module attached with rows='span' is called through the coalescer, "
+                f"and this engine was built with {COALESCE} off."
+            )
+        # The tree is closed to request blocks, which would change the model
+        # under every other request. This call is the engine's own way in.
+        interleaver = self.nnsight_model.interleaver
+        interleaver.shared = False
+        try:
+            attached = self.nnsight_model._add_envoy(name, module.to(self.device))
+        finally:
+            interleaver.shared = True
+        # A block refers to a module or an envoy by its path; requests from now
+        # on can name the new ones.
+        for envoy in attached.modules():
+            self.nnsight_persistent_objects[f"Module:{envoy.path}"] = envoy._module
+            self.nnsight_persistent_objects[f"Envoy:{envoy.path}"] = envoy
+        if rows is not None and coalescer is not None:
+            coalescer.register(module, rows)
 
     def nnsight_clear_registered(self, registration_id: str) -> None:
         """Stop running a block and drop what it has not handed back."""
@@ -1093,5 +1147,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
         been aborted. A number that only grows across requests means workers are
         outliving their requests — a finished one is freed in `collect_nnsight`,
         an aborted one when its stream is closed (see the async and serve backends).
+        A request nothing collects for (untraced, with no edit installed) is
+        dropped at the next step, off the scheduler's finished set.
         """
         return len(self.nnsight_requests.requests)

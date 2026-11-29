@@ -64,18 +64,25 @@ vLLM's built-in `SamplingParams.extra_args` — a dict field that survives both 
 boundary; for each mediator with a non-`None` `batch_group`:
 
 ```python
-param.extra_args = {"nnsight_mediator": dumps(mediator)}
+param.extra_args = {"nnsight_mediator": dumps(mediator, tree=self)}
 ```
 
 `dumps` is the source-based pickler (see [serialization.md](./serialization.md)), so
 the mediator's block recompiles against the worker's Python; its `__globals__`
-(including referenced user variables) travel with it. Trace-level sampling kwargs
-fill in any `SamplingParams` field still at its default.
+(including referenced user variables) travel with it. The block names `model`, and
+`tree=self` makes every envoy of the model's tree travel as `Envoy:<path>`: the worker
+wraps the same model at the same paths and resolves each to a copy made for the
+request, so a request's payload is a few hundred bytes. An envoy holding state the
+worker lacks (an alias, a wrapper subclass's class) goes by value. Trace-level
+sampling kwargs fill in any `SamplingParams` field still at its default.
 
 On the worker, `Requests.add` (`GPUModelRunner.py`) deserializes each new
 request's mediator with `loads(..., persistent_objects=model._remoteable_persistent_objects())`
-(the tokenizer resolves by persistent ID). Requests with no nnsight payload — other
-tenants sharing the engine — are skipped.
+(the tokenizer and every envoy resolve by persistent ID). The worker's tree is
+built once at load and marked `interleaver.shared = True`: a block that mounts a
+module on it (`model.sae = module`) gets an `AttributeError`, since the module would
+reach every later request. Requests with no nnsight payload, from other tenants
+sharing the engine, are skipped.
 
 ## The interleaver entry points
 
@@ -129,6 +136,34 @@ recomputed every step:
   tokens]`, `mediator.start(interleaver)` on first schedule, and keeps finished
   workers scheduled only if they still hold caches. It orders by the step's
   `InputBatch.req_ids` — **batch order, not scheduler order**.
+- `scope(model)` ends with `interleaver.settle(scheduled)`, and `serve_result`
+  with `settle([mediator])`: a worker the runner started or resumed itself may
+  be parked on a module call (see
+  [interleaver-internals.md](interleaver-internals.md#interleaversettle--module-calls-made-by-workers)).
+  The worker's interleaver holds a `Coalescer` built with the predicate
+  `tokenwise()` of `modeling/vllm/coalesce.py` unless `NNSIGHT_VLLM_COALESCE`
+  is falsy. The predicate names the token-wise classes the way
+  `parallel_envoys` names the parallel ones: the torch and vLLM linear, norm and
+  embedding classes and `LogitsProcessor`, with vLLM's `RMSNorm` only when
+  called without a residual. Under tensor parallelism every rank runs every
+  block and must make the same module calls, since a shared call of a parallel
+  layer runs a collective. Every rank holds the same classes and sees the same
+  arguments, so every rank shares the same calls with no message between them.
+  A result of `None` (the logits processor returns nothing off rank 0) is each
+  caller's `None`. A shared call that raises on one rank only
+  leaves that rank making per-request calls while the others made one, and the
+  ranks' collectives stop matching; a per-request call that raises on one rank
+  only does the same without coalescing.
+- `VLLM.attach(name, module, rows)` serializes a module once and calls
+  `nnsight_attach` on every worker (`collective_rpc`, as `nnsight_register`
+  does for an edit). The runner moves the module to its device, sets it on its
+  model's tree, adds the new `Module:<path>` ids to
+  `nnsight_persistent_objects` (the table is otherwise built once, at load), and
+  registers the module with the coalescer when `rows` is given. The client sets
+  the same attribute on its own tree after the workers have, so a block's
+  `Module:model.<name>` id resolves. Every rank runs the handler, so every rank
+  holds the module and shares the same calls of it; an attached module is
+  replicated and runs no collective.
 - `unflatten(model)` re-points each scheduled worker to `[row, 1]` for the
   per-request logits/samples tensors.
 - `match(request_ids)` reconciles engine ids with worker ids — vLLM appends
@@ -168,13 +203,15 @@ them; the `Interleaver` brackets the gather (see the module docstring of
   dropped. The graph-replay path is not covered: `VLLMInterleaver.replay`
   (`interleaver.py`) trims a padded tap tensor with `t[:total]`, which is still
   dim-0-only.
-- `VLLMBatcher.narrow` also honours `NNSIGHT_VLLM_CLONE_READS`, which serves each
-  worker a copy of its span instead of a view. Read from the environment, not
-  `CONFIG`, and once per batcher: the one that narrows is built in the worker
-  (`GPUModelRunner.load_model`), so a client-side `CONFIG` field would never reach
-  it. Taps go through the same handoff and are covered. Nothing then aliases
-  engine memory, so `_copy_into` writes back the unchanged value and only a swap
-  (through `widen`) lands; the user-facing trade is in
+- `VLLMInterleaver.handle` honours `NNSIGHT_VLLM_CLONE_READS`: a visit some
+  worker or cache reads is served from one clone of the value, and unless a
+  worker swapped it, `_copy_into` writes the clone back over the live value so
+  in-place edits land. Read from the environment, not `CONFIG`, when the worker
+  builds the interleaver (`GPUModelRunner.load_model`), so a client-side `CONFIG`
+  field would never reach it. Taps go through the same `handle` and are covered.
+  A fragment is not cloned: `whole` already returns a fresh tensor (vLLM's
+  collectives are out-of-place), and `split` returns a new one, which `handle`
+  passes on like a swap. The user-facing trade is in
   [models/vllm.md](../models/vllm.md#serving-copies-instead-of-views).
 
 The gather lives on the interleaver, not the batcher, because `Batcher.narrow` runs
@@ -186,8 +223,10 @@ however many workers read it. See [batching-internals.md](./batching-internals.m
 
 ## Sync result collection
 
-`NNsightLLMEngine(LLMEngine)` (`engines/engine.py`) overrides only `step()`: after
-`super().step()`, for **every** finished request (not only traced ones) it calls
+`NNsightLLMEngine(LLMEngine)` (`engines/engine.py`) overrides `add_request()`, to
+note which requests carried a block or named edits, and `step()`: after
+`super().step()`, for those finished requests — or for **every** finished request
+while an edit is installed, since a registered block runs on all of them — it calls
 `collective_rpc("collect_nnsight", args=(finished, finished, by_id))` — the third
 argument is the finished `RequestOutput`s, which the worker cannot build and needs
 in order to serve `tracer.result` — unpickles the one reply that carries values, and
@@ -208,7 +247,7 @@ otherwise fold a sweep's per-request values into one.
 
 `collect_nnsight(request_ids, finished_request_ids, outputs=None)` runs on the
 worker and returns
-`pickle.dumps({engine_id: {"error", "sequences": {index: {"saves", "registered"}}}})`. In one
+`{engine_id: {"error", "sequences": {index: {"saves", "registered"}}}}` in the wire form of `wire.pack`: the structure pickled with a slot where each tensor was, and each tensor as a byte string. In one
 loop over one `Request` record per in-flight request (its traced worker, its
 registered copies, what they left behind, any deserialization error) it harvests
 what finished, takes the registered values, serves `tracer.result`, throws
@@ -314,10 +353,12 @@ defaults `enable_prefix_caching=False`; `_warn_if_prefix_caching` warns when an
 edit is installed on an engine built with it on.
 
 **Logits and saves.** vLLM's sampler copies its logits before it scales them, so
-a saved `model.logits` stays what the block read. Pickling a tensor writes its whole storage, and a block's
-reads are rows narrowed out of the step's buffers, so `collect_nnsight` ships
-each saved view as a copy of itself (`collect.dumps_compact`, a pickler whose
-`reducer_override` clones a tensor that views a larger storage).
+a saved `model.logits` stays what the block read. A block's reads are rows narrowed out of the step's
+buffers, so `collect_nnsight` ships each saved tensor as a byte string of its own elements
+(`wire.pack`: a view is cloned, a device tensor is copied to pinned host memory once), which
+msgpack carries natively and vLLM's multiprocess executor can pickle. A tensor inside a container
+`pack` does not walk (a dataclass, an output object) stays in the pickled structure, written as a
+copy of itself (`collect.dumps_compact`). The client rebuilds each tensor on the device it was saved on.
 
 ## Serving over HTTP — the `serve/` package
 
@@ -329,23 +370,27 @@ the meta model, and a server holds one dispatched async `VLLM`.
   mode="async", dispatch=True, ...)`, optionally guards requests with an
   `ndif-api-key` header, and `uvicorn.run`s the app. Default host is loopback; it
   warns on `0.0.0.0` since it runs client-sent code.
-- `serve/server.py` — a FastAPI app. `POST /v1/nnsight/generate` takes a
-  `RequestModel.serialize(tracer)` blob, `_build_tracer` deserializes it
-  (`RequestModel.deserialize`, plus restoring `tracer.node`), calls `prepare` +
-  `_attach_mediators`, runs each invoke through the engine, collects saves via
-  `collect_nnsight`, and `torch.save`s `{"saves", "error"}` back (saved values only;
-  a build or runtime error rides `error` with its real type + traceback). Worker
-  building is synchronous (all before the first `await`), so concurrent requests
-  never interleave on the shared interleaver. `POST /v1/nnsight/register/{id}` and
-  `.../clear` install and drop a block on the server's engine — the HTTP form of the
-  `collective_rpc` an in-process `model.edit()` makes. `GET /health` reports
-  readiness, and `_ready()` is what every endpoint calls first.
-- `serve/http.py` — the headers, timeouts, and non-200 handling both client halves
+- `serve/server.py`: a FastAPI app. `POST /v1/nnsight/generate` unpickles
+  `(prompts, params, lora_requests)` (one entry per invoke), submits each invoke to
+  `model.vllm_entrypoint.generate`, collects saves via `acollect` (`collect_nnsight`),
+  and returns `{"saves": all_saves, "error": first_error}` as a `wire.frame` (saved values
+  only; an unpickling, generation, or worker intervention error is returned in `error`
+  with its original type name and traceback). Each invoke's serialized `Mediator` arrives
+  in `SamplingParams.extra_args["nnsight_mediator"]` and passes through the server to
+  the workers as opaque bytes. `POST /v1/nnsight/register/{id}` and `.../clear` install
+  and remove a persistent block on the server's engine via `collective_rpc`, the HTTP
+  counterpart of an in-process `model.edit()`. `GET /health` reports readiness, and
+  every endpoint calls `_ready()` first.
+- `serve/http.py`: the headers, timeouts, and non-200 handling both client halves
   share: `LocalServeBackend` sending a trace and `ServeRegistration` sending a block.
-- `serve/backend.py` — `LocalServeBackend(Backend)`, the client side of `serve=url`:
-  serializes the trace, POSTs it, `torch.load`s the result, `raise_deferred`s any
-  error, `mark`s the saves, and `push`es them into the caller's frame — so reading a
-  `.save()`d variable after the block works exactly as locally.
+- `serve/backend.py`: `LocalServeBackend(Backend)`, the client side of `serve=url`.
+  Calls `tracer.prepare` and `model._attach_mediators` on the client's meta model to
+  build `(prompts, params, lora_requests)` with each invoke's `Mediator` serialized into
+  `SamplingParams.extra_args["nnsight_mediator"]` (errors in `prepare` or
+  `_attach_mediators` raise here before anything is sent), cancels the client's
+  interleaver, clears `shared_locals`, pickles and POSTs the request tuple,
+  `unframe`s the response into CPU tensors, calls `raise_deferred` on `error`, marks the saved values
+  with `mark`, and writes them into the caller's frame with `push`.
 
 ## Lifecycle (sync, end-to-end)
 

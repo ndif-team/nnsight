@@ -1,7 +1,6 @@
 """The request table's exit: what the engine lets go of when a request leaves;
 and what an earlier pipeline stage sends home at collect."""
 
-import pickle
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +9,7 @@ import torch
 pytest.importorskip("vllm")
 
 from nnsight.intervention.interleaver import Mediator
+from nnsight.modeling.vllm.engines.engine import collected_from
 from nnsight.modeling.vllm.model_runners.GPUModelRunner import (
     NNsightGPUModelRunner,
     Request,
@@ -60,7 +60,7 @@ def test_a_stage_whose_saves_are_not_needed_sends_none_home(monkeypatch):
     request.mediator.saves = {id(down_proj_weight)}
     runner.nnsight_requests.requests[request.id] = request
 
-    collected = pickle.loads(runner.collect_nnsight([request.id], [request.id]))
+    collected = collected_from([runner.collect_nnsight([request.id], [request.id])])
 
     assert collected["probe"]["saves"] == {}
     assert request.id not in runner.nnsight_requests.requests

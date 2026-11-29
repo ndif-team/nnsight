@@ -115,7 +115,7 @@ paths in `test_language.py` (`skipif(not peft_installed)`).
 | `test_backward.py` | `with tensor.backward():` gradient access |
 | `test_saving.py` | `save()` / `.save()` (function and method forms), nested saves, thread safety |
 | `test_editing.py` | `model.edit(...)`, edit-with-attachment, edit serialization |
-| `test_serialization.py` | source-based `dumps`/`loads`, lambdas, recursion, local env, linecache, `remote="local"` simulation, server execution, model keys |
+| `test_serialization.py` | source-based `dumps`/`loads`, lambdas, recursion, local env, linecache, `remote="local"` simulation, server execution, model keys, envoys by reference, payload copies |
 | `test_remote_backend.py` | `AsyncRemoteBackend` websocket status stream consumption |
 | `test_ndif.py` | `nnsight.ndif` helpers (register, status, env comparison, `pull_env`) offline |
 | `test_modeling.py` | `_update`/meta device/loadable/meta/scan/import path/remotable/remote env, HF + Transformers construction, status display, backend threading |
@@ -168,7 +168,9 @@ in `SamplingParams.extra_args`. TP tests use Qwen2.5-0.5B; single-rank tests use
 | `test_tensor_parallel.py` / `test_deepseek.py` | sharded read/edit; a second sharded architecture (MLA + expert parallelism) |
 | `test_moe_batching.py` | deferred-reduce partials gather on read |
 | `test_taps.py` | tracing an engine replaying CUDA graphs, at declared taps |
+| `test_clone_reads.py` | `NNSIGHT_VLLM_CLONE_READS`: kept reads hold what was computed, in-place edits land, one rank and two |
 | `test_registration.py` | blocks installed on the engine, applying to every request |
+| `test_attach.py` | modules attached to the engine's model, token-wise and span probes shared between requests |
 | `test_chunked_prefill.py` / `test_preemption.py` | a traced prompt is prefilled whole; a preempted request comes back whole |
 | `test_lora.py` | interventions on a request carrying an adapter |
 | `test_requests.py` | client/worker cleanup, batch isolation, concurrency |

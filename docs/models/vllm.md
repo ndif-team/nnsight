@@ -109,12 +109,104 @@ sequence). Greedy decoding is `temperature=0.0`; vLLM's default is `1.0`.
 
 ### Replacing a value keeps its rows
 
-An in-place write (`out[0][-1] += v`, `mlp.output[:] = 0`) always fits. A *replacement* —
-`layer.output = t` — is spliced back into the running batch as given, so it must carry the same
-rows the block owns; nothing checks. A wrong leading dimension can surface as a device-side assert,
-which poisons the CUDA context and takes the engine and every request in it. In a patching sweep
-with a donor from a different prompt length, slice to the rows you write
-(`served[POS] = donor[POS]`) rather than handing back a shorter tensor.
+An in-place write (`out[0][-1] += v`, `mlp.output[:] = 0`) always fits. A *replacement*,
+`layer.output = t`, is written over the rows the block owns, so it must have their shape, sit on
+their device, and keep the containers of the value it replaces (a tuple of the same length, a
+dict with the same keys). One that does not raises `ValueError` at the assignment, in that
+request only. In a patching sweep with a donor from a different prompt length, slice to the rows
+you write (`served[POS] = donor[POS]`) rather than handing back a shorter tensor.
+
+### Module calls of several requests run as one
+
+A block can call a module itself, as a logit lens does with `model.model.norm(...)` and
+`model.logits_processor(model.lm_head, ...)`. When several requests of one engine step call the
+same module, nnsight runs one call on all their rows and gives each request its rows of the
+result. Replacements several requests assign at one layer are likewise written in one pass.
+
+A call is shared only between requests that pass the same kinds of arguments (tensors of the
+same dtype, device and row shape; equal plain values), and only when the call is token-wise:
+each output row computed from its own input row, the arguments left as they were. Which calls
+are is fixed by the module's class (`modeling/vllm/coalesce.py`), subclasses included:
+
+| Class | Shared |
+|---|---|
+| `torch.nn.Linear`, `LayerNorm`, `RMSNorm`, `Embedding` | every call |
+| vLLM `ColumnParallelLinear`, `RowParallelLinear`, `VocabParallelEmbedding` (so `qkv_proj`, `gate_up_proj`, `lm_head`), and a LoRA-wrapped linear | every call |
+| vLLM `LogitsProcessor` | every call |
+| vLLM `RMSNorm` | `norm(x)` only; `norm(x, residual)` adds and normalizes in place, so it runs for each request alone |
+
+A module of any other class runs for each request alone: attention, an MLP called as a whole,
+a decoder layer, a pooler, Gemma's `GemmaRMSNorm`. So does a shared call that raises or returns
+something that is not one row per input row, and any call with an argument that is neither a
+tensor, a module, nor a plain value.
+
+- Do not call attention or a whole decoder layer from a block. They read the engine's state
+  for the whole step, and with several requests in the step the call ends the engine with a
+  CUDA illegal memory access. This is the same with coalescing off.
+- A module you bring with the block (a probe, an SAE) is copied into every request, so its
+  calls are never shared. Attach it to the engine instead (next section).
+
+### Attaching a module of your own
+
+`model.attach(name, module, rows=None)` sends a module to the engine once, with its weights,
+and adds it to the model's tree on every worker as `model.<name>`. A block then calls it like
+any module of the model, and the requests of an engine step can share the call:
+
+```python
+# MyDictionary and MeanProbe are modules of yours; MeanProbe is written out below.
+model.attach("features", MyDictionary(4096), rows="token")
+model.attach("harm_probe", MeanProbe(4096), rows="span")
+
+with model.trace(temperature=0.0, max_tokens=1) as tracer:
+    for prompt in prompts:
+        with tracer.invoke(prompt):
+            out = model.model.layers[20].output
+            stream = (out[0] + out[1]).clone()             # [tokens, hidden], this request's
+            active = model.features(stream).save()         # [tokens, features]
+            score = model.harm_probe(stream).save()        # [2]
+```
+
+`rows` states how the module treats rows. nnsight takes it as given and checks nothing, so a
+module that lets one request's rows into another's result leaks between requests.
+
+| `rows` | The module | How it is called |
+|---|---|---|
+| `None` | anything | Nothing is stated. Its calls and its children's are shared only when the module's class is in the table above, as the model's are: `model.probe.projection(x)` is shared when `projection` is an `nn.Linear`, and a module of a class of your own runs for each request alone. |
+| `"token"` | computes each output row from its own input row, and leaves its arguments unchanged | One call on every request's rows; each request gets its rows of the result. |
+| `"span"` | reduces over each request's own rows: pooling over a prompt's tokens, distances between them | A block calls `module(rows)`, with `rows` the first positional argument and the only tensor. It is run as `module(rows, sizes=[n_1, ..., n_K])` on the K requests' rows concatenated and returns a tensor or a list K long; request `i` gets item `i`. A request alone is `K = 1`. |
+
+A span module is written for the batch:
+
+```python
+class MeanProbe(torch.nn.Module):
+    def __init__(self, width):
+        super().__init__()
+        self.readout = torch.nn.Linear(width, 2)
+
+    def forward(self, rows, sizes):                        # rows: [n_1 + ... + n_K, width]
+        means = torch.stack([span.float().mean(0) for span in rows.split(sizes)])
+        return self.readout(means)                         # [K, 2]: one row per request
+```
+
+It may return a tensor with one row per request or a list of K values of different shapes
+(a `[n_i, n_i]` distance matrix per request). If the shared call raises or its result is not K
+long, each request's call is made alone, and a request whose own call fails gets that error.
+
+- Each worker moves the module to its device and leaves its dtype alone; the hidden states are
+  the model's dtype (`rows.float()` for an fp32 probe).
+- On `mode="async"` use `await model.aattach(...)`. An `nnsight-serve` engine cannot be
+  attached to yet, and there is no detach: the module stays for the engine's life.
+- `rows="span"` needs coalescing; with `NNSIGHT_VLLM_COALESCE=0` the attach raises.
+- `sizes` is added only to a call that is parked. `model.harm_probe(stream, hook=True)` reaches
+  the module as written, so pass `sizes=[len(stream)]` yourself there.
+- The module must be an object of its own: one already in the model's tree, or holding one of
+  the model's modules, is an error. To use `lm_head` in a probe, call it from the block.
+- During generation a decode step serves one row per request, so a span module called there
+  sees one token. Pooling across generated tokens needs state of your own.
+- A shared call runs a larger batch than each request's own call would, so bf16 results can
+  differ in the last bits, the same way a request's numbers depend on the batch it ran in.
+- `NNSIGHT_VLLM_COALESCE=0` in the environment before `VLLM(...)` runs every call for its
+  request alone.
 
 ### `.skip()` needs the whole step
 
@@ -723,18 +815,14 @@ ops later, so `layers[8].output[0].save()` comes back holding a later layer's da
 is `.clone()` or a reduction before `.save()` (`(out[0] + out[1]).mean(0).cpu().save()`), which is
 easy to forget and silent when forgotten.
 
-`NNSIGHT_VLLM_CLONE_READS=1` makes the trade once, for a whole engine: every value handed to a block
-is a private copy of the request's own rows, so `.save()`, `tracer.cache()` and appends under
-`tracer.iter` keep what was computed. Set it in the environment before `VLLM(...)` builds the engine
-(the copies are made in the worker process), not in `CONFIG`. It costs one allocation per module
-read per step, and **in-place edits do not survive it** — they write to the copy. Assign the edited
-value back instead, which lands under either setting:
-
-```python
-out = model.model.layers[10].output
-out[0][:] += v                                    # alone, dropped under CLONE_READS
-model.model.layers[10].output = out               # lands under either setting
-```
+`NNSIGHT_VLLM_CLONE_READS=1` does the cloning for a whole engine. Each step, a location some block
+or `tracer.cache()` reads is copied once, every reader is served its rows of the copy, and in-place
+edits to the copy are copied back into the engine's buffer. So `.save()`, `tracer.cache()` and
+appends under `tracer.iter` keep what was computed, and in-place edits still land. Set it in the
+environment before `VLLM(...)` builds the engine (the copy is made in the worker process), not in
+`CONFIG`. It costs one copy and one copy-back per read location per step, however many reads. A
+kept uncloned value pins that step's whole copy, every request's rows, until its request's saves
+are collected.
 
 ## Where an error comes from
 
@@ -780,6 +868,7 @@ False ...}`.
 - **One prompt per invoke** — no `tracer.invoke(["a", "b"])`.
 - **`.skip()` is effectively unsupported** — see [`.skip()` needs the whole step](#skip-needs-the-whole-step).
 - **No `tracer.barrier(n)`** — each invoke is its own request and the engine schedules them independently, so the blocks never run against the same forward. Calling it raises rather than hanging.
+- **No mounting a module inside a block** (`model.sae = module`): the worker runs every request's block against one tree it built at load, so the module would reach every later request. The worker raises `AttributeError`, which arrives as a `RuntimeError` carrying it (see [Where an error comes from](#where-an-error-comes-from)). Keep per-request values in the block's own variables.
 - **No speculative decoding** — a speculative step scores several draft tokens per request, and a block is scoped to one logits row and one sampled token per request. `VLLM(..., speculative_config=...)` raises `NotImplementedError` before anything is built.
 - **No batch-sharded sampling** — each tensor-parallel rank then samples only the requests it owns, and a block's logits are scoped to the whole batch. `VLLM(..., enable_batch_sharded_sampling=True)` raises `NotImplementedError` before anything is built.
 - **No data parallelism** — vLLM answers the call that brings a request's saved values back from its first engine only, so `VLLM(..., data_parallel_size=N)` with `N > 1` raises `NotImplementedError` before anything is built. Use `tensor_parallel_size`, or one `VLLM` per GPU.

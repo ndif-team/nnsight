@@ -5,10 +5,12 @@ output carries them. The engine knows when a request finishes, which is when its
 worker has nothing left to run, so that is where they are fetched and attached to
 the output the request produced.
 
-Every finished request is collected for, not only the traced ones: a registered
-block (see [`nnsight.modeling.vllm.registration`][nnsight.modeling.vllm.registration])
+While a block is registered (see
+[`nnsight.modeling.vllm.registration`][nnsight.modeling.vllm.registration]),
+every finished request is collected for, not only the traced ones: the block
 runs on requests nnsight never created, and this is the one place their values
-can be handed back on the output they belong to.
+can be handed back on the output they belong to. With none registered, only a
+traced request is.
 """
 
 from __future__ import annotations
@@ -17,6 +19,8 @@ import pickle
 from typing import Any
 
 from vllm.v1.engine.llm_engine import LLMEngine
+
+from ..wire import unpack
 
 
 def merge_saves(reports: list[dict]) -> dict:
@@ -54,8 +58,8 @@ def merge_saves(reports: list[dict]) -> dict:
     return merged
 
 
-def merge_collected(payloads: list) -> dict:
-    """Combine the replies to ``collect_nnsight`` into one entry per request.
+def merge_collected(replies: list[dict]) -> dict:
+    """Combine the unpacked replies to ``collect_nnsight`` into one entry per request.
 
     The first tensor-parallel rank of each pipeline stage replies, and the
     other ranks reply ``None``: without pipeline parallelism that is one
@@ -65,7 +69,6 @@ def merge_collected(payloads: list) -> dict:
     ``_reports_saves``). Saves and registered values are taken the last
     stage's first (`merge_saves`), and so is the error, a real one over a stop.
     """
-    replies = [pickle.loads(payload) for payload in payloads or () if payload is not None]
     if len(replies) == 1:
         return replies[0]
     merged: dict[str, dict] = {}
@@ -128,7 +131,21 @@ def attach(output: Any, entry: dict) -> None:
     ]
 
 
-async def acollect(engine: Any, request_id: str, output: Any = None) -> dict | None:
+def collected_from(replies: list, device: Any = None) -> dict:
+    """The values in the replies to a ``collect_nnsight`` call, by request id.
+
+    Only the first tensor-parallel rank of each pipeline stage replies with
+    values; the rest reply ``None``. A reply is the wire form of
+    [`pack`][nnsight.modeling.vllm.wire.pack]; tensors land on the device they
+    were saved on, or on ``device`` when given. Several stages' replies are
+    combined by `merge_collected`.
+    """
+    return merge_collected(
+        [unpack(reply["meta"], reply["buffers"], device) for reply in replies or () if reply is not None]
+    )
+
+
+async def acollect(engine: Any, request_id: str, output: Any = None, device: Any = None) -> dict | None:
     """One finished request's collected values.
 
     The awaitable form, for the engines whose ``collective_rpc`` is a coroutine.
@@ -137,16 +154,28 @@ async def acollect(engine: Any, request_id: str, output: Any = None) -> dict | N
     call that winds the request's workers up and frees what they held. Every rank
     is called, since each has workers to wind up, but only the first
     tensor-parallel rank of each pipeline stage replies with values; the rest
-    reply ``None`` (see `merge_collected`).
+    reply ``None``. Tensors land on ``device`` when given (see `collected_from`).
     """
     ids = [request_id]
     args = (ids, ids) if output is None else (ids, ids, pickle.dumps({request_id: output}))
     replies = await engine.collective_rpc("collect_nnsight", args=args)
-    return merge_collected(replies).get(request_id)
+    return collected_from(replies, device).get(request_id)
 
 
 class NNsightLLMEngine(LLMEngine):
-    """An engine that attaches each finished request's saved values to its output."""
+    """An engine that attaches each finished request's saved values to its output.
+
+    `VLLM._load_sync` swaps this class onto vLLM's engine rather than building
+    it, and sets the two attributes `step` reads: ``nnsight_owed``, the requests
+    that carried a block or named edits, and ``nnsight_edits``, the model's
+    installed edits.
+    """
+
+    def add_request(self, request_id: str, prompt: Any, params: Any, *args: Any, **kwargs: Any) -> str:
+        extra_args = getattr(params, "extra_args", None) or {}
+        if "nnsight_mediator" in extra_args or "nnsight_edits" in extra_args:
+            self.nnsight_owed.add(request_id)
+        return super().add_request(request_id, prompt, params, *args, **kwargs)
 
     def abort_request(self, request_ids: list[str], internal: bool = False) -> None:
         super().abort_request(request_ids, internal)
@@ -158,9 +187,18 @@ class NNsightLLMEngine(LLMEngine):
     def step(self) -> Any:
         outputs = super().step()
 
-        # The outputs ride along so a block parked on `tracer.result` can be
-        # served: the value it is waiting for is assembled here, not in the worker.
-        by_id = {output.request_id: output for output in outputs if output.finished}
+        # Only a request that carried a block is owed anything, unless an edit is
+        # installed, which runs on every request. A collect for the rest would
+        # find nothing and still wait behind the step already in flight. The
+        # outputs ride along so a block parked on `tracer.result` can be served:
+        # the value it is waiting for is assembled here, not in the worker.
+        finished = [output for output in outputs if output.finished]
+        by_id = {
+            output.request_id: output
+            for output in finished
+            if self.nnsight_edits or output.request_id in self.nnsight_owed
+        }
+        self.nnsight_owed.difference_update(output.request_id for output in finished)
         if not by_id:
             return outputs
 
@@ -171,7 +209,7 @@ class NNsightLLMEngine(LLMEngine):
         replies = self.engine_core.collective_rpc(
             "collect_nnsight", args=(finished, finished, pickle.dumps(by_id))
         )
-        collected = merge_collected(replies)
+        collected = collected_from(replies)
         for output in outputs:
             entry = collected.get(output.request_id)
             if entry is not None:

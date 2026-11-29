@@ -36,7 +36,7 @@ class NNsightGPUWorker(Worker):
         request_ids: list[str],
         finished_request_ids: Optional[list[str]] = None,
         outputs: Optional[Any] = None,
-    ) -> Optional[bytes]:
+    ) -> Optional[dict]:
         """Return this worker's saved values, as ``collective_rpc`` reaches it here.
 
         ``outputs`` arrives pickled (see ``NNsightLLMEngine.step``): the RPC is
@@ -70,6 +70,10 @@ class NNsightGPUWorker(Worker):
         ``name`` is what requests may address it by (``edits=[...]``).
         """
         return self.model_runner.nnsight_register(registration_id, payload, name=name)
+
+    def nnsight_attach(self, name: str, payload: bytes, rows: str | None) -> None:
+        """Add a module to this worker's model tree (``collective_rpc``)."""
+        return self.model_runner.nnsight_attach(name, payload, rows)
 
     def nnsight_clear_registered(self, registration_id: str) -> None:
         """Remove a registration from this worker (``collective_rpc``)."""
