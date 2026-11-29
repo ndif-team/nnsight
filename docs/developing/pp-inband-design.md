@@ -212,3 +212,102 @@ cost of the transport itself, see "Costs and limits".
   a step, so nothing outlives its request.
 - Values are the block's own reads, a step's worth at a time; a byte budget
   on them is still a choice to make, as before.
+
+## Known problems, not fixed
+
+Each was reproduced on Qwen2.5-0.5B with vLLM 0.27.1, and the first two
+again with vLLM 0.33; the other three were not rechecked there. None occurs
+in the benchmark's workloads (nnbench), whose generation loops read the
+step's logits every step and whose module calls are to the final norm, the
+head and the logits processor, all on the last stage.
+
+- **A `tracer.iter[:]` loop that only writes a later stage's module never
+  ends on the earlier stage.** With `layers[20].mlp.output = v` as the whole
+  loop body, the trace finished at PP=1 and hung at PP=2 until the 300 s
+  timeout. `chase` absorbs a write to another stage's module at once, without
+  waiting for the step it belongs to, so the earlier stage's copy runs
+  through the unbounded loop without ever parking. A bounded loop
+  (`tracer.iter[:n]`) ends, and so does a loop that reads anything each
+  step. The fix has to give an absorbed write a step, as `_produced` gives a
+  read one, which changes when every absorbed write returns.
+- **Calling a tensor-parallel layer that an earlier stage holds fails or
+  returns one rank's width.** At TP=2 PP=2, calling layer 2's `down_proj`
+  from the block raised `mat1 and mat2 shapes cannot be multiplied (11x4864
+  and 2432x896)` on the last stage, and layer 2's `qkv_proj` returned width
+  576 where TP=2 PP=1 returns 1152. The state fetched from the owning stage
+  is the column peer's shard, and the call on it runs as a plain module with
+  no gather. Calls to modules that are not sharded (a norm) and to the head
+  are correct at TP=2 PP=2 (`test_tp_pp_remote_calls_match_tp_reference`).
+- **A block that fails while it is served the logits or samples is not
+  announced to the earlier stages until the next step.** The client still
+  gets the real error: the engine's merge prefers the last stage's real
+  error, and the earlier stages' copies are ended quietly at collect.
+- **Each step waits for the previous stage's activations at the top of
+  `execute_model`,** because the stage's values are taken out of
+  `intermediate_tensors.tensors` there, before vLLM itself would first touch
+  them. The cost was not measured.
+- **A stage before the last that saw a cache observation sends home all of
+  its saves,** not only the cache. The engine keeps the last stage's value
+  for every name both have, so the extra copies cost transfer only.
+
+## A value that is only exported
+
+A value a block reads and saves crosses the stages. `PPInterleaver.serving`
+clones whatever a stage serves its own copy of the block and sends it, with no
+knowledge of how the block uses it:
+
+- a first-stage layer that is only saved is cloned there, sent forward to
+  every later stage, saved by the last stage's copy and returned in its
+  collect reply;
+- a last-stage layer that is only saved is also sent back to the earlier
+  stages, whose copies drop it.
+
+The cost of these transfers was not measured. `tracer.cache()` already avoids
+them: an observation stays on the stage that holds the module, and the
+stages' caches are unioned at collect.
+
+`Envoy.export` is the call for a value a trace only keeps. It states the
+intent at the site, before the value is read, since by the time `.save()`
+runs the block already holds a tensor and the other stages have already
+waited for its bytes:
+
+```python
+handle = layer.export()      # the owner writes to its store; every stage gets the handle
+value = layer.output         # the owner serves it; the other stages receive the bytes
+```
+
+- The owning stage waits at the site as `.output` does and writes the value
+  to its export store (`store.py`, an engine built with `export_dir`). It
+  marks the read on the worker's record (`Worker.exporting`), and `serving`
+  leaves a marked read out of the outbox.
+- Every other stage returns the handle at once and asks for nothing.
+- The handle needs no communication: every stage runs the same block for the
+  same request, so each names the export the same way, `{"key": [owning
+  stage, request, worker, export count]}`. The owner writes that key into its
+  index beside the record, and `store.read(handle)` finds the record by key
+  once `export_flush()` has returned.
+- `select=` picks what is written out of the output (`layer.export(lambda
+  out: out[0])`). It runs on the owner, the only stage that has the tensor.
+  Without it the whole output is written, one record per tensor of a tuple.
+- On one stage the call returns the store's own record, which `read` takes
+  too.
+- A module more than one stage holds (a container, a module built on two
+  stages) has no one owner, and `export` of it raises.
+
+An export and a read at the same site are served in one visit on the owner,
+in either order: one block making a read, a read, a write and a read at one
+module and then moving to a later module was served all of them (CPU check on
+this code). Returning to an earlier site afterwards raises `OutOfOrderError`
+as it does today. On a PP=2 engine an export and a read of the same layer, on
+each stage and at each of three decode steps, gave a file equal to the read
+(`test_an_exported_layer_of_each_stage_reads_back_as_saved`). The same block
+on a PP=2 engine built with `mode="async"`, flushed with `await
+model.aexport_flush()`, gave six equal tensors of six (a one-off run, not a
+test in the suite; the awaited flush itself is tested on one GPU in
+`tests/vllm/test_async.py`).
+
+Not done:
+
+- `tracer.cache()` returning handles, which would reuse a path that is
+  already tied to modules and local to each stage.
+- The transfer an export saves was not measured.

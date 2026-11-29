@@ -702,6 +702,26 @@ class Envoy:
         modules override this to return the whole tensor."""
         return self.interleaver.parameter(self, name)
 
+    def export(self, select: Callable[[Any], Any] | None = None) -> Any:
+        """Write the module's output to the engine's export store; return a handle to it.
+
+        For a value a trace only keeps: it leaves the model's process through
+        a file and the trace returns the handle, where ``.output`` followed
+        by ``.save()`` returns the tensor. Waits for the module as ``.output``
+        does, so the two can be used at the same site in either order::
+
+            model = VLLM("...", export_dir="/data/acts")
+            with model.trace(prompt):
+                handles = nnsight.save([layer.export(lambda out: out[0]) for layer in model.model.layers])
+            model.export_flush()
+            first = nnsight.modeling.vllm.store.read(handles[0])
+
+        ``select`` picks what to write out of the output (a part of a tuple, a
+        slice); it runs where the module does. The whole output is written
+        without it, and must then be a tensor or a sequence of tensors.
+        """
+        return self.interleaver.export(self, select)
+
     #: The [`Batcher`][nnsight.intervention.batching.Batcher] class to batch with.
     #: Base default is the plain dim-0-stack [`Batcher`][nnsight.intervention.batching.Batcher]; a model whose batch
     #: layout differs (e.g. [`DiffusionBatcher`][nnsight.modeling.diffusion.DiffusionBatcher]

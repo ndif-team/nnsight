@@ -216,6 +216,39 @@ def test_bounded_loop_saves_each_step(pp2_engine):
     assert all(isinstance(step, torch.Tensor) for step in steps)
 
 
+def test_an_exported_layer_of_each_stage_reads_back_as_saved(pp2_engine):
+    """``export()`` of a layer each stage holds, beside a read of the same
+    layer: the file holds what the read returned, whichever stage wrote it,
+    and at every decode step."""
+    from nnsight.modeling.vllm.store import read
+
+    model = pp2_engine
+    with model.trace(PROMPT, temperature=0.0, max_tokens=3) as tracer:
+        handles, kept = nnsight.save([]), nnsight.save([])
+        for _ in tracer.iter[:3]:
+            for index in (EARLY, LATE):
+                handles.append(_layer(model, index).export(lambda out: out[0]))
+                kept.append(_layer(model, index).output[0].clone())
+    model.export_flush()
+    assert len(handles) == len(kept) == 6
+    assert len({tuple(handle["key"]) for handle in handles}) == 6
+    for handle, tensor in zip(handles, kept):
+        assert torch.equal(read(handle), tensor.cpu())
+
+
+def test_a_whole_tuple_output_exports_as_its_tensors(pp2_engine):
+    from nnsight.modeling.vllm.store import read
+
+    model = pp2_engine
+    with model.trace(PROMPT, temperature=0.0, max_tokens=1):
+        handle = nnsight.save(_layer(model, EARLY).export())
+        hidden, residual = _layer(model, EARLY).output
+        hidden, residual = hidden.clone().save(), residual.clone().save()
+    model.export_flush()
+    first, second = read(handle)
+    assert torch.equal(first, hidden.cpu()) and torch.equal(second, residual.cpu())
+
+
 def test_cache_unions_both_stages(pp2_engine):
     model = pp2_engine
     with model.trace(PROMPT, temperature=0.0, max_tokens=1) as tracer:

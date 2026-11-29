@@ -46,6 +46,10 @@ class Worker:
     reports: bool = False
     #: Whether the other stages were told this worker failed here.
     announced: bool = False
+    #: How many ``export()`` calls the block has made: the same on every stage, so it names an export.
+    exports: int = 0
+    #: The location this stage is about to be served for an export, which stays here (see `export`).
+    exporting: Optional[str] = None
 
 
 class PPInterleaver(VLLMInterleaver):
@@ -107,6 +111,34 @@ class PPInterleaver(VLLMInterleaver):
             return module.fetch_parameter(name)
         return super().parameter(envoy, name)
 
+    def export(self, envoy: Any, select: Optional[Callable[[Any], Any]] = None) -> dict:
+        """``Envoy.export``: the stage that holds the module writes its output; no stage sends it.
+
+        Every stage returns the same handle, since every stage runs the same
+        block for the same request: the owning stage, the request, which of
+        its workers, and which of the block's exports this is. The owner
+        waits for the module as a read does and writes the value to its store
+        under that name; any other stage has nothing to wait for. A value the
+        block only keeps therefore never crosses stages.
+        """
+        from .store import export_value
+
+        provider = f"{envoy.path}.output"
+        stage = self.module_map.get_owning_rank(provider)
+        if stage is None or self.module_map.is_shared(provider):
+            raise ValueError(
+                f"{envoy.path!r} is not held by one stage alone, so no one stage can export it; "
+                "read its .output, or export the modules inside it"
+            )
+        worker = self.workers[Mediator.current("export")]
+        key = [stage, worker.req, worker.ordinal, worker.exports]
+        worker.exports += 1
+        if stage == self.local_rank:
+            worker.exporting = provider
+            value = envoy.output
+            export_value(value if select is None else select(value), key=key)
+        return {"key": key}
+
     def _sends(self, provider: str) -> bool:
         """Whether this stage's value of ``provider`` goes to the other stages.
 
@@ -150,6 +182,11 @@ class PPInterleaver(VLLMInterleaver):
         in place before it parks again (vLLM's fused norm writes into its
         inputs), and the peers must get what the worker was handed.
         """
+        worker = self.workers.get(mediator)
+        if worker is not None and worker.exporting == provider:
+            # Read for an export: the other stages' copies did not ask for it.
+            worker.exporting = None
+            return
         if self._sends(provider) and self.link.peers:
             self.outbox.append((VALUE, self.local_rank, *self._key(mediator), provider, _clone(value)))
 

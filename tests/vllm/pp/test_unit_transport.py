@@ -152,3 +152,43 @@ def test_a_relayed_value_is_sent_on_as_it_arrived():
 
     (sent,) = middle.flush_forward()
     assert torch.equal(sent[5], torch.ones(3))
+
+
+def test_a_value_read_for_an_export_stays_on_its_stage():
+    """The owner reads a module's output to write it to its store. No other
+    stage's copy of the block asked for that value, so it is not sent; a read
+    of the same site right after it is."""
+    from types import SimpleNamespace
+
+    from nnsight.modeling.vllm.pp_interleaver import PPInterleaver
+
+    held_here = SimpleNamespace(get_owning_rank=lambda provider: 0, is_shared=lambda provider: False)
+    stage = PPInterleaver(held_here, _stage_link(2), 0, torch.device("cpu"))
+    worker, site = object(), "model.decoder_blocks.1.output"
+    stage.enrol(worker, "req-a", 0)
+
+    stage.workers[worker].exporting = site
+    stage.serving(worker, site, torch.ones(2))
+    assert stage.flush_forward() == []
+
+    stage.serving(worker, site, torch.ones(2))
+    assert [provider for *_, provider, _ in stage.flush_forward()] == [site]
+
+
+def test_a_record_is_found_by_the_name_every_stage_gives_it(tmp_path):
+    """A stage that does not hold a module returns only the export's name;
+    the owner's index resolves it, to one tensor or to a sequence's in order."""
+    from nnsight.modeling.vllm.store import Store, read
+
+    store = Store(str(tmp_path), capacity=4 * 4096)
+    hidden, residual = torch.randn(3, 5), torch.randn(3, 5)
+    store.put(hidden, key=[0, "req-a", 0, 0])
+    store.put(residual, key=[1, "req-a", 0, 1], leaf=1)
+    store.put(hidden, key=[1, "req-a", 0, 1], leaf=0)
+    store.flush()
+
+    assert torch.equal(read({"key": [0, "req-a", 0, 0]}, str(tmp_path)), hidden)
+    first, second = read({"key": [1, "req-a", 0, 1]}, str(tmp_path))
+    assert torch.equal(first, hidden) and torch.equal(second, residual)
+    with pytest.raises(KeyError, match="export_flush"):
+        read({"key": [0, "req-b", 0, 0]}, str(tmp_path))

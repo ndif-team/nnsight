@@ -27,7 +27,7 @@ import json
 import os
 import threading
 from collections import deque
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
@@ -110,7 +110,9 @@ class Store:
         if self.error is not None:
             raise RuntimeError("the export store failed") from self.error
 
-    def put(self, tensor: torch.Tensor) -> dict:
+    def put(self, tensor: torch.Tensor, **tags: Any) -> dict:
+        """Take ``tensor``; return its record. ``tags`` go into the record and
+        so into the index, which is how a record is found by name (see `find`)."""
         size = tensor.numel() * tensor.element_size()
         room = max(-(-size // _BLOCK) * _BLOCK, _BLOCK)
         if room > self.capacity:
@@ -118,7 +120,7 @@ class Store:
         with self.changed:
             found: list = []
             self._wait(lambda: found.append(self._reserve(room)) or found[-1] is not None)
-            where = {"file": self.path, "offset": self.offset, "shape": list(tensor.shape), "dtype": str(tensor.dtype)}
+            where = {"file": self.path, "offset": self.offset, "shape": list(tensor.shape), "dtype": str(tensor.dtype), **tags}
             entry = [found[-1], room, self.offset, False, where]
             self.pending.append(entry)
             self.head = entry[0] + room
@@ -206,13 +208,13 @@ class Store:
 _store: Optional[Store] = None
 
 
-def export(tensor: torch.Tensor) -> Optional[dict]:
+def export(tensor: torch.Tensor, **tags: Any) -> Optional[dict]:
     """Write ``tensor`` to this worker's export file; return where it is, for `read`.
 
     Called inside a trace on an engine built with ``export_dir``. Under tensor
     parallelism every rank runs the block and holds the whole value, so only
     the first rank writes; the others return ``None``, and the first rank's
-    saves are the ones a trace returns.
+    saves are the ones a trace returns. ``tags`` go into the record.
     """
     from vllm.distributed.parallel_state import get_tp_group
 
@@ -225,7 +227,23 @@ def export(tensor: torch.Tensor) -> Optional[dict]:
             int(os.environ.get(EXPORT_BUFFER, 4 << 30)),
             int(os.environ.get(EXPORT_STAGING, 2 << 30)),
         )
-    return _store.put(tensor)
+    return _store.put(tensor, **tags)
+
+
+def export_value(value: Any, **tags: Any) -> Any:
+    """`export` for what a module returns: a tensor, or a tuple or list of tensors.
+
+    A sequence gives one record per tensor, each tagged with its position
+    (``leaf``), so a read by name returns them in order.
+    """
+    if isinstance(value, torch.Tensor):
+        return export(value, **tags)
+    if not isinstance(value, (tuple, list)) or not all(isinstance(item, torch.Tensor) for item in value):
+        raise TypeError(
+            f"export takes a tensor or a sequence of tensors, got {type(value).__name__}; "
+            "pass select= to pick the tensors out of the module's output"
+        )
+    return [export(item, leaf=leaf, **tags) for leaf, item in enumerate(value)]
 
 
 def flush() -> None:
@@ -240,8 +258,34 @@ def records(path: str) -> list[dict]:
         return [json.loads(line) for line in index]
 
 
-def read(where: dict) -> torch.Tensor:
-    """The tensor an `export` record points at, read from its file."""
+def find(key: list, directory: Optional[str] = None) -> list[dict]:
+    """The records written under ``key``, in the order of their tensors.
+
+    ``directory`` is the engine's ``export_dir`` (the default is the one this
+    process's engine was built with). A record is in an index once its bytes
+    are in the file, so this is for after ``export_flush``.
+    """
+    directory = directory or os.environ[EXPORT_DIR]
+    found = []
+    # ponytail: reads every index file per call; keep a key -> record map per directory if reads of many handles get slow.
+    for name in os.listdir(directory):
+        if name.endswith(".idx"):
+            found += [record for record in records(os.path.join(directory, name.removesuffix(".idx"))) if record.get("key") == key]
+    if not found:
+        raise KeyError(f"no exported tensor under {key} in {directory}; call export_flush() before reading")
+    return sorted(found, key=lambda record: record.get("leaf", 0))
+
+
+def read(where: dict, directory: Optional[str] = None) -> Any:
+    """The tensor an `export` record points at, read from its file.
+
+    ``where`` is a record, or the handle ``module.export()`` returns under
+    pipeline parallelism, which names the records by ``key``: that gives the
+    tensor, or the list of tensors when the exported value was a sequence.
+    """
+    if "file" not in where:
+        found = find(where["key"], directory)
+        return [read(record) for record in found] if "leaf" in found[0] else read(found[0])
     dtype = getattr(torch, where["dtype"].removeprefix("torch."))
     size = torch.empty(0, dtype=dtype).element_size()
     for extent in where["shape"]:

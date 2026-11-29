@@ -81,3 +81,14 @@ def test_exported_layers_match_the_saved_ones(exporting):
         assert len(records) == len(model.transformer.h)
         for record, tensor in zip(records, tensors):
             assert torch.equal(read(record), tensor.cpu())
+
+
+def test_a_module_exports_its_own_output(exporting):
+    """``module.export()`` on one GPU: the record the store returns, readable as the saved value."""
+    model = exporting
+    block = model.transformer.h[3]
+    with model.trace("The Eiffel Tower is in the city of", temperature=0.0, max_tokens=1):
+        where = nnsight.save(block.export(lambda out: out[0]))
+        kept = block.output[0].clone().save()
+    model.export_flush()
+    assert torch.equal(read(where), kept.cpu())

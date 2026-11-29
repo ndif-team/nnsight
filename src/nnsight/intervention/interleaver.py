@@ -891,6 +891,17 @@ class Interleaver:
             raise AttributeError(f"{envoy.path!r} has no parameter or buffer named {name!r}")
         return value
 
+    def export(self, envoy: Any, select: Optional[Callable[[Any], Any]] = None) -> Any:
+        """``Envoy.export``: write the module's output where the model runs.
+
+        Only a runtime with somewhere to write has this; see
+        ``nnsight.modeling.vllm.store``.
+        """
+        raise NotImplementedError(
+            f"{envoy.path!r}.export() writes to an engine's export store, which this model does not have; "
+            "it needs a VLLM model built with export_dir"
+        )
+
     def serving(
         self,
         mediator: Mediator,

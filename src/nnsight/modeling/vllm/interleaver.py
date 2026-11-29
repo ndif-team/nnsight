@@ -23,7 +23,7 @@ on one is told so when its request ends (see ``Requests.finish_dangling``).
 
 from __future__ import annotations
 
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import torch
 
@@ -107,6 +107,16 @@ class VLLMInterleaver(Interleaver):
                 f"Tap on {envoy.path}.source: its forward has no operation "
                 f"{missing[0]!r}. Its operations are {list(source.names)}."
             )
+
+    def export(self, envoy: Any, select: Callable[[Any], Any] | None = None) -> Any:
+        """``Envoy.export``: the module's output goes to this worker's export file.
+
+        Returns the store's record of it (one per tensor for a sequence).
+        """
+        from .store import export_value
+
+        value = envoy.output
+        return export_value(value if select is None else select(value))
 
     def started(self, mediator: Any) -> None:
         """A worker the runner just started has parked for the first time.

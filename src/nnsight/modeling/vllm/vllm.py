@@ -936,9 +936,20 @@ class VLLM(Remotable):
         return outputs
 
     def export_flush(self) -> None:
-        """Return once every tensor a block exported is in its file (see `store.export`)."""
-        # ponytail: synchronous engine only; the async engine needs an awaited call.
+        """Return once every tensor a block exported is in its file (see `store.export`).
+
+        The synchronous engine's form; `aexport_flush` is the async engine's.
+        """
+        if self._async_engine:
+            raise NotImplementedError(
+                "export_flush has to reach the engine's workers, and on an async engine "
+                "(mode='async') that call is a coroutine; use `await model.aexport_flush()`."
+            )
         self.vllm_entrypoint.llm_engine.collective_rpc("nnsight_export_flush")
+
+    async def aexport_flush(self) -> None:
+        """`export_flush`, awaited: the async engine's form (see `aclear_edits` for why a pair)."""
+        await self.vllm_entrypoint.collective_rpc("nnsight_export_flush")
 
     def _abort_unfinished(self) -> None:
         """Abort what a run that raised part-way left in the synchronous engine.
