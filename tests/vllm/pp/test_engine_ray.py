@@ -31,7 +31,6 @@ def pp2_ray_engine():
         if len(gpus) < 2:
             pytest.skip(f"PP=2 needs 2 free GPUs, found {gpus}")
         os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(gpus[:2])
-    os.environ.setdefault("NNSIGHT_VLLM_CLONE_READS", "1")
     from nnsight.modeling.vllm import VLLM
 
     return VLLM(

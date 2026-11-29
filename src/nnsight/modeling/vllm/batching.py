@@ -14,12 +14,10 @@ whichever axis carries tokens: dim 0 for a model vLLM has its own definition
 for, dim 1 for one served through vLLM's Transformers backend (see
 `VLLMBatcher._token_dim`).
 
-What a block is served is a *view* into that slab, so an in-place edit lands
-where the model will read it. The cost is that a read aliases live memory: vLLM's
-fused kernels overwrite activation buffers in place, so a tensor kept past the
-point it was read holds whatever was written over it (see `NNSIGHT_VLLM_CLONE_READS`
-in `VLLMInterleaver.handle`, and the "clone what you keep" rule in
-``docs/models/vllm.md``).
+What narrowing serves is a *view* of the value it is given. vLLM's fused kernels
+overwrite activation buffers in place, so `VLLMInterleaver.handle` hands this
+batcher a copy of the slab made once per visit, and copies it back afterwards so
+an in-place edit lands where the model will read it.
 
 Gathering a sharded value is *not* here — see
 [`fragments`][nnsight.modeling.vllm.fragments]. The split is the point: narrowing

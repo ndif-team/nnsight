@@ -1040,51 +1040,39 @@ class _Overwrites(nn.Module):
 
 
 class TestVLLMCloneReads:
-    """``NNSIGHT_VLLM_CLONE_READS`` serves a read location from one copy per visit.
+    """The vLLM interleaver serves a read location from one copy per visit.
 
-    By default a block is handed a view of the live buffer, so its in-place edits
-    land where the model reads next, and a value it keeps holds whatever vLLM's
-    fused kernels later write there. The env var copies the value once for every
-    reader and copies their in-place edits back, so both hold.
+    A view of the live buffer would let in-place edits land where the model
+    reads next, but a value kept from it holds whatever vLLM's fused kernels
+    later write there. The interleaver copies the value once for every reader
+    and copies their in-place edits back, so both hold.
 
-    CPU-only, no engine: `_Overwrites` stands in for the fused kernel. The flag is
-    read when the interleaver is built, so each case builds its own.
+    CPU-only, no engine: `_Overwrites` stands in for the fused kernel.
     """
 
     @staticmethod
-    def _model(monkeypatch, value):
-        from nnsight.modeling.vllm.interleaver import CLONE_READS, VLLMInterleaver
+    def _model():
+        # The submodule the interleaver imports: under pytest a bare `vllm`
+        # resolves to the tests/vllm directory when vLLM is not installed.
+        pytest.importorskip("vllm.compilation")
+        from nnsight.modeling.vllm.interleaver import VLLMInterleaver
 
-        if value is None:
-            monkeypatch.delenv(CLONE_READS, raising=False)
-        else:
-            monkeypatch.setenv(CLONE_READS, value)
         return nnsight.NNsight(_Overwrites(), interleaver=VLLMInterleaver())
 
-    @pytest.mark.parametrize("value", [None, "", "0", "false", "FALSE", "no", "off", " off "])
-    def test_falsy_spellings_leave_it_off(self, monkeypatch, value):
-        assert self._model(monkeypatch, value).interleaver.clone_reads is False
-
-    @pytest.mark.parametrize("value", ["1", "true", "yes", "on"])
-    def test_truthy_spellings_turn_it_on(self, monkeypatch, value):
-        assert self._model(monkeypatch, value).interleaver.clone_reads is True
-
-    @pytest.mark.parametrize("value, kept", [(None, 1000), ("1", 1)])
-    def test_a_kept_read_survives_the_buffer_being_overwritten(self, monkeypatch, value, kept):
-        model = self._model(monkeypatch, value)
+    def test_a_kept_read_survives_the_buffer_being_overwritten(self):
+        model = self._model()
         with model.trace(torch.ones(2, 3)):
             saved = model.layer.output.save()
         # A cache alone: nothing parked at the location, and it is still copied.
         with model.trace(torch.ones(2, 3)) as tracer:
             cache = tracer.cache(modules=[model.layer])
-        assert torch.all(saved == kept)
-        assert torch.all(cache.model.layer.output == kept)
+        assert torch.all(saved == 1)
+        assert torch.all(cache.model.layer.output == 1)
 
-    @pytest.mark.parametrize("value", [None, "1"])
-    def test_edits_land(self, monkeypatch, value):
-        # In place: under the flag it is written to the copy, then copied back.
-        # A swap is built from the copy and returned as it is without the flag.
-        model = self._model(monkeypatch, value)
+    def test_edits_land(self):
+        # In place: written to the copy, then copied back. A swap is built from
+        # the copy.
+        model = self._model()
         with model.trace(torch.ones(2, 3)):
             model.layer.output[:] = 0
             in_place = model.output.save()
