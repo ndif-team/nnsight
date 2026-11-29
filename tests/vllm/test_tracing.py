@@ -1051,3 +1051,24 @@ def test_vllms_older_model_runner_is_refused():
     worker.use_v2_model_runner = False
     with pytest.raises(NotImplementedError, match="V1 model runner"):
         worker._make_model_runner()
+
+
+@torch.no_grad()
+def test_an_edited_traces_blocks_are_not_served_to_a_plain_request():
+    # With prefix caching on, a request's key/value blocks are registered under
+    # a hash of its tokens. A trace's are salted, so the plain request that
+    # follows computes its own and matches one no cached block can reach.
+    from nnsight.modeling.vllm import VLLM
+
+    if torch.cuda.device_count() < 1:
+        pytest.skip("vLLM tests need a GPU")
+    model = VLLM("gpt2", gpu_memory_utilization=0.1, enable_prefix_caching=True, dispatch=True)
+    # Several key/value blocks long: only a full block is registered.
+    prompt = "Madison Square Garden is located in the city of New York. " * 6 + "The Eiffel Tower is located in the city of"
+    sampling = dict(max_tokens=4, temperature=0.0, ignore_eos=True)
+
+    with model.trace(prompt, **sampling):
+        model.transformer.h[3].output[0][:] = 0
+    plain = model.generate([prompt], **sampling)[0]
+    fresh = model.generate([{"prompt": prompt, "cache_salt": "computed-anew"}], **sampling)[0]
+    assert plain.outputs[0].token_ids == fresh.outputs[0].token_ids

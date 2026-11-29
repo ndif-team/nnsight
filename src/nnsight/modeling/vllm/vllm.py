@@ -24,6 +24,7 @@ import contextlib
 import keyword
 import os
 import re
+import secrets
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -515,7 +516,7 @@ class VLLM(Remotable):
             # included, is not the trace's to fill in (see `_attach_mediators`).
             named_adapter = {"lora_request"} & kwargs.keys()
             lora_requests.append(kwargs.pop("lora_request", None))
-            prompts.append(self._prompt(*inputs))
+            prompts.append(self._salted(self._prompt(*inputs)))
             # Which installed edits this request runs — nnsight's, not a sampling
             # setting; it rides `extra_args` (see `_attach_mediators`).
             edits = kwargs.pop("edits", None)
@@ -569,6 +570,24 @@ class VLLM(Remotable):
                 "Multiple prompts per invoke are not supported. "
                 "Use a separate tracer.invoke(...) per prompt."
             )
+        return prompt
+
+    @staticmethod
+    def _salted(prompt: Any) -> Any:
+        """``prompt`` with a random prefix-cache salt, unless it names its own.
+
+        A block may edit activations, and the key/value blocks its request
+        fills then hold the edited values. vLLM registers a request's blocks
+        in the prefix cache under a hash of its tokens, so with prefix caching
+        on, another request with the same prompt would be served them. vLLM
+        mixes a prompt's ``cache_salt`` into that hash: with a salt no other
+        request has, the blocks serve this request's own decode steps and no
+        one else's prompt.
+        """
+        if isinstance(prompt, str):
+            prompt = {"prompt": prompt}
+        if isinstance(prompt, Mapping) and "cache_salt" not in prompt:
+            prompt = {**prompt, "cache_salt": secrets.token_hex(16)}
         return prompt
 
     def _tokenized_prompt(self, inputs: Any) -> Any:
