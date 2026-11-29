@@ -48,9 +48,19 @@ class NNsightGPUWorker(Worker):
             request_ids, finished_request_ids, outputs
         )
 
+    def nnsight_export_flush(self) -> None:
+        """Wait for this worker's exports to reach disk, via ``collective_rpc``."""
+        from ..store import flush
+
+        flush()
+
     def nnsight_request_count(self) -> int:
         """How many requests this worker's runner still tracks, via ``collective_rpc``."""
         return self.model_runner.nnsight_request_count()
+
+    def nnsight_pipeline_filed(self) -> int:
+        """How many workers this stage still holds other stages' values for, via ``collective_rpc``."""
+        return self.model_runner.nnsight_pipeline_filed()
 
     def nnsight_register(
         self, registration_id: str, payload: bytes, name: str | None = None

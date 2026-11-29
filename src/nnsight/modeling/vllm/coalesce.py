@@ -36,9 +36,10 @@ def coalesce_enabled() -> bool:
     """Whether the engine's worker installs a coalescer: yes unless `COALESCE`
     is set to a falsy spelling.
 
-    Read from the environment for the reason `clone_reads_enabled` is: the
-    interleaver lives in the engine's worker process, which inherits the
-    environment the client had when it built the engine.
+    Read from the environment rather than `CONFIG`: the interleaver lives in
+    the engine's worker process, which inherits the environment the client had
+    when it built the engine, and a `CONFIG` field set in the client would
+    never reach it.
     """
     value = os.environ.get(COALESCE)
     return value is None or value.strip().lower() not in _FALSY

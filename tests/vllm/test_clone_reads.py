@@ -1,12 +1,11 @@
-"""``NNSIGHT_VLLM_CLONE_READS`` on a real engine: one copy per visit, edits copied back.
+"""Reads on a real engine: one copy per visit, edits copied back.
 
-Without it a read is a view of vLLM's live buffer, and Qwen's next decoder layer
-runs ``fused_add_rms_norm`` in place over this layer's (hidden, residual) pair, so
-an uncloned read of a layer output comes back holding the next layer's values.
+A view of vLLM's live buffer would not do: Qwen's next decoder layer runs
+``fused_add_rms_norm`` in place over this layer's (hidden, residual) pair, so an
+uncloned view of a layer output comes back holding the next layer's values.
 
-Each engine is its own, built with the variable set, because the worker reads it
-once, when it loads the model. At two ranks ``gate_up_proj`` is sharded: it is
-gathered into a fresh tensor rather than copied, and is read and edited too.
+At two ranks ``gate_up_proj`` is sharded: it is gathered into a fresh tensor
+rather than copied, and is read and edited too.
 """
 
 import pytest
@@ -25,16 +24,13 @@ ENGINES = ["vllm_qwen_cloned", "vllm_qwen_cloned_tp"]
 
 def _build(tensor_parallel_size):
     from nnsight.modeling.vllm import VLLM
-    from nnsight.modeling.vllm.interleaver import CLONE_READS
 
-    with pytest.MonkeyPatch.context() as env:
-        env.setenv(CLONE_READS, "1")
-        return VLLM(
-            "Qwen/Qwen2.5-0.5B",
-            tensor_parallel_size=tensor_parallel_size,
-            gpu_memory_utilization=0.2,
-            dispatch=True,
-        )
+    return VLLM(
+        "Qwen/Qwen2.5-0.5B",
+        tensor_parallel_size=tensor_parallel_size,
+        gpu_memory_utilization=0.2,
+        dispatch=True,
+    )
 
 
 @pytest.fixture(scope="module")

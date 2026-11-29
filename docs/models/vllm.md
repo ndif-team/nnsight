@@ -91,9 +91,10 @@ What differs from the HuggingFace path:
   position is often an attention sink with a norm ~100× the rest, and on 8B-class
   models a coefficient of ~1× that median already saturates.
 
-- **Clone what you keep.** A served value is the engine's live buffer and is overwritten a few ops
-  later; `.clone()` or reduce before you save. See [Serving copies instead of
-  views](#serving-copies-instead-of-views).
+- **A kept read holds what was computed.** A served value is a copy the engine makes once per
+  location per step, with in-place edits copied back, so `.save()` needs no `.clone()`. A kept value
+  holds its step's whole copy in memory until the request ends. See [A read is a copy, written
+  back](#a-read-is-a-copy-written-back).
 - **Where tensors live.** A tensor your block references from outside (a steering vector) is
   serialized with the block and arrives in the worker as it was; move it onto the served value
   (`v.to(h.device, h.dtype)`). Saved tensors come back on the worker's device (`cuda:0`) unless
@@ -787,7 +788,7 @@ with model.trace(prompt, max_tokens=20, temperature=0.0) as tracer:
     hiddens = list().save()
     for _ in tracer.iter[:20]:                                     # every step, prefill included
         model.model.layers[10].output[0][:] += 4 * steering_vector   # in place
-        hiddens.append(model.model.layers[16].output[0].clone())     # clone: see below
+        hiddens.append(model.model.layers[16].output[0])
 ```
 
 Outside the loop the edit would fire on the prefill only.
@@ -801,28 +802,25 @@ What changes under graphs, and why:
 - **Only taps are reachable.** A location you didn't declare is never visited by a replayed step, so a block that reads one parks until the request ends and the request's error says `'...' is not a tap on this engine`. Declare it, or drop `taps` for the eager engine. `model.taps` lists the resolved set after dispatch. Keep the set small: each tap splits the graph, and a break at every module would cost what replay bought.
 - **Edits land in place.** The next kernel reads the tap's tensor from a fixed address, so an in-place edit (`output[0][:] += v`, `output[0][:, i] = 0`) is exactly right and a replacement (`output = t`) is copied back into that memory, so it has to keep the rows it
   replaces — see [Replacing a value](#replacing-a-value-keeps-its-rows).
-- **Clone what you keep — and nothing warns.** The value served at a tap *is* the graph's memory, rewritten next step. Un-cloned decode entries appended under `tracer.iter` all come back holding the last step's values (the prefill entry is a different buffer and survives). See [Serving copies instead of views](#serving-copies-instead-of-views).
+- **A kept read is its own step's.** The graph's memory at a tap is rewritten next step, and the value served is a copy of it, so entries appended under `tracer.iter` each hold their step's values. See [A read is a copy, written back](#a-read-is-a-copy-written-back).
 - **`torch.compile` is off.** Breakable graphs keep replay and drop the compiled path; that is most of the throughput, not all of it. The flag is process-wide, so one process holds either graph engines or compiled ones.
 - **The graphs are piecewise.** A tapped engine sets `cudagraph_mode="PIECEWISE"`, since a tap is a break in a piecewise graph and a full graph has none. A `compilation_config` of your own that asks for full graphs is refused while the engine builds.
 
-## Serving copies instead of views
+## A read is a copy, written back
 
-What a block reads is a view into the engine's own memory, on the eager engine and at a tap
-alike. That is what makes an in-place edit work — the block writes where the model will read next —
-and it is why a value kept past the point it was read is unreliable: fused kernels
-(`fused_add_rms_norm`, MLA's in-place rotation of the `q_proj` output) overwrite those buffers a few
-ops later, so `layers[8].output[0].save()` comes back holding a later layer's data. The per-site fix
-is `.clone()` or a reduction before `.save()` (`(out[0] + out[1]).mean(0).cpu().save()`), which is
-easy to forget and silent when forgotten.
-
-`NNSIGHT_VLLM_CLONE_READS=1` does the cloning for a whole engine. Each step, a location some block
-or `tracer.cache()` reads is copied once, every reader is served its rows of the copy, and in-place
+vLLM's fused kernels (`fused_add_rms_norm`, MLA's in-place rotation of the `q_proj` output)
+overwrite activation buffers a few ops after they are filled, so a view of the engine's memory kept
+past the point it was read would come back holding a later layer's data. The engine therefore
+serves copies, on the eager engine and at a tap alike. Each step, a location some block or
+`tracer.cache()` reads is copied once, every reader is served its rows of the copy, and in-place
 edits to the copy are copied back into the engine's buffer. So `.save()`, `tracer.cache()` and
-appends under `tracer.iter` keep what was computed, and in-place edits still land. Set it in the
-environment before `VLLM(...)` builds the engine (the copy is made in the worker process), not in
-`CONFIG`. It costs one copy and one copy-back per read location per step, however many reads. A
-kept uncloned value pins that step's whole copy, every request's rows, until its request's saves
-are collected.
+appends under `tracer.iter` keep what was computed, and an in-place edit
+(`layers[10].output[0][:] += v`) lands.
+
+It costs one copy and one copy-back per read location per step, however many reads. A kept value
+pins that step's whole copy, every request's rows, until its request's saves are collected; reduce
+or slice-and-clone what you keep (`(out[0] + out[1]).mean(0).save()`) when that memory matters. A
+value sharded under tensor parallelism is not copied: it is gathered into a tensor of its own.
 
 ## Where an error comes from
 

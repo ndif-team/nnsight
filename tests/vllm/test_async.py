@@ -21,7 +21,7 @@ def async_loop():
 
 
 @pytest.fixture(scope="module")
-def vllm_gpt2_async(async_loop):
+def vllm_gpt2_async(async_loop, tmp_path_factory):
     import os
 
     import psutil
@@ -37,6 +37,7 @@ def vllm_gpt2_async(async_loop):
         gpu_memory_utilization=0.1,
         dispatch=True,
         mode="async",
+        export_dir=str(tmp_path_factory.mktemp("exports")),
     )
     # Only this engine's own subprocesses, so teardown never reaps another fixture's.
     model._child_pids = {
@@ -457,5 +458,29 @@ class TestAsyncSeveralSequences:
                 "nnsight_request_count"
             )
             assert counts == [0] * len(counts)
+
+        async_loop.run_until_complete(run())
+
+
+class TestAsyncExport:
+    def test_an_exported_output_is_readable_after_the_awaited_flush(self, vllm_gpt2_async, async_loop, ET_prompt):
+        """``module.export()`` returns its record on the finished output; the
+        bytes are in the file once ``aexport_flush`` has been awaited, and the
+        synchronous ``export_flush`` refuses on this engine."""
+        from nnsight.modeling.vllm.store import read
+
+        model = vllm_gpt2_async
+
+        async def run():
+            with model.trace(ET_prompt, temperature=0.0, max_tokens=1) as tracer:
+                where = model.transformer.h[3].export(lambda out: out[0]).save()
+                kept = model.transformer.h[3].output[0].clone().save()
+            last = None
+            async for output in tracer.backend:
+                last = output
+            with pytest.raises(NotImplementedError, match="aexport_flush"):
+                model.export_flush()
+            await model.aexport_flush()
+            assert torch.equal(read(last.saves["where"]), last.saves["kept"].cpu())
 
         async_loop.run_until_complete(run())

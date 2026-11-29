@@ -43,6 +43,8 @@ import warnings
 import weakref
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional
 
+import torch
+
 from greenlet import GreenletExit, getcurrent, greenlet
 
 from ..tracing.util import Scope
@@ -566,7 +568,15 @@ class Mediator:
                         # before it left, their replacements included.
                         value = batcher.assemble_swap(value)
                     served = batcher.narrow(value, self.batch_group)
+                # What the worker is about to get, seen before it gets it: the
+                # block may change it in place before it parks again.
+                if self.interleaver is not None:
+                    self.interleaver.serving(self, provider, served)
                 self.pending = self.switch(served)
+                # The worker has what it asked for and has parked again; a
+                # runtime whose ranks each run this block hears about both.
+                if self.interleaver is not None:
+                    self.interleaver.served(self, provider, served)
             elif pending.event is Event.SWAP:  # splice its edit back into the batch
                 refused = None
                 if batcher is None:
@@ -579,6 +589,8 @@ class Mediator:
                         # block's mistake: raise it at the line that assigned.
                         refused = error
                 self.pending = self.switch() if refused is None else self.throw(refused)
+                if self.interleaver is not None:
+                    self.interleaver.served(self, provider, None, event=Event.SWAP)
             elif pending.event is Event.SKIP:  # gather per-invoke replacements
                 if batcher is None:
                     value = pending.value
@@ -587,6 +599,8 @@ class Mediator:
                         value, self.batch_group, pending.value
                     )
                 self.pending = self.switch()
+                if self.interleaver is not None:
+                    self.interleaver.served(self, provider, None, event=Event.SKIP)
             pending = self.pending
         return value
 
@@ -980,6 +994,7 @@ class Interleaver:
                 else self.batcher.narrow(value, mediator.batch_group)
             )
             cache.observe_selected(selected, served)
+            self.served(mediator, provider, served, selected=selected)
 
         # Restore tensors to their original devices (copying back any in-place
         # edits), then write back any weight copies edited during this visit.
@@ -1003,6 +1018,66 @@ class Interleaver:
                 # unwound, and their activations, alive until a gc collection.
                 del stopped
         return value
+
+    def parameter(self, envoy: Any, name: str) -> torch.Tensor:
+        """The parameter or buffer ``name`` of ``envoy``'s module, for ``Envoy.param``.
+
+        The module's own tensor here. A runtime whose ranks each hold part of
+        the model overrides this to fetch one it does not hold.
+        """
+        value = getattr(envoy._module, name, None)
+        if not isinstance(value, torch.Tensor):
+            raise AttributeError(f"{envoy.path!r} has no parameter or buffer named {name!r}")
+        return value
+
+    def export(self, envoy: Any, select: Optional[Callable[[Any], Any]] = None) -> Any:
+        """``Envoy.export``: write the module's output where the model runs.
+
+        Only a runtime with somewhere to write has this; see
+        ``nnsight.modeling.vllm.store``.
+        """
+        raise NotImplementedError(
+            f"{envoy.path!r}.export() writes to an engine's export store, which this model does not have; "
+            "it needs a VLLM model built with export_dir"
+        )
+
+    def serving(
+        self,
+        mediator: Mediator,
+        provider: str,
+        value: Any,
+    ) -> None:
+        """A worker's read at ``provider`` is about to be served ``value``.
+
+        Called by [`Mediator.handle`][nnsight.intervention.interleaver.Mediator.handle]
+        right before the worker is resumed with ``value`` (narrowed to its rows,
+        whole across a sharded model). This is the moment ``value`` is what the worker
+        asked for: once resumed, the block may modify it in place before it
+        parks again, so a runtime that carries the value to other ranks copies
+        it here. Nothing here in the base.
+        """
+
+    def served(
+        self,
+        mediator: Mediator,
+        provider: str,
+        value: Any,
+        selected: Optional[tuple] = None,
+        event: Event = Event.VALUE,
+    ) -> None:
+        """A worker's request at ``provider`` was just served and it has parked again.
+
+        Called by [`Mediator.handle`][nnsight.intervention.interleaver.Mediator.handle]
+        after each of a worker's events at a visit (``event`` says which: a read
+        got ``value``, a swap or skip got nothing and ``value`` is ``None``), with
+        ``mediator.pending`` already the worker's next request; and by `handle`
+        after a cache subscribed to ``provider`` recorded ``value`` (``selected``
+        is that cache's ``(path, slot)``). A read's ``value`` is what the consumer
+        got: narrowed to the worker's rows, whole across a sharded model. Nothing
+        here; a runtime whose ranks each run the same block against a part of the
+        model overrides this to carry values to the ranks that do not hold this
+        location and to answer what the worker asks of them next.
+        """
 
     def _failed(self, mediator: Mediator, exception: Exception) -> Optional[EarlyStopException]:
         """A worker raised while it was being run. Apply this run's policy.

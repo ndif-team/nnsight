@@ -828,6 +828,47 @@ class Envoy:
         """The set of devices the module's parameters live on (empty if it has none)."""
         return {parameter.device for parameter in self._module.parameters()}
 
+    def param(self, name: str) -> torch.Tensor:
+        """The module's parameter or buffer ``name``, whole.
+
+        On one device this is the module's own ``nn.Parameter``, the object
+        ``module.weight`` holds, so it costs nothing. A runtime that splits the
+        module across ranks reassembles the ranks' pieces here, so a block
+        written for one GPU reads the same tensor on every rank::
+
+            with model.trace(prompt):
+                hidden = model.model.layers[-1].output[0]
+                logits = hidden @ model.lm_head.param("weight").T
+
+        Raises ``AttributeError`` for a module without such a parameter.
+        """
+        return self._parameter(name)
+
+    def _parameter(self, name: str) -> torch.Tensor:
+        """The parameter or buffer ``name`` of this module. Runtimes that shard
+        modules override this to return the whole tensor."""
+        return self.interleaver.parameter(self, name)
+
+    def export(self, select: Callable[[Any], Any] | None = None) -> Any:
+        """Write the module's output to the engine's export store; return a handle to it.
+
+        For a value a trace only keeps: it leaves the model's process through
+        a file and the trace returns the handle, where ``.output`` followed
+        by ``.save()`` returns the tensor. Waits for the module as ``.output``
+        does, so the two can be used at the same site in either order::
+
+            model = VLLM("...", export_dir="/data/acts")
+            with model.trace(prompt):
+                handles = nnsight.save([layer.export(lambda out: out[0]) for layer in model.model.layers])
+            model.export_flush()
+            first = nnsight.modeling.vllm.store.read(handles[0])
+
+        ``select`` picks what to write out of the output (a part of a tuple, a
+        slice); it runs where the module does. The whole output is written
+        without it, and must then be a tensor or a sequence of tensors.
+        """
+        return self.interleaver.export(self, select)
+
     #: The [`Batcher`][nnsight.intervention.batching.Batcher] class to batch with.
     #: Base default is the plain dim-0-stack [`Batcher`][nnsight.intervention.batching.Batcher]; a model whose batch
     #: layout differs (e.g. [`DiffusionBatcher`][nnsight.modeling.diffusion.DiffusionBatcher]
