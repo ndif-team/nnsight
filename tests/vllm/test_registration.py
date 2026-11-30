@@ -418,3 +418,140 @@ class TestNamedEdits:
             assert repr(one).startswith("<Registration 'pair'")
         finally:
             model.clear_edits()
+
+
+class TestPrefixCacheSalt:
+    """Which edits a request runs decides which cached blocks it may be served.
+
+    No engine: `bind_edits` runs where a request is submitted, and `Requests.add`
+    where a worker first sees it.
+    """
+
+    @staticmethod
+    def installed():
+        from nnsight.modeling.vllm.registration import Registration
+
+        return [
+            Registration(None, "registration-steer", name="refusal_steer"),
+            Registration(None, "registration-probe", name="deception_probe"),
+            Registration(None, "registration-audit"),
+        ]
+
+    @staticmethod
+    def bound(prompt, installed, edits=None):
+        from nnsight.modeling.vllm.registration import bind_edits
+
+        params = sampling()
+        if edits is not None:
+            params.extra_args = {"nnsight_edits": edits}
+        return bind_edits(prompt, params, installed)
+
+    def test_requests_running_the_same_edits_share_a_salt(self):
+        installed = self.installed()
+        first, params = self.bound("The Eiffel Tower is in", installed, ["refusal_steer"])
+        again, _ = self.bound({"prompt_token_ids": [464, 9, 31]}, list(reversed(installed)), ["refusal_steer"])
+        other, _ = self.bound("The Eiffel Tower is in", installed, ["deception_probe"])
+        every, _ = self.bound("The Eiffel Tower is in", installed)
+
+        assert first["prompt"] == "The Eiffel Tower is in"
+        assert first["cache_salt"] == again["cache_salt"]
+        assert len({first["cache_salt"], other["cache_salt"], every["cache_salt"]}) == 3
+        # The named edit and the unnamed one, in install order.
+        assert params.extra_args["nnsight_registrations"] == ["registration-steer", "registration-audit"]
+        assert params.extra_args["nnsight_edits"] == ["refusal_steer"]
+        assert params.skip_reading_prefix_cache is False
+
+    def test_a_callers_own_salt_is_kept_apart(self):
+        installed = self.installed()
+        plain, _ = self.bound({"prompt": "Madison Square Garden"}, installed)
+        tenant, _ = self.bound({"prompt": "Madison Square Garden", "cache_salt": "tenant-7"}, installed)
+        same, _ = self.bound({"prompt": "Madison Square Garden", "cache_salt": "tenant-7"}, installed)
+
+        assert tenant["cache_salt"] != plain["cache_salt"]
+        assert tenant["cache_salt"] == same["cache_salt"]
+
+    def test_no_edit_leaves_the_prompt_unsalted(self):
+        params = sampling()
+        prompt, bound = self.bound("Madison Square Garden", [])
+
+        assert prompt == "Madison Square Garden"
+        assert bound.extra_args == {"nnsight_registrations": []}
+        assert params.extra_args is None
+
+    def test_an_uncached_edit_shares_with_no_request(self):
+        from nnsight.modeling.vllm.registration import Registration
+
+        installed = [Registration(None, "registration-pooled", cache=False)]
+        first, params = self.bound("The Eiffel Tower is in", installed)
+        second, _ = self.bound("The Eiffel Tower is in", installed)
+
+        assert first["cache_salt"] != second["cache_salt"]
+        assert params.skip_reading_prefix_cache is True
+
+    def test_the_worker_runs_the_edits_the_submitter_resolved(self):
+        from types import SimpleNamespace
+
+        from nnsight.intervention.interleaver import Mediator
+        from nnsight.modeling.vllm.model_runners.GPUModelRunner import Requests
+
+        requests = Requests()
+        for registration_id in ("registration-steer", "registration-late"):
+            requests.templates[registration_id] = Mediator(compile("pass", "<edit>", "exec"), {}, {})
+            requests.names[registration_id] = None
+
+        def arriving(request_id, extra_args):
+            params = sampling()
+            params.extra_args = extra_args
+            return SimpleNamespace(req_id=request_id, sampling_params=params)
+
+        requests.add(
+            [
+                # Submitted before `registration-late` was installed, and after
+                # `registration-gone` was cleared.
+                arriving("resolved", {"nnsight_registrations": ["registration-gone", "registration-steer"]}),
+                arriving("unresolved", {}),
+            ],
+            {},
+        )
+
+        assert list(requests.requests["resolved"].copies) == ["registration-steer"]
+        assert list(requests.requests["unresolved"].copies) == ["registration-steer", "registration-late"]
+
+
+@torch.no_grad()
+def test_requests_share_cached_blocks_only_under_the_same_edits():
+    # With prefix caching on, requests running an edit fill blocks holding what
+    # it wrote. A request running the same edit is served them and sees only
+    # the rows after the cached prefix; one running a `cache=False` edit
+    # recomputes its prompt; a plain request after the edit is cleared matches
+    # one no cached block can reach.
+    from nnsight.modeling.vllm import VLLM
+
+    if torch.cuda.device_count() < 1:
+        pytest.skip("vLLM tests need a GPU")
+    model = VLLM("gpt2", gpu_memory_utilization=0.1, enable_prefix_caching=True, dispatch=True)
+    # Several key/value blocks long: only a full block is registered.
+    prompt = "Madison Square Garden is located in the city of New York. " * 6 + "The Eiffel Tower is located in the city of"
+    settings = dict(max_tokens=4, temperature=0.0, ignore_eos=True)
+
+    with pytest.warns(UserWarning, match="cache=False"):
+        with model.edit() as (tracer, steer):
+            model.transformer.h[3].output[0][:] = 0
+            rows = nnsight.save(model.transformer.h[5].output.shape[0])
+    try:
+        first = model.generate([prompt], **settings)[0]
+        second = model.generate([prompt], **settings)[0]
+        assert first.saves["rows"] == len(first.prompt_token_ids)
+        assert second.saves["rows"] < len(second.prompt_token_ids)
+        assert second.outputs[0].token_ids == first.outputs[0].token_ids
+
+        with model.edit(cache=False) as (tracer, whole):
+            seen = nnsight.save(model.transformer.h[5].output.shape[0])
+        third = model.generate([prompt], **settings)[0]
+        assert third.saves["seen"] == len(third.prompt_token_ids)
+    finally:
+        model.clear_edits()
+
+    plain = model.generate([prompt], **settings)[0]
+    fresh = model.generate([{"prompt": prompt, "cache_salt": "computed-anew"}], **settings)[0]
+    assert plain.outputs[0].token_ids == fresh.outputs[0].token_ids

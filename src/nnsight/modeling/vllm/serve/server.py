@@ -21,7 +21,6 @@ import asyncio
 import logging
 import pickle
 import uuid
-import warnings
 from typing import TYPE_CHECKING, Any, Optional
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -90,15 +89,8 @@ async def register(
     """
     model = _ready()
 
-    # The client cannot check this — it has no engine — so the server does.
-    from ..registration import _warn_if_prefix_caching
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        _warn_if_prefix_caching(model)
-    for warning in caught:
-        logger.warning(str(warning.message))
-
+    # No prefix-caching check: every request this server runs is a trace, which
+    # recomputes its whole prompt under a salt of its own (`VLLM._salted`).
     payload = await request.body()
     try:
         await model.vllm_entrypoint.collective_rpc(

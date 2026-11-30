@@ -345,10 +345,20 @@ Worker RPCs are exposed on `NNsightGPUWorker`, not the runner —
 
 **Prefix caching.** A cached token runs no forward, so no controller sees it. A
 trace sets `skip_reading_prefix_cache` on its own request (`_attach_mediators`).
-A registration rides requests it did not create, which it cannot flag, and only
-vLLM's scheduler (in the engine-core process) decides per request, so `_load`
-defaults `enable_prefix_caching=False`; `_warn_if_prefix_caching` warns when an
-edit is installed on an engine built with it on.
+A trace's prompt also carries a random `cache_salt` (`VLLM._salted`), so the
+blocks it fills serve no other request. `_load` defaults
+`enable_prefix_caching=False`. With it on, `registration.bind_edits` resolves
+which installed edits a request runs, sends their ids in
+`extra_args["nnsight_registrations"]` (`Requests.add` runs exactly those), and
+sets `cache_salt` to a hash of the ids and of the caller's own salt, so only
+requests running the same edits share blocks. It runs in
+`NNsightLLMEngine.add_request` (every request on the synchronous engine) and in
+`VLLM._generate_async`; a request handed directly to an async engine, and a
+pooling request, are not salted. An edit installed with `cache=False` gives its
+requests a unique salt and `skip_reading_prefix_cache`. The conditions under
+which sharing is sound are in the `registration` module docstring;
+`_warn_if_prefix_caching` points at them when an edit is installed to share the
+cache on an engine built with caching on.
 
 **Logits and saves.** vLLM's sampler copies its logits before it scales them, so
 a saved `model.logits` stays what the block read. A block's reads are rows narrowed out of the step's

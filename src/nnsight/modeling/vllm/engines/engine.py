@@ -20,6 +20,7 @@ from typing import Any
 
 from vllm.v1.engine.llm_engine import LLMEngine
 
+from ..registration import bind_edits
 from ..wire import unpack
 
 
@@ -175,6 +176,10 @@ class NNsightLLMEngine(LLMEngine):
         extra_args = getattr(params, "extra_args", None) or {}
         if "nnsight_mediator" in extra_args or "nnsight_edits" in extra_args:
             self.nnsight_owed.add(request_id)
+        # Nothing is installed between this call and the request's first step on
+        # the synchronous engine, so with no edit there is nothing to fix or salt.
+        if self.nnsight_edits:
+            prompt, params = bind_edits(prompt, params, self.nnsight_edits)
         return super().add_request(request_id, prompt, params, *args, **kwargs)
 
     def abort_request(self, request_ids: list[str], internal: bool = False) -> None:

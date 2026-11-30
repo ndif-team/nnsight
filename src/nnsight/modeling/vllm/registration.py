@@ -27,19 +27,47 @@ The block is written exactly like a trace body — the same envoy tree, the same
 request: there is no prompt to invoke, so ``tracer.invoke(...)`` has no meaning
 here, and the block applies to whatever the engine happens to run.
 
-A prefix-cached token is served without a forward pass, so no hook fires for it
-and the block sees fewer rows than the prompt has, with nothing to say so. A
-trace asks for its own request to be recomputed; a registration rides requests it
-did not create and cannot, so nnsight builds its engines with
-``enable_prefix_caching=False``, and registering against one built with it on
-warns.
+Prefix caching
+--------------
+nnsight builds its engines with ``enable_prefix_caching=False``. With it on, two
+things follow for a registered block, and `bind_edits` answers the first:
+
+* The key/value blocks a request fills hold whatever the edits it ran wrote. So
+  a request is given a ``cache_salt`` derived from the set of edits it runs:
+  requests running the same set share cached blocks, and no request is served
+  blocks filled under a different set, or under none.
+* A token served from the cache has no forward pass, so the block sees only the
+  rows after the cached prefix: at least the prompt's last token, and every
+  generated token.
+
+Sharing the cache is therefore sound for a block that
+
+* writes to each token as a function of that token's own prefix and position,
+  the same way in the prefill and in every generation step (a steering vector
+  added to every token, a direction removed from every token), and
+* reads only rows that run (the prompt's last token, the generated tokens).
+
+A block outside that takes ``model.edit(cache=False)``: a request running it
+recomputes its whole prompt and shares its blocks with no other request. That
+is the case for a block that reads an absolute prompt position or reduces over
+the whole prompt, and for one that writes only at the prompt's last token or
+only while generating, when a later request may continue the same conversation.
+
+The salt is attached where nnsight submits the request: the synchronous engine
+(every request it runs) and ``model.generate`` on an async engine. A request
+handed directly to an async engine's ``vllm_entrypoint.generate`` is not salted.
 """
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import inspect
+import json
+import secrets
 import uuid
 import warnings
+from collections.abc import Mapping
 from types import CodeType
 from typing import TYPE_CHECKING, Any
 
@@ -53,17 +81,65 @@ if TYPE_CHECKING:
     from .vllm import VLLM
 
 
+def bind_edits(prompt: Any, params: Any, installed: list["Registration"]) -> tuple[Any, Any]:
+    """Fix which installed edits a request runs, and salt its prefix-cache hashes by them.
+
+    Returns ``(prompt, params)`` to submit in place of the ones given:
+
+    * ``params.extra_args["nnsight_registrations"]`` lists the ids of the edits
+      the request runs, resolved here from ``installed`` and the names the
+      request asked for (``extra_args["nnsight_edits"]``). The worker runs
+      exactly those, so an edit installed or cleared between submission and
+      scheduling cannot make the request run a set its salt does not name.
+    * With at least one edit, ``prompt["cache_salt"]`` is a hash of those ids and
+      of any salt the caller set. vLLM mixes it into the request's block hashes
+      (see the module docstring).
+    * With an edit installed ``cache=False`` among them, the salt is unique to
+      this request and the request does not read the prefix cache.
+
+    A request with no sampling params (a pooling request) carries no
+    ``extra_args`` and is returned as given.
+    """
+    from vllm import SamplingParams
+
+    if not isinstance(params, SamplingParams):
+        return prompt, params
+    extra_args = params.extra_args or {}
+    wanted = extra_args.get("nnsight_edits")
+    active = [
+        edit for edit in installed
+        if edit.name is None or wanted is None or edit.name in wanted
+    ]
+    # A copy: the caller may submit the same params again under other edits.
+    params = copy.copy(params)
+    params.extra_args = {**extra_args, "nnsight_registrations": [edit.id for edit in active]}
+    if not active:
+        return prompt, params
+
+    if isinstance(prompt, str):
+        prompt = {"prompt": prompt}
+    if not isinstance(prompt, Mapping):
+        raise TypeError(
+            f"cannot salt a {type(prompt).__name__} prompt for the installed edits; "
+            "pass a string or one of vLLM's prompt dicts."
+        )
+    parts = {"edits": sorted(edit.id for edit in active), "salt": prompt.get("cache_salt")}
+    if not all(edit.cache for edit in active):
+        parts["request"] = secrets.token_hex(16)
+        params.skip_reading_prefix_cache = True
+    salt = hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+    return {**prompt, "cache_salt": salt}, params
+
+
 def _warn_if_prefix_caching(model: "VLLM") -> None:
     """Say so if the engine will serve some tokens without a forward pass.
 
     A prefix-cached token never runs, so no hook fires for it and a registered
-    block sees a short activation — quietly, with nothing to indicate it. A trace
-    can avoid this by asking for its own request to be recomputed (see
-    ``_attach_mediators``), but a registration rides requests it did not create
-    and often did not even come from nnsight, so there is nothing to set the flag
-    on. nnsight builds its engines with the cache off; one built with it on is
-    worth flagging at the moment the edit is installed rather than leaving it to
-    be found in the shapes.
+    block sees only the rows after the cached prefix, with no error. That is
+    what a block reading the last prompt token or the generated tokens needs,
+    and wrong for one that reads earlier positions; the second kind takes
+    ``cache=False`` (see the module docstring). Said when an edit is installed
+    to share the cache on an engine built with caching on.
     """
     engine = model.vllm_entrypoint
     if engine is None:
@@ -76,10 +152,11 @@ def _warn_if_prefix_caching(model: "VLLM") -> None:
     if getattr(cache_config, "enable_prefix_caching", False):
         warnings.warn(
             "This engine was built with prefix caching on, so tokens served from "
-            "the cache never run a forward pass and a registered block will not "
-            "see them — its activations come back short, with no error. Leave "
-            "enable_prefix_caching at nnsight's default (False) to register "
-            "against whole prompts.",
+            "the cache never run a forward pass and this edit sees only the rows "
+            "after a cached prefix (always the prompt's last token and the "
+            "generated tokens), with no error. If it reads earlier prompt "
+            "positions, or writes only at some positions or steps, install it "
+            "with model.edit(cache=False).",
             # execute -> Backend.__call__ -> Tracer.__exit__ -> this exit -> caller.
             stacklevel=6,
         )
@@ -157,12 +234,15 @@ class Registration:
         name: The name it was installed under, or ``None``. A request that asks
             for particular edits (``edits=[...]``) runs the named ones it lists
             and every unnamed one; a request that asks for none runs them all.
+        cache: Whether a request running this edit shares prefix-cached blocks
+            with other requests running the same edits (see `bind_edits`).
     """
 
-    def __init__(self, model: "VLLM", id: str, name: str | None = None) -> None:
+    def __init__(self, model: "VLLM", id: str, name: str | None = None, cache: bool = True) -> None:
         self.model = model
         self.id = id
         self.name = name
+        self.cache = cache
         self.cleared = False
 
     def install(self, payload: bytes) -> None:
@@ -307,6 +387,7 @@ class RegisteringTracer(VLLMTracer):
         serve: str | None = None,
         api_key: str | None = None,
         name: str | None = None,
+        cache: bool = True,
     ) -> None:
         super().__init__(model, "__call__", backend=backend)
         self._model = model
@@ -315,6 +396,8 @@ class RegisteringTracer(VLLMTracer):
         self._api_key = api_key
         # What requests address it by, if anything. See `VLLM.edit`.
         self._name = name
+        # Whether its requests share prefix-cached blocks. See `bind_edits`.
+        self._cache = cache
         self.registration: Registration | None = None
         # Set by `execute`, sent by whichever exit ran.
         self._payload: bytes | None = None
@@ -330,7 +413,7 @@ class RegisteringTracer(VLLMTracer):
             return ServeRegistration(
                 self._model, id, self._serve, api_key=self._api_key, name=self._name
             )
-        return Registration(self._model, id, name=self._name)
+        return Registration(self._model, id, name=self._name, cache=self._cache)
 
     def __enter__(self) -> tuple["RegisteringTracer", Registration]:
         """Enter the block, binding the tracer and the handle that ends it.
@@ -409,7 +492,8 @@ class RegisteringTracer(VLLMTracer):
         # and the block is going to the server's. Dispatching here would build one.
         if self._serve is None and not model.dispatched:
             model.dispatch()
-        _warn_if_prefix_caching(model)
+        if self._cache:
+            _warn_if_prefix_caching(model)
 
         template = Mediator(
             code,
