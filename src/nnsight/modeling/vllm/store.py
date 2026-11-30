@@ -16,6 +16,13 @@ no tensor::
     model.export_flush()
     first = read(where[0])
 
+The requests of an engine step export at the same points, each its own rows
+of one layer output. On an engine with a coalescer (the default) those exports
+are written as one: `export` parks the block as a module call does
+(``intervention/coalesce.py``), and the coalescer hands `Exports` the rows of
+every request, which go through the stages below once (`Store.put_batch`).
+Each request's record points at its own rows of that write.
+
 The stages follow DMI-Lib (arXiv 2605.11093): a copy on the device, an
 asynchronous transfer to pinned host memory, and a writer. The device side
 here is the allocator's own pool under a byte budget in place of a ring.
@@ -24,10 +31,11 @@ here is the allocator's own pool under a byte budget in place of a ring.
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 from collections import deque
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import torch
 
@@ -82,7 +90,7 @@ class Store:
             self.stream = torch.cuda.Stream()
         self.bytes = memoryview(self.arena.numpy())
         self.head = 0
-        # Regions not yet on disk, oldest first: [start, room, file offset, copied, record].
+        # Regions not yet on disk, oldest first: [start, room, file offset, copied, records].
         self.pending: deque[list] = deque()
         # Tensors copied on the device and waiting for the drain: (entry, tensor, event).
         self.staged: deque[tuple] = deque()
@@ -113,37 +121,56 @@ class Store:
     def put(self, tensor: torch.Tensor, **tags: Any) -> dict:
         """Take ``tensor``; return its record. ``tags`` go into the record and
         so into the index, which is how a record is found by name (see `find`)."""
-        size = tensor.numel() * tensor.element_size()
+        return self.put_batch(tensor, [list(tensor.shape)], **tags)[0]
+
+    def put_batch(self, packed: torch.Tensor, shapes: list[list[int]], **tags: Any) -> list[dict]:
+        """Take several tensors laid end to end in ``packed``; return one record each.
+
+        ``shapes[i]`` is tensor ``i``'s shape, and its elements follow tensor
+        ``i - 1``'s in ``packed``'s row-major order. The whole of ``packed``
+        takes one region of the ring, one copy on the device, one transfer and
+        one write; each record points at its own tensor's bytes inside the
+        region, so `read` takes it like any other. ``tags`` go into every record.
+        """
+        item = packed.element_size()
+        size = packed.numel() * item
         room = max(-(-size // _BLOCK) * _BLOCK, _BLOCK)
         if room > self.capacity:
-            raise ValueError(f"a {size}-byte tensor does not fit the {self.capacity}-byte export buffer ({EXPORT_BUFFER})")
+            raise ValueError(f"a {size}-byte write does not fit the {self.capacity}-byte export buffer ({EXPORT_BUFFER})")
+        dtype, counts = str(packed.dtype), [math.prod(shape) for shape in shapes]
+        if sum(counts) != packed.numel():
+            raise ValueError(f"shapes {shapes} hold {sum(counts)} elements and the tensor has {packed.numel()}")
         with self.changed:
             found: list = []
             self._wait(lambda: found.append(self._reserve(room)) or found[-1] is not None)
-            where = {"file": self.path, "offset": self.offset, "shape": list(tensor.shape), "dtype": str(tensor.dtype), **tags}
-            entry = [found[-1], room, self.offset, False, where]
+            records, offset = [], self.offset
+            for shape, count in zip(shapes, counts):
+                records.append({"file": self.path, "offset": offset, "shape": list(shape), "dtype": dtype, **tags})
+                offset += count * item
+            entry = [found[-1], room, self.offset, False, records]
             self.pending.append(entry)
             self.head = entry[0] + room
             # The ring is reused, and a region is written whole: without this the
-            # bytes after the tensor would be an earlier request's.
+            # bytes after the tensors would be an earlier request's.
             self.arena[entry[0] + size : entry[0] + room].zero_()
             self.offset += room
-            if tensor.is_cuda:
+            if packed.is_cuda:
                 self._wait(lambda: self.staged_bytes == 0 or self.staged_bytes + size <= self.staging)
                 self.staged_bytes += size
-        if tensor.is_cuda:
-            copy = tensor.clone()
+        if packed.is_cuda:
+            # Row-major, whatever ``packed``'s strides: the records' offsets count on it.
+            copy = packed.clone(memory_format=torch.contiguous_format)
             done = torch.cuda.Event()
             done.record()
             with self.changed:
                 self.staged.append((entry, copy, done))
                 self.changed.notify_all()
-            return where
-        self._region(entry, tensor).copy_(tensor)
+            return records
+        self._region(entry, packed).copy_(packed)
         with self.changed:
             entry[3] = True
             self.changed.notify_all()
-        return where
+        return records
 
     def _region(self, entry: list, tensor: torch.Tensor) -> torch.Tensor:
         size = tensor.numel() * tensor.element_size()
@@ -193,7 +220,8 @@ class Store:
                 data, offset = data[written:], offset + written
             with self.changed:
                 for _ in range(count):
-                    self.index.write(json.dumps(self.pending.popleft()[4]) + "\n")
+                    for record in self.pending.popleft()[4]:
+                        self.index.write(json.dumps(record) + "\n")
                 self.changed.notify_all()
 
     def flush(self) -> None:
@@ -208,18 +236,17 @@ class Store:
 _store: Optional[Store] = None
 
 
-def export(tensor: torch.Tensor, **tags: Any) -> Optional[dict]:
-    """Write ``tensor`` to this worker's export file; return where it is, for `read`.
+def put(packed: torch.Tensor, shapes: list[list[int]], **tags: Any) -> list[Optional[dict]]:
+    """Write the tensors in ``packed`` to this worker's export file (`Store.put_batch`).
 
-    Called inside a trace on an engine built with ``export_dir``. Under tensor
-    parallelism every rank runs the block and holds the whole value, so only
-    the first rank writes; the others return ``None``, and the first rank's
-    saves are the ones a trace returns. ``tags`` go into the record.
+    Under tensor parallelism every rank runs the block and holds the whole
+    value, so only the first rank writes; the others return ``None`` for each
+    tensor, and the first rank's saves are the ones a trace returns.
     """
     from vllm.distributed.parallel_state import get_tp_group
 
     if get_tp_group().rank_in_group != 0:
-        return None
+        return [None] * len(shapes)
     global _store
     if _store is None:
         _store = Store(
@@ -227,14 +254,69 @@ def export(tensor: torch.Tensor, **tags: Any) -> Optional[dict]:
             int(os.environ.get(EXPORT_BUFFER, 4 << 30)),
             int(os.environ.get(EXPORT_STAGING, 2 << 30)),
         )
-    return _store.put(tensor, **tags)
+    return _store.put_batch(packed, shapes, **tags)
 
 
-def export_value(value: Any, **tags: Any) -> Any:
+class Exports:
+    """The callee of an export that goes through the engine's coalescer.
+
+    Registered with the coalescer as a ``rows="span"`` module (see
+    ``intervention/coalesce.py``), which it stands in for: the coalescer gives
+    `_run` the rows of every worker exporting at this point of the step as one
+    tensor and each worker's row count, and resumes each worker with its item
+    of the list returned. Every tensor-parallel rank's workers park on the
+    call, so the ranks' workers stay in step; `put` writes on the first rank.
+    """
+
+    def __init__(self) -> None:
+        # What the coalescer keys a call by and looks up in its registry.
+        self._module = self
+
+    def _run(self, rows: torch.Tensor, sizes: list[int], **tags: Any) -> list[Optional[dict]]:
+        return put(rows, [[size, *rows.shape[1:]] for size in sizes], **tags)
+
+
+#: The one callee of every coalesced export in this process.
+EXPORTS = Exports()
+
+
+def export(tensor: torch.Tensor, **tags: Any) -> Optional[dict]:
+    """Write ``tensor`` to this worker's export file; return where it is, for `read`.
+
+    Called inside a trace on an engine built with ``export_dir``. ``tags`` go
+    into the record. Under tensor parallelism only the first rank writes, and
+    the others return ``None`` (see `put`).
+
+    On an engine with a coalescer (the default; see ``coalesce.COALESCE``) the
+    block parks here until the other requests of the step have run as far, and
+    the tensors they export at this point, when they agree in dtype and in the
+    shape of a row, are written as one (`Store.put_batch`). The record returned
+    is this request's own either way.
+    """
+    from ...intervention.interleaver import Mediator
+
+    running = Mediator.running()
+    if (
+        running is not None
+        and running.interleaver.interleaving
+        and running.interleaver.coalescer is not None
+        and tensor.ndim > 0
+    ):
+        return Mediator.call(EXPORTS, (tensor,), tags)
+    return write(tensor, **tags)
+
+
+def write(tensor: torch.Tensor, **tags: Any) -> Optional[dict]:
+    """`export` without the coalescer: ``tensor`` is written on its own, now."""
+    return put(tensor, [list(tensor.shape)], **tags)[0]
+
+
+def export_value(value: Any, export: Callable[..., Optional[dict]] = export, **tags: Any) -> Any:
     """`export` for what a module returns: a tensor, or a tuple or list of tensors.
 
     A sequence gives one record per tensor, each tagged with its position
-    (``leaf``), so a read by name returns them in order.
+    (``leaf``), so a read by name returns them in order. ``export`` is what
+    writes each tensor: `export`, or `write` to keep it out of the coalescer.
     """
     if isinstance(value, torch.Tensor):
         return export(value, **tags)

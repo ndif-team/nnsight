@@ -169,12 +169,35 @@ class Group:
 
         def build(slot: Any) -> Any:
             if slot in self.rows:
-                return torch.cat([argument(call, slot) for call in calls], dim=0)
+                return join([argument(call, slot) for call in calls])
             return argument(self.call, slot)
 
         args = [build(i) for i in range(len(self.call.args))]
         kwargs = {key: build(key) for key in self.call.kwargs}
         return args, kwargs
+
+
+def join(tensors: list[torch.Tensor]) -> torch.Tensor:
+    """``tensors`` end to end along their first dimension.
+
+    The callers of a shared call usually hold consecutive rows of one tensor:
+    each was served its own rows of the value at a location. Then the result is
+    a view of those rows, with no copy; any other tensors are concatenated. The
+    tensors agree in dtype, device and the shape of a row (`Coalescer.form`).
+    """
+    first = tensors[0]
+    storage, end = first.untyped_storage().data_ptr(), first.data_ptr()
+    for tensor in tensors:
+        if (
+            tensor.data_ptr() != end
+            or tensor.untyped_storage().data_ptr() != storage
+            or not tensor.is_contiguous()
+            or tensor.requires_grad
+        ):
+            return torch.cat(tensors, dim=0)
+        end += tensor.numel() * tensor.element_size()
+    rows = sum(tensor.shape[0] for tensor in tensors)
+    return first.as_strided((rows, *first.shape[1:]), first.stride(), first.storage_offset())
 
 
 def argument(call: Call, slot: Any) -> Any:

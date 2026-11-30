@@ -121,7 +121,7 @@ class PPInterleaver(VLLMInterleaver):
         under that name; any other stage has nothing to wait for. A value the
         block only keeps therefore never crosses stages.
         """
-        from .store import export_value
+        from .store import export_value, write
 
         provider = f"{envoy.path}.output"
         stage = self.module_map.get_owning_rank(provider)
@@ -136,7 +136,9 @@ class PPInterleaver(VLLMInterleaver):
         if stage == self.local_rank:
             worker.exporting = provider
             value = envoy.output
-            export_value(value if select is None else select(value), key=key)
+            # Written on its own: only the owning stage has the value, so the
+            # stages' workers would not park on a shared write alike.
+            export_value(value if select is None else select(value), export=write, key=key)
         return {"key": key}
 
     def _sends(self, provider: str) -> bool:

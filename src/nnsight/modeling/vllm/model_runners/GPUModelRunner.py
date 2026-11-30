@@ -43,6 +43,7 @@ from ....tracing.tracer import _local, inc
 from ..batching import VLLMBatcher
 from ....intervention.coalesce import Coalescer
 from ..coalesce import COALESCE, coalesce_enabled, tokenwise
+from ..store import EXPORTS
 from ..fragments import VLLMFragments
 from ..interleaver import VLLMInterleaver
 from ..kernel import register_kernels
@@ -591,6 +592,8 @@ class NNsightGPUModelRunner(GPUModelRunner):
         # blocks make once for all of them where the call is token-wise.
         if coalesce_enabled():
             interleaver.coalescer = Coalescer(tokenwise())
+            # Exports of one step are written as one (see `store.export`).
+            interleaver.coalescer.register(EXPORTS, "span")
         # A worker's error must end only its own request, not tear down the engine
         # every other request shares.
         interleaver.defer_exceptions = True
