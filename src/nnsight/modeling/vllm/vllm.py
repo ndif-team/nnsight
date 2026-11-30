@@ -692,6 +692,7 @@ class VLLM(Remotable):
         self,
         *,
         name: str | None = None,
+        cache: bool = True,
         inplace: bool = True,
         serve: str | None = None,
         api_key: str | None = None,
@@ -722,6 +723,18 @@ class VLLM(Remotable):
                 is a tag rather than a key — two edits may share one, and both
                 run when it is asked for. A request naming an edit nothing is
                 installed under fails rather than quietly running nothing.
+            cache: Only matters on an engine built with
+                ``enable_prefix_caching=True``. A request is served cached
+                key/value blocks only from requests that ran the same edits,
+                and the block then sees only the rows after the cached prefix.
+                That suits a block that reads the prompt's last token or the
+                generated tokens and writes every token alike. Pass ``False``
+                for one that reads earlier prompt positions or writes only at
+                some positions or steps: a request running it recomputes its
+                whole prompt and shares blocks with no other request. See
+                [`nnsight.modeling.vllm.registration`][nnsight.modeling.vllm.registration].
+                No effect with ``serve``, where every request is a trace and
+                recomputes its prompt already.
             inplace: Only ``True``. An edit here lives on the engine every caller
                 shares, so unlike the local form there is no copy to edit
                 instead.
@@ -773,7 +786,7 @@ class VLLM(Remotable):
         if name is not None and not isinstance(name, str):
             raise TypeError(f"edit name must be a string, got {type(name).__name__}")
         return RegisteringTracer(
-            self, backend=backend, serve=serve, api_key=api_key, name=name
+            self, backend=backend, serve=serve, api_key=api_key, name=name, cache=cache
         )
 
     @staticmethod
@@ -1003,6 +1016,7 @@ class VLLM(Remotable):
         import uuid
 
         from .engines.engine import acollect, attach
+        from .registration import bind_edits
 
         engine = self.vllm_entrypoint
         if not isinstance(prompts, (list, tuple)):
@@ -1011,8 +1025,11 @@ class VLLM(Remotable):
         async def run(prompt: Any) -> Any:
             request_id = uuid.uuid4().hex
             output = None
+            # Always, an empty set included: an edit installed while this request
+            # waits to be scheduled must not run on it under a salt that names none.
+            prompt, bound = bind_edits(prompt, params, self._installed_edits)
             async for output in engine.generate(
-                prompt, params, request_id, lora_request=lora_request
+                prompt, bound, request_id, lora_request=lora_request
             ):
                 pass
             # With no edit installed these requests carry no block, so there is

@@ -238,9 +238,17 @@ class Requests:
                             "model.edit(name=...), or drop it from the list."
                         )
                     )
+            # The ids the submitter resolved, when it sent them (see
+            # `registration.bind_edits`): the request's prefix-cache salt names
+            # exactly that set, so it is the set that runs. One cleared since is
+            # skipped; one installed since does not run.
+            chosen = extra_args.get("nnsight_registrations")
             for registration_id, template in self.templates.items():
                 name = self.names.get(registration_id)
-                if wanted is not None and name is not None and name not in wanted:
+                if chosen is not None:
+                    if registration_id not in chosen:
+                        continue
+                elif wanted is not None and name is not None and name not in wanted:
                     continue
                 # A scope of its own, down to the containers bound outside the
                 # block: otherwise every request appends to one list, and each
