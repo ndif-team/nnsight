@@ -487,3 +487,18 @@ def test_a_replacement_of_another_container_is_that_workers_error(inputs):
     assert "a sequence of 2" in saved["refused"]
     assert torch.allclose(saved[1], model._module(inputs[1]), atol=1e-6)
     assert not torch.allclose(saved[3], model._module(inputs[3]), atol=1e-6)
+
+
+def test_join_single_row_nonstandard_outer_stride():
+    from nnsight.intervention.coalesce import join
+
+    slab = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    # PyTorch reports is_contiguous() == True for shape[0] == 1 even when stride(0) == 0.
+    views = [
+        slab.as_strided((1, 4), (0, 1), offset)
+        for offset in (0, 4, 8)
+    ]
+    assert all(v.is_contiguous() for v in views)
+    joined = join(views)
+    assert joined.untyped_storage().data_ptr() == slab.untyped_storage().data_ptr()
+    assert torch.equal(joined, slab)

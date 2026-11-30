@@ -40,6 +40,7 @@ model is given no coalescer.
 
 from __future__ import annotations
 
+import math
 import weakref
 from typing import Any, Callable, NamedTuple, Optional
 
@@ -197,7 +198,10 @@ def join(tensors: list[torch.Tensor]) -> torch.Tensor:
             return torch.cat(tensors, dim=0)
         end += tensor.numel() * tensor.element_size()
     rows = sum(tensor.shape[0] for tensor in tensors)
-    return first.as_strided((rows, *first.shape[1:]), first.stride(), first.storage_offset())
+    # Use the contiguous outer stride: PyTorch treats shape[0] == 1 as contiguous
+    # regardless of stride(0), so first.stride()[0] may be 0 or non-row-major.
+    stride = (math.prod(first.shape[1:]), *first.stride()[1:])
+    return first.as_strided((rows, *first.shape[1:]), stride, first.storage_offset())
 
 
 def argument(call: Call, slot: Any) -> Any:
