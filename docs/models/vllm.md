@@ -572,7 +572,8 @@ one a request went through:
 | Step | Kernel | `scores` | `lse` | `probs` |
 |------|--------|----------|-------|---------|
 | Prefill | FlashAttention over the new tokens' expanded keys | `q . k * scale` in fp32 | the kernel's, fp32, requested in the same launch | `exp(scores - lse)` (exact reconstruction) |
-| Decode | Triton decode kernel over the request's compressed rows in the paged cache | `q . k * scale` in fp32, with the query projected into the compressed space as the kernel receives it | the kernel's, in the query dtype | fp32 softmax of the scores (`replay`), because a bf16 logsumexp is too coarse to divide by |
+| Decode, and a prefill of up to 512 tokens, on Hopper (`FLASH_ATTN_MLA`, vLLM's first choice there) | FlashAttention's MLA kernel over the request's compressed rows in the paged cache, several query rows per request on a prefill | `q . k * scale` in fp32, with the query projected into the compressed space as the kernel receives it, masked above the causal diagonal | the kernel's, fp32, requested in the same launch | `exp(scores - lse)` (exact reconstruction) |
+| Decode on `TRITON_MLA` | Triton decode kernel over the request's compressed rows in the paged cache | as above, one row per request | the kernel's, in the query dtype | fp32 softmax of the scores (`replay`), because a bf16 logsumexp is too coarse to divide by |
 
 On DeepSeek-V2-Lite the probabilities of layers 0 and 3 equal transformers'
 eager attention to within 0.07 at prefill and 0.03 at two decode steps, with
@@ -586,9 +587,9 @@ On an engine built with `taps`, name the site as
 eager engine to 1e-5 and layer 7 to 2.5% of the largest entry, the drift between
 a replayed graph and eager execution.
 
-Not served: a prefill that continues cached or earlier-chunk context (prefix
-caching or chunked prefill), which vLLM computes as several kernel calls merged
-by logsumexp; the other MLA backends (FlashMLA, FlashInfer, CUTLASS, sparse
+Not served: a prefill through the prefill kernel that continues cached or
+earlier-chunk context (prefix caching or chunked prefill), which vLLM computes
+as several kernel calls merged by logsumexp; the other MLA backends (FlashMLA, FlashInfer, CUTLASS, sparse
 variants); and a quantized cache.
 
 ## Recurrent kernel sites

@@ -100,7 +100,7 @@ as DeepSeek V3.
 
 | Entry point | Reached from | Status |
 |---|---|---|
-| vLLM `v1/attention/backends/mla/` | vLLM | Triton MLA decode with the FlashAttention prefill kernel served (`modeling/vllm/mla.py`); FlashMLA, FlashInfer, CUTLASS, TRTLLM, TokenSpeed and the sparse variants not started |
+| vLLM `v1/attention/backends/mla/` | vLLM | FlashAttention MLA decode (vLLM's first choice on Hopper) and Triton MLA decode, each with the FlashAttention prefill kernel, served (`modeling/vllm/mla.py`); FlashMLA, FlashInfer, CUTLASS, TRTLLM, TokenSpeed and the sparse variants not started |
 | SGLang's MLA backends | SGLang | not started |
 
 Not placed yet: `flex_attention` (both transformers and vLLM register it), and
