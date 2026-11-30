@@ -26,7 +26,7 @@ STEPS = 3
 ONE_RANK: dict = {}
 
 
-@pytest.fixture(scope="module", params=["one_rank", "tensor_parallel", "taps"])
+@pytest.fixture(scope="module", params=["one_rank", "tensor_parallel", "taps", "triton_decode"])
 def engine(request):
     from nnsight.modeling.vllm import VLLM
 
@@ -38,9 +38,14 @@ def engine(request):
         kwargs = {"tensor_parallel_size": 2}
     if request.param == "taps":
         kwargs = {"taps": ["model.layers.*.self_attn.mla_attn.mla_attn.kernel"]}
+    if request.param == "triton_decode":
+        # The decode kernel vLLM falls back to where FlashAttention's MLA kernel is not built (it is on Hopper).
+        kwargs = {"attention_config": {"backend": "TRITON_MLA"}}
+    # An engine keeps its memory until the process exits, so on 80 GB GPUs select at most two
+    # configurations per run (``-k "one_rank or tensor_parallel"``, then ``-k taps``, ``-k triton_decode``).
     return VLLM(
         REPO,
-        gpu_memory_utilization=0.6,
+        gpu_memory_utilization=0.45,
         max_model_len=2048,
         trust_remote_code=True,
         dispatch=True,
@@ -77,12 +82,15 @@ def test_probabilities_match_hf_eager(engine, request):
     count = len(ids)
     assert other == [(5, 16, 5), (1, 16, 6), (1, 16, 7)]
     assert [tuple(step[0].shape) for step in steps] == [(count, 16, count), (1, 16, count + 1), (1, 16, count + 2)]
-    if "one_rank" not in request.node.name:
+    if "one_rank" not in request.node.name and "triton_decode" not in request.node.name:
         for step, expected in zip(steps, ONE_RANK["steps"]):
-            for value, reference in zip(step, expected):
-                assert float((value - reference).abs().max()) < 5e-2
+            # Layer 0 attends over the embeddings, the same on any number of ranks; a later layer's inputs carry
+            # bf16 rounding that differs with the rank count.
+            for value, reference, bound in zip(step, expected, (1e-3, 1e-1)):
+                assert float((value - reference).abs().max()) < bound
         return
-    ONE_RANK["steps"] = steps
+    if "one_rank" in request.node.name:
+        ONE_RANK["steps"] = steps
     if torch.cuda.device_count() < 2:
         pytest.skip("the transformers reference needs a second GPU beside the engine")
     from transformers import DeepseekV2ForCausalLM
@@ -102,7 +110,9 @@ def test_probabilities_match_hf_eager(engine, request):
     torch.cuda.empty_cache()
 
 
-def test_sites_agree_and_select(engine):
+def test_sites_agree_and_select(engine, request):
+    # FlashAttention's kernels return the logsumexp in fp32 at every step; the Triton decode kernel in bf16.
+    exact = torch.cuda.get_device_capability()[0] == 9 and "triton_decode" not in request.node.name
     kernel = _attention(engine, 3).kernel
     with engine.trace(LONG, temperature=0.0, max_tokens=2) as tracer:
         steps = list().save()
@@ -114,11 +124,13 @@ def test_sites_agree_and_select(engine):
                     kernel.probs().clone(),
                     kernel.probs(query=-1, heads=[11, 1], key=[0, -1]).clone(),
                     kernel.scores(heads=9, key=2).clone(),
+                    kernel.probs(query=-1, heads=0).provenance.kind,
                 ]
             )
-    for step, (lse, scores, probs, some, column) in enumerate(steps):
+    for step, (lse, scores, probs, some, column, kind) in enumerate(steps):
         # The prefill kernel's logsumexp is fp32; the decode kernel returns it in bf16.
-        assert float((lse - torch.logsumexp(scores, -1)).abs().max()) < (1e-3 if step == 0 else 5e-2)
+        assert float((lse - torch.logsumexp(scores, -1)).abs().max()) < (1e-3 if step == 0 or exact else 5e-2)
+        assert kind == ("exact reconstruction" if step == 0 or exact else "replay")
         assert torch.allclose(probs.sum(-1), torch.ones_like(probs.sum(-1)), atol=1e-3)
         assert torch.allclose(some, probs[-1][[11, 1]][:, [0, -1]], atol=1e-5)
         assert torch.allclose(column, scores[:, 9, 2])
