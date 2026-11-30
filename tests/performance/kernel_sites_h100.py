@@ -122,25 +122,27 @@ def attention(model, picked: list, ids: list[int]) -> list[dict]:
 
 
 def long_context(model, module, tokenizer, length: int) -> dict:
-    """Read the last query row of one head over a `length`-token prompt."""
+    """Read the last query row of every head over a `length`-token prompt, at the prefill step and the next decode step."""
     ids = (tokenizer(TEXT)["input_ids"] * (length // 100 + 1))[:length]
     torch.cuda.synchronize()
     start = time.perf_counter()
-    with model.trace(ids, temperature=0.0, max_tokens=1):
-        probs = module.kernel.probs(query=-1).save()
-        scores = module.kernel.scores(query=-1).save()
+    with model.trace(ids, temperature=0.0, max_tokens=2) as tracer:
+        steps = list().save()
+        for _ in tracer.iter[:2]:
+            steps.append((module.kernel.probs(query=-1).clone(), module.kernel.scores(query=-1).clone()))
     seconds = time.perf_counter() - start
-    expected = torch.softmax(scores.double(), -1)
-    heads, keys = probs.shape
-    return {
-        "tokens": length,
-        "shape": [heads, keys],
-        "slice_megabytes": probs.numel() * probs.element_size() / 2**20,
-        "full_matrix_gigabytes": heads * keys * keys * 4 / 2**30,
-        "max_error": float((probs.double() - expected).abs().max()),
-        "cosine": cosine(probs, expected),
-        "trace_seconds": seconds,
-    }
+    result = {"tokens": length, "trace_seconds": seconds}
+    for name, (probs, scores) in zip(("prefill", "decode"), steps):
+        expected = torch.softmax(scores.double(), -1)
+        heads, keys = probs.shape
+        result[name] = {
+            "shape": [heads, keys],
+            "slice_megabytes": probs.numel() * probs.element_size() / 2**20,
+            "full_matrix_gigabytes": heads * keys * keys * 4 / 2**30,
+            "max_error": float((probs.double() - expected).abs().max()),
+            "cosine": cosine(probs, expected),
+        }
+    return result
 
 
 def recurrent(model, picked: list, ids: list[int], tokens: list[int]) -> list[dict]:
@@ -190,28 +192,31 @@ def experts(model, picked: list, gates: list, ids: list[int]) -> list[dict]:
             kernel = module.kernel
             given, activation, output = kernel.expert_input(tokens=last), kernel.expert_activation(tokens=last), kernel.expert_output(tokens=last)
             kinds = (activation.provenance.kind, output.provenance.kind)
-            # The pairs the kernel ran: an activation row belongs to the expert whose weights reproduce it, so the
-            # routed experts are read from the router's scores, and compared where their fp32 order is clear.
-            scores = torch.softmax(router_logits, -1)
+            # vLLM routes on bf16 scores, so the fp32 order of a token's experts can differ from the kernel's slots.
+            # The reference rows are computed for the token's top experts and two more, and each kernel slot is
+            # compared with the candidate it is closest to; a slot holding another expert's row has an error near 1.
             top_k = activation.shape[1]
-            ranked = scores.topk(top_k + 1, dim=-1)
-            chosen = ranked.indices[:, :top_k]
-            clear = (ranked.values[:, :-1] - ranked.values[:, 1:]).amin(-1) > 1e-3
-            w13, w2 = module.routed_experts.w13_weight.data.float(), module.routed_experts.w2_weight.data.float()
-            gate, up = torch.einsum("th,tsih->tsi", x, w13[chosen]).chunk(2, dim=-1)
-            expected_activation = torch.nn.functional.silu(gate) * up
-            expected_output = torch.einsum("tsi,tshi->tsh", expected_activation, w2[chosen])
+            candidates = torch.softmax(router_logits, -1).topk(top_k + 2, dim=-1).indices
+            w13, w2 = module.routed_experts.w13_weight.data, module.routed_experts.w2_weight.data
+            gate, up = torch.einsum("th,tcih->tci", x, w13[candidates].float()).chunk(2, dim=-1)
+            every_activation = torch.nn.functional.silu(gate) * up
+            every_output = torch.einsum("tci,tchi->tch", every_activation, w2[candidates].float())
+            distance = (activation.float().unsqueeze(2) - every_activation.unsqueeze(1)).abs().amax(-1)  # [tokens, slot, candidate]
+            match = distance.argmin(-1)
+            tokens = torch.arange(x.shape[0], device=x.device).unsqueeze(1)
+            expected_activation, expected_output = every_activation[tokens, match], every_output[tokens, match]
             rows.append(
                 {
                     "module": index,
                     "tokens": x.shape[0],
-                    "clear_rows": int(clear.sum()),
+                    "slots": top_k,
+                    "distinct_experts_per_token": bool((match.sort(-1).values.diff(dim=-1) > 0).all()),
                     "kinds": kinds,
                     "input_identical": bool((given.float() == x.unsqueeze(1)).all()),
-                    "activation_relative_error": float(((activation.float() - expected_activation).abs().amax(-1) / expected_activation.abs().amax(-1))[clear].max()),
-                    "activation_cosine": cosine(activation[clear], expected_activation[clear]),
-                    "output_relative_error": float(((output.float() - expected_output).abs().amax(-1) / expected_output.abs().amax(-1))[clear].max()),
-                    "output_cosine": cosine(output[clear], expected_output[clear]),
+                    "activation_relative_error": float(((activation.float() - expected_activation).abs().amax(-1) / expected_activation.abs().amax(-1)).max()),
+                    "activation_cosine": cosine(activation, expected_activation),
+                    "output_relative_error": float(((output.float() - expected_output).abs().amax(-1) / expected_output.abs().amax(-1)).max()),
+                    "output_cosine": cosine(output, expected_output),
                 }
             )
     return list(rows)
@@ -228,15 +233,26 @@ def experts_across_ranks(model, picked: list, ids: list[int], path: str, ranks: 
         torch.save({"activation": activation, "output": output}, path)
         return []
     one = torch.load(path)
-    return [
-        {
-            "site": name,
-            "shape": list(value.shape),
-            "relative_error": float((value - one[name]).abs().max() / one[name].abs().max()),
-            "cosine": cosine(value, one[name]),
-        }
-        for name, value in (("activation", activation), ("output", output))
-    ]
+    # The layer's input differs in its last bits with the rank count, and vLLM routes on bf16 scores, so a token's
+    # experts can sit in other slots, or differ at the edge of the top k. Each slot is compared with the one-rank
+    # slot of the same token it is closest to.
+    distance = (activation.unsqueeze(2) - one["activation"].unsqueeze(1)).abs().amax(-1)  # [tokens, slot, one-rank slot]
+    match = distance.argmin(-1)
+    tokens = torch.arange(activation.shape[0]).unsqueeze(1)
+    scale = one["activation"].abs().amax(-1)[tokens, match]
+    same = distance.amin(-1) / scale < 0.1
+    rows = [{"slots": int(same.numel()), "slots_with_the_same_expert": int(same.sum()), "slots_in_one_rank_order": int((match == torch.arange(match.shape[1])).sum())}]
+    for name, value in (("activation", activation), ("output", output)):
+        expected = one[name][tokens, match]
+        rows.append(
+            {
+                "site": name,
+                "shape": list(value.shape),
+                "relative_error": float(((value - expected).abs().amax(-1) / expected.abs().amax(-1))[same].max()),
+                "cosine": cosine(value[same], expected[same]),
+            }
+        )
+    return rows
 
 
 def timed(run) -> float:
