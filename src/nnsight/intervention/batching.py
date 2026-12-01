@@ -124,7 +124,7 @@ class Batcher:
         isn't batched and passes through. Overridden for non-stacked layouts.
         """
         start, size = group
-        if tensor.shape[0] == self.total:
+        if tensor.ndim and tensor.shape[0] == self.total:
             view = tensor.narrow(0, start, size)
             # Mark the slice so a `.backward()` gradient hook can tell it apart from a
             # user-made view: it isn't in the loss graph (the model runs on the full
@@ -175,7 +175,7 @@ class Batcher:
         through), so an invoke's edit of it is the whole tensor and replaces it.
         Overridden for non-stacked layouts.
         """
-        if full.shape[0] != self.total:
+        if not full.ndim or full.shape[0] != self.total:
             return edited
         start, size = group
         # cat (not in-place) keeps autograd correct for leaves/views and avoids

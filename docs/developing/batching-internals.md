@@ -65,16 +65,16 @@ batched tensor in it down to the group's rows, delegating each tensor to
 ```python
 def _narrow_tensor(self, tensor, group):
     start, size = group
-    if tensor.shape[0] == self.total:      # only actually-batched tensors
+    if tensor.ndim and tensor.shape[0] == self.total:  # only actually-batched tensors
         return tensor.narrow(0, start, size)
     return tensor
 ```
 
 A tensor is treated as batched only when its leading dim equals `total` (the
-combined batch size), so a tensor whose dim 0 is sequence length or hidden size
-passes through untouched. `narrow` returns `value` unchanged when not batching or
-for a groupless (empty) invoke. It is called from `Mediator.handle` for every
-`Event.VALUE` (`interleaver.py`).
+combined batch size), so a 0-d tensor, or one whose dim 0 is sequence length or
+hidden size, passes through untouched. `narrow` returns `value` unchanged when
+not batching or for a groupless (empty) invoke. It is called from
+`Mediator.handle` for every `Event.VALUE` (`interleaver.py`).
 
 The slice is stamped `_nnsight_batch = True`. A `.backward()` gradient hook uses
 that marker to tell a batch slice from a user-made view: the slice isn't in the loss
