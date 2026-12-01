@@ -67,7 +67,7 @@ with model.trace("Hello", remote=True):
     out = model.lm_head.output.save()
 ```
 
-Set `CONFIG.APP.REMOTE_LOGGING = False` to silence remote logging and the spinner.
+Set `CONFIG.APP.REMOTE_LOGGING = False` to switch off the status line and the spinner. The block's `print` output is still shown, as plain text.
 
 ## Generation
 
