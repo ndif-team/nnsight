@@ -88,9 +88,6 @@ class RemoteBackend(Backend):
         job_id: Optional[str] = None,
         verbose: bool = False,
     ) -> None:
-        if isinstance(model, str):
-            name = type(self).__name__
-            raise TypeError(f"{name} takes the model, not its key: `{name}(model)`.")
         self.model = model
         # Blocking: hold a websocket open until COMPLETED. Non-blocking: submit
         # without a websocket (the server saves each status to the object store),

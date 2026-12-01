@@ -394,12 +394,6 @@ class TestRemoteEnv:
         backend(tracer=None)
         assert captured["env"] == {"peft": "adapter-x"}
 
-    def test_remote_backend_refuses_a_model_key(self):
-        from nnsight.intervention.backends.remote import AsyncRemoteBackend
-
-        with pytest.raises(TypeError, match=r"AsyncRemoteBackend\(model\)"):
-            AsyncRemoteBackend("k", host="http://x")
-
     def test_a_backend_without_a_model_only_fetches(self):
         from nnsight.intervention.backends.remote import RemoteBackend
 
