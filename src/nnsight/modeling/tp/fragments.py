@@ -136,14 +136,8 @@ SIDES: Dict[str, Dict[str, str]] = {
 # neither the gather nor the re-split above means anything for them. Read the
 # style's ``transform_inputs_pre_forward``/``transform_output_post_forward``
 # before adding one; the name alone misled on ``moe_tp_experts``.
-#
-# The two ``unit_*`` styles (transformers 5.25) shard by whole head on a 2-D
-# ``(tp, unit_replicate)`` mesh of their own, so that a head count the degree
-# does not divide still loads: ranks along the second dim hold the same heads.
-# An all-gather over the tp mesh would repeat those heads, and every rule here
-# carries one placement on a 1-D mesh.
 UNSUPPORTED: Dict[str, str] = {
-    "moe_identity_expert": "expert-parallel (MoE)",   # removed in transformers 5.25
+    "moe_identity_expert": "expert-parallel (MoE)",
     "mla_kv_a_proj": "MLA split kv projection",
     "unit_colwise": "whole attention heads, replicated across ranks",
     "unit_rowwise": "whole attention heads, replicated across ranks",
@@ -428,15 +422,15 @@ def _keep_tp_forward(envoy: Any, style: Any, mesh: Any) -> None:
     then the controller.
 
     Only a wrapper the controller displaces is put back. A style applied as a
-    hook on the module (``replicated_with_grad_allreduce`` from transformers
-    5.25) is still in place under the controller, and installing it a second
-    time would all-reduce each parameter's gradient twice.
+    forward pre-hook (``replicated_with_grad_allreduce`` from transformers 5.25)
+    is still in place, and a second one would all-reduce each parameter's
+    gradient twice.
     """
     module = envoy._module
     if module.__dict__.get(_TP_WRAPPED):
         return
 
-    # Asked before the controller takes the slot the wrapper is in.
+    # Read before the controller replaces the wrapper.
     displaced = _framework_forward(module)
     # Assigns `forward` only the first time; a later call from
     # `Interleaver.instrument` finds the state already there and just registers

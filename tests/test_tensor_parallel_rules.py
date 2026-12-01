@@ -70,13 +70,7 @@ class _FakeEnvoy:
 ROOT = "model"
 
 
-def _sharded(
-    style: str | None,
-    path: str = "model.thing",
-    size: int = 2,
-    module: torch.nn.Module | None = None,
-    **attrs,
-):
+def _sharded(style: str | None, path: str = "model.thing", size: int = 2, **attrs):
     """A `TPFragments` that has walked a model sharding ``path`` as ``style``.
 
     Built the way transformers describes a sharded model: the *root* resolves
@@ -93,10 +87,8 @@ def _sharded(
     root._resolve_parallel_plans = lambda distributed_config: (plan, {}, {})
     root._device_mesh = _FakeMesh(size)
 
-    # A Linear, because colwise and rowwise refuse a module without
-    # `out_features`/`in_features`.
-    if module is None:
-        module = torch.nn.Linear(8, 6)
+    # A Linear, so a shard's rule has `out_features`/`in_features` to record.
+    module = torch.nn.Linear(8, 6)
     for name, value in attrs.items():
         setattr(module, name, value)
 
@@ -192,21 +184,19 @@ class TestInstrument:
 
     @pytest.mark.parametrize("style", ["colwise", "replicated_with_grad_allreduce"])
     def test_what_transformers_applied_is_in_place_once(self, style):
-        # transformers applies a style either by wrapping `forward`, which the
-        # controller displaces and nnsight puts back, or (5.25's
-        # `replicated_with_grad_allreduce`) as a forward pre-hook, which the
-        # controller leaves alone. Installing a hook again all-reduces each
-        # parameter's gradient a second time, multiplying it by the TP size.
+        # One style transformers applies as a wrapper, and one it applies as a
+        # forward pre-hook from 5.25, which the controller does not displace.
+        pytest.importorskip("transformers", minversion=MINIMUM_TRANSFORMERS)
+        from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
+
         from nnsight.intervention.source import _framework_forward
+        from nnsight.modeling.tp.fragments import _keep_tp_forward
 
-        _upstream_styles()  # skips below the floor, and registers the styles
-        from transformers.distributed.parallel_utils import ALL_PARALLEL_STYLES
-
-        module = torch.nn.Linear(8, 6)
-        ALL_PARALLEL_STYLES[style].install_forward(module, _FakeMesh())
+        module, mesh = torch.nn.Linear(8, 6), _FakeMesh()
+        ALL_PARALLEL_STYLES[style].install_forward(module, mesh)
         wrapped, hooks = _framework_forward(module), len(module._forward_pre_hooks)
 
-        _sharded(style, module=module)
+        _keep_tp_forward(_FakeEnvoy(module), ALL_PARALLEL_STYLES[style], mesh)
 
         assert _framework_forward(module) == wrapped
         assert len(module._forward_pre_hooks) == hooks
