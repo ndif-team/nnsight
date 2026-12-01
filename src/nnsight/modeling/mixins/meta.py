@@ -242,6 +242,13 @@ class Meta(Loadable):
 
         return super().interleave(fn, *args, **kwargs)
 
+    def __getstate__(self) -> dict:
+        state = super().__getstate__()
+        # The load arguments can hold a `token=` or a local path, and the far
+        # side never loads from them (see `__setstate__`).
+        state.pop("args", None)
+        state.pop("kwargs", None)
+        return state
 
     def __setstate__(self, state):
         super().__setstate__(state)

@@ -636,6 +636,16 @@ class TestTransformers:
         assert model.pipeline._persistent_id == "Pipeline"
         assert model.tokenizer._persistent_id == "Tokenizer"
 
+    def test_load_arguments_stay_out_of_the_payload(self):
+        from nnsight.intervention.serialization import dumps
+
+        model = FakeTransformers("some/repo", token="hf_marker")
+
+        state = model.__getstate__()
+        assert "args" not in state and "kwargs" not in state
+        assert b"hf_marker" not in dumps(model)
+        assert model.args == ("some/repo",) and model.kwargs["token"] == "hf_marker"
+
 
 class TestStatusDisplay:
     def _display(self, monkeypatch):
