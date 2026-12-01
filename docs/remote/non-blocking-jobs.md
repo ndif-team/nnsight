@@ -51,12 +51,12 @@ How it works:
 
 ## Reattaching to an existing job
 
-If you've stored the job id, construct a poll-only backend later and fetch the result without resubmitting:
+If you've stored the job id, construct a poll-only backend later and fetch the result without resubmitting. Fetching needs no model:
 
 ```python
 from nnsight.intervention.backends.remote import RemoteBackend
 
-backend = RemoteBackend(model.to_model_key(), blocking=False, job_id="a3e1…")
+backend = RemoteBackend(blocking=False, job_id="a3e1…")
 
 result = backend()        # polls, since job_id is set; None until COMPLETED
 ```

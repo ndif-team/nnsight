@@ -142,7 +142,7 @@ class TestRemoteEnv:
         ndif.get_remote_env(self.OTHER + "/")
         ndif.get_remote_env(self.OTHER)
         assert fetches == [self.OTHER]
-        backend = RemoteBackend("k", host=self.OTHER + "/")
+        backend = RemoteBackend(host=self.OTHER + "/")
         assert backend.host == self.OTHER and backend.ws_host == "ws://other.test:5001"
         with pytest.raises(ValueError, match="Invalid host URL"):
             ndif.resolve_host("api.ndif.us")

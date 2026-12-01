@@ -38,7 +38,7 @@ print(model.tokenizer.decode(logit))   # ' Paris'
 
 The blocking path (`RemoteBackend.request`):
 
-1. `trace(remote=True)` builds `RemoteBackend(model.to_model_key(), ...)`; the block is captured on `__exit__`.
+1. `trace(remote=True)` builds `RemoteBackend(model, ...)`; the block is captured on `__exit__`.
 2. Local (non-installed) modules are registered for by-value pickling (`pull_env`), then the block is serialized, optionally compressed (`RequestModel.serialize`).
 3. A websocket connects to `{HOST}/subscribe` and receives a session id — subscribing first means no update is missed.
 4. The payload is POSTed to `{HOST}/request`; the initial `RECEIVED` response returns over HTTP.
@@ -84,12 +84,12 @@ For per-step interventions use `tracer.iter[:N]` — see [docs/usage/generate.md
 
 ## Custom host or pre-built backend
 
-Pointing at another server (`remote="https://..."`, `CONFIG.API.HOST`, `NDIF_HOST`) is covered in [api-key-and-config.md](./api-key-and-config.md#pointing-at-a-different-host). To override host, key or verbosity for one call, build the backend yourself:
+Pointing at another server (`remote="https://..."`, `CONFIG.API.HOST`, `NDIF_HOST`) is covered in [api-key-and-config.md](./api-key-and-config.md#pointing-at-a-different-host). To override host, key or verbosity for one call, build the backend yourself. It takes the model, and reads the model key and the per-request settings (a PEFT adapter, the attention implementation) from it when the job is sent:
 
 ```python
 from nnsight.intervention.backends.remote import RemoteBackend
 
-backend = RemoteBackend(model.to_model_key(), host="https://ndif.example.com", api_key="...")
+backend = RemoteBackend(model, host="https://ndif.example.com", api_key="...")
 
 with model.trace("...", backend=backend):
     out = model.lm_head.output.save()
