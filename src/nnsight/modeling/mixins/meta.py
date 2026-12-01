@@ -242,13 +242,10 @@ class Meta(Loadable):
 
         return super().interleave(fn, *args, **kwargs)
 
-
     def __getstate__(self) -> dict:
         state = super().__getstate__()
-        # What the model was loaded with stays on the machine that loaded it. The
-        # far side resolves this model to one it already has and never loads from
-        # these (see `__setstate__`), and they can hold what must not travel: an
-        # access token passed as `token=`, a local path.
+        # The load arguments can hold a `token=` or a local path, and the far
+        # side never loads from them (see `__setstate__`).
         state.pop("args", None)
         state.pop("kwargs", None)
         return state

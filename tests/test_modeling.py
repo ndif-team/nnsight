@@ -637,18 +637,14 @@ class TestTransformers:
         assert model.tokenizer._persistent_id == "Tokenizer"
 
     def test_load_arguments_stay_out_of_the_payload(self):
-        # What the model was loaded with stays on the machine that loaded it: the
-        # far side never loads from it, and it can hold an access token.
         from nnsight.intervention.serialization import dumps
 
-        model = FakeTransformers("some/repo", token="hf_marker-for-this-test")
+        model = FakeTransformers("some/repo", token="hf_marker")
 
         state = model.__getstate__()
         assert "args" not in state and "kwargs" not in state
-        assert b"hf_marker-for-this-test" not in dumps(model)
-        # The model itself keeps them, for a later `dispatch()`.
-        assert model.args == ("some/repo",)
-        assert model.kwargs["token"] == "hf_marker-for-this-test"
+        assert b"hf_marker" not in dumps(model)
+        assert model.args == ("some/repo",) and model.kwargs["token"] == "hf_marker"
 
 
 class TestStatusDisplay:
