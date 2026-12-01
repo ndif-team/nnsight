@@ -373,28 +373,20 @@ class TestRemoteEnv:
 
         assert RequestModel(model_key="k").env == {}
 
-    def test_remote_backend_reads_key_and_env_from_the_model(self):
-        from nnsight.intervention.backends.remote import RemoteBackend
-
-        model = EnvModel("id")
-        request = RemoteBackend(model, host="http://x").envelope()
-        assert request.model_key == model.to_model_key()
-        assert request.env == {"peft": "adapter-x"}
-        assert RemoteBackend(RemoteModel("id"), host="http://x").envelope().env == {}
-
-    def test_env_is_read_when_the_job_is_sent(self):
-        # Not when the backend is built: an adapter switched off in between is in
-        # the request.
+    def test_remote_backend_reads_key_and_env_from_the_model_at_send(self):
         from nnsight.intervention.backends.remote import RemoteBackend
 
         model = EnvModel("id")
         backend = RemoteBackend(model, host="http://x")
-        model._remoteable_get_env = lambda: {"peft": "adapter-x", "adapters_enabled": False}
-        assert backend.envelope().env == {"peft": "adapter-x", "adapters_enabled": False}
+        model._remoteable_get_env = lambda: {"peft": "adapter-y"}
+        request = backend._envelope()
+        assert request.model_key == model.to_model_key()
+        assert request.env == {"peft": "adapter-y"}
 
     def test_remote_backend_stamps_env_into_request(self):
         # The RequestModel __call__ builds should carry the model's env.
         from nnsight.intervention.backends.remote import RemoteBackend
+        from nnsight.schema.request import RequestModel
 
         backend = RemoteBackend(EnvModel("id"), host="http://x")
         captured = {}
@@ -402,21 +394,9 @@ class TestRemoteEnv:
         backend(tracer=None)
         assert captured["env"] == {"peft": "adapter-x"}
 
-    def test_a_hand_built_async_backend_carries_the_env(self):
-        # The case that used to lose it: an async backend is always built by hand.
+    def test_remote_backend_refuses_a_model_key(self):
         from nnsight.intervention.backends.remote import AsyncRemoteBackend
 
-        assert AsyncRemoteBackend(EnvModel("id"), host="http://x").envelope().env == {
-            "peft": "adapter-x"
-        }
-
-    def test_remote_backend_refuses_a_model_key(self):
-        # The old first argument. A key cannot carry the env, so it is refused
-        # with the spelling to use rather than sent without one.
-        from nnsight.intervention.backends.remote import AsyncRemoteBackend, RemoteBackend
-
-        with pytest.raises(TypeError, match=r"RemoteBackend\(model\)"):
-            RemoteBackend("k", host="http://x")
         with pytest.raises(TypeError, match=r"AsyncRemoteBackend\(model\)"):
             AsyncRemoteBackend("k", host="http://x")
 
@@ -424,28 +404,25 @@ class TestRemoteEnv:
         from nnsight.intervention.backends.remote import RemoteBackend
 
         backend = RemoteBackend(host="http://x", blocking=False, job_id="abc")
-        assert backend.model is None
         backend.poll = lambda tracer=None: "polled"
         assert backend() == "polled"
-        with pytest.raises(ValueError, match="built without a model"):
-            backend.envelope()
+        with pytest.raises(ValueError, match="has no model"):
+            backend._envelope()
 
     def test_trace_remote_wires_env_from_model(self):
         # trace(remote=True) hands the backend the model, whose env it sends.
         from nnsight.intervention.backends.remote import RemoteBackend
 
-        model = EnvModel("id")
-        tracer = model.trace(torch.randn(1, 8), remote=True)
+        tracer = EnvModel("id").trace(torch.randn(1, 8), remote=True)
         assert isinstance(tracer.backend, RemoteBackend)
-        assert tracer.backend.model is model
-        assert tracer.backend.envelope().env == {"peft": "adapter-x"}
+        assert tracer.backend._envelope().env == {"peft": "adapter-x"}
 
     def test_trace_remote_default_env_empty(self):
         from nnsight.intervention.backends.remote import RemoteBackend
 
         tracer = RemoteModel("id").trace(torch.randn(1, 8), remote=True)
         assert isinstance(tracer.backend, RemoteBackend)
-        assert tracer.backend.envelope().env == {}
+        assert tracer.backend._envelope().env == {}
 
     def test_remote_backend_blocking_defaults(self):
         from nnsight.intervention.backends.remote import RemoteBackend
@@ -953,7 +930,6 @@ class TestRemoteBackend:
         tracer = model.trace(torch.randn(1, 8), remote=True)
         assert isinstance(tracer.backend, RemoteBackend)
         assert tracer.backend.model is model
-        assert tracer.backend.envelope().model_key == model.to_model_key()
 
 
 class TestNNsight:

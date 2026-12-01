@@ -89,16 +89,8 @@ class RemoteBackend(Backend):
         verbose: bool = False,
     ) -> None:
         if isinstance(model, str):
-            raise TypeError(
-                f"{type(self).__name__} takes the model, not its key: write "
-                f"`{type(self).__name__}(model)` in place of "
-                f"`{type(self).__name__}(model.to_model_key())`."
-            )
-        # The model the job is for. What the server needs to know about it (its
-        # key, and the per-request environment such as a PEFT adapter) is read
-        # from it as the job is sent, see `envelope`. Were the caller to pass
-        # those itself, a forgotten environment would run the job without its
-        # adapter. None is for a backend that only fetches an existing job.
+            name = type(self).__name__
+            raise TypeError(f"{name} takes the model, not its key: `{name}(model)`.")
         self.model = model
         # Blocking: hold a websocket open until COMPLETED. Non-blocking: submit
         # without a websocket (the server saves each status to the object store),
@@ -139,24 +131,19 @@ class RemoteBackend(Backend):
         if not self.blocking:
             return self.submit(tracer) if self.job_id is None else self.poll(tracer)
 
-        result = self.request(self.envelope(), tracer)
+        result = self.request(self._envelope(), tracer)
 
         # Push returned values back into the caller's frame, like local execute.
         if isinstance(result, dict):
             self._push(result, tracer)
         return result
 
-    def envelope(self) -> RequestModel:
-        """The request envelope for a new job: the model's key and its per-request
-        environment (see ``RequestModel.env``), read from the model now, so a
-        change made since the backend was built (an adapter switched off) is in it.
-        """
+    def _envelope(self) -> RequestModel:
+        # Read from the model as the job is sent, so a change made since the
+        # backend was built (an adapter switched off) is in the request.
         if self.model is None:
-            raise ValueError(
-                f"This {type(self).__name__} was built without a model, so it can "
-                "only fetch an existing job by `job_id`. To send a job, give it "
-                f"the model: `{type(self).__name__}(model)`."
-            )
+            name = type(self).__name__
+            raise ValueError(f"{name} has no model to send a job for: `{name}(model)`.")
         return RequestModel(
             model_key=self.model.to_model_key(),
             compress=self.compress,
@@ -355,7 +342,7 @@ class RemoteBackend(Backend):
         None — call [`poll`][nnsight.intervention.backends.remote.RemoteBackend.poll] (or the backend again) to fetch the result.
         """
         self.meta = None
-        request = self.envelope()
+        request = self._envelope()
         blob = self._serialize(tracer)
         response = self._post(request, blob)
         self.job_id = response.id
@@ -466,7 +453,7 @@ class AsyncRemoteBackend(RemoteBackend):
         # Fire the request synchronously, then return without waiting: subscribe,
         # take the session id, POST the payload. Only the status stream is awaited.
         self.meta = None
-        request = self.envelope()
+        request = self._envelope()
         blob = self._serialize(tracer)
         self.connection = websocket.create_connection(
             f"{self.ws_host}/subscribe",

@@ -84,7 +84,7 @@ For per-step interventions use `tracer.iter[:N]` — see [docs/usage/generate.md
 
 ## Custom host or pre-built backend
 
-Pointing at another server (`remote="https://..."`, `CONFIG.API.HOST`, `NDIF_HOST`) is covered in [api-key-and-config.md](./api-key-and-config.md#pointing-at-a-different-host). To override host, key or verbosity for one call, build the backend yourself. It takes the model, and reads the model key and the per-request settings (a PEFT adapter, the attention implementation) from it when the job is sent:
+Pointing at another server (`remote="https://..."`, `CONFIG.API.HOST`, `NDIF_HOST`) is covered in [api-key-and-config.md](./api-key-and-config.md#pointing-at-a-different-host). To override host, key or verbosity for one call, build the backend yourself:
 
 ```python
 from nnsight.intervention.backends.remote import RemoteBackend
