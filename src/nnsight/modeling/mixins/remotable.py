@@ -206,12 +206,7 @@ class Remotable(Meta):
         # A string (other than "local") is a host URL overriding CONFIG.API.HOST.
         host = remote if isinstance(remote, str) else None
         return RemoteBackend(
-            self.to_model_key(),
-            host=host,
-            env=self._remoteable_get_env(),
-            blocking=blocking,
-            job_id=job_id,
-            verbose=verbose,
+            self, host=host, blocking=blocking, job_id=job_id, verbose=verbose
         )
 
     def _remoteable_get_env(self) -> dict:

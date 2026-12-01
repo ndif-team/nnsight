@@ -55,7 +55,7 @@ def trace(self, *inputs, backend=None, remote=False, blocking=True,
 | call | backend |
 |---|---|
 | (nothing) | default `Backend` → local execution |
-| `remote=True` | `RemoteBackend(model.to_model_key(), ...)` |
+| `remote=True` | `RemoteBackend(model, ...)` |
 | `remote="local"` | `LocalSimulationBackend(model)` |
 | `remote="https://host"` | `RemoteBackend(..., host="https://host")` |
 | `backend=AsyncRemoteBackend(...)` | async remote (passed explicitly) |
@@ -120,7 +120,7 @@ take the session id, POST — then returns `self` **without** consuming any upda
 consume it:
 
 ```python
-backend = AsyncRemoteBackend(model.to_model_key())
+backend = AsyncRemoteBackend(model)
 with model.trace(prompt, backend=backend):
     out = model.output.save()
 

@@ -38,7 +38,7 @@ print(model.tokenizer.decode(logit))   # ' Paris'
 
 The blocking path (`RemoteBackend.request`):
 
-1. `trace(remote=True)` builds `RemoteBackend(model.to_model_key(), ...)`; the block is captured on `__exit__`.
+1. `trace(remote=True)` builds `RemoteBackend(model, ...)`; the block is captured on `__exit__`.
 2. Local (non-installed) modules are registered for by-value pickling (`pull_env`), then the block is serialized, optionally compressed (`RequestModel.serialize`).
 3. A websocket connects to `{HOST}/subscribe` and receives a session id — subscribing first means no update is missed.
 4. The payload is POSTed to `{HOST}/request`; the initial `RECEIVED` response returns over HTTP.
@@ -89,7 +89,7 @@ Pointing at another server (`remote="https://..."`, `CONFIG.API.HOST`, `NDIF_HOS
 ```python
 from nnsight.intervention.backends.remote import RemoteBackend
 
-backend = RemoteBackend(model.to_model_key(), host="https://ndif.example.com", api_key="...")
+backend = RemoteBackend(model, host="https://ndif.example.com", api_key="...")
 
 with model.trace("...", backend=backend):
     out = model.lm_head.output.save()
