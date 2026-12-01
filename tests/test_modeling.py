@@ -660,15 +660,11 @@ class TestStatusDisplay:
         assert capsys.readouterr().out == ""
 
     def test_disabled_still_prints_log(self, capsys):
-        # A LOG is the remote block's own `print` output. Switching the status
-        # line off must not swallow it.
         from nnsight.intervention.backends.display import StatusDisplay
         from nnsight.schema.response import Status
 
-        display = StatusDisplay(enabled=False)
-        display.update(self._response(Status.RUNNING))
-        display.update(self._response(Status.LOG, "layer 10 norm: 7.1"))
-        assert capsys.readouterr().out == "layer 10 norm: 7.1\n"
+        StatusDisplay(enabled=False).update(self._response(Status.LOG, "layer 10 norm"))
+        assert capsys.readouterr().out == "layer 10 norm\n"
 
     def test_lifecycle_then_completed(self, monkeypatch, capsys):
         from nnsight.schema.response import Status

@@ -87,9 +87,6 @@ class StatusDisplay:
         self._handle = None  # IPython display handle for in-place notebook updates
 
     def update(self, response: ResponseModel) -> None:
-        # A LOG is the block's own `print` output, not status. It is handled
-        # before the `enabled` check, which would otherwise drop it whenever the
-        # status line is switched off.
         if response.status is Status.LOG:
             self._log(response)
             return
@@ -143,8 +140,6 @@ class StatusDisplay:
         self._write(line, terminal=terminal, persist=self.verbose)
 
     def _log(self, response: ResponseModel) -> None:
-        # With the status line off there is no line to keep clear of and no job
-        # to label, so the text is printed as the block wrote it.
         if not self.enabled:
             print(response.description or "")
             return
