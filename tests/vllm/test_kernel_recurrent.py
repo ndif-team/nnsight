@@ -32,9 +32,7 @@ def engine(request):
         if torch.cuda.device_count() < 2:
             pytest.skip("two tensor-parallel ranks need two GPUs")
         kwargs["tensor_parallel_size"] = 2
-    # On Hopper vLLM picks FlashInfer's prefill kernel, which keeps the chunk states to itself; the sites
-    # cover the Triton/FLA kernel, vLLM's choice elsewhere.
-    return VLLM(REPO, gpu_memory_utilization=0.45, dispatch=True, additional_config={"gdn_prefill_backend": "triton"}, **kwargs)
+    return VLLM(REPO, gpu_memory_utilization=0.45, dispatch=True, **kwargs)
 
 
 @pytest.fixture(scope="module")

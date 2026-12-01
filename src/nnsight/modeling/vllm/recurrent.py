@@ -40,9 +40,9 @@ and a decode-only step through a one-token kernel. Kimi delta attention decays
 each key channel of the state separately; the chunk kernel's gate is recorded
 as it leaves ``fused_kda_gate_chunk_cumsum``.
 
-Not served: a prefill on another backend (FlashInfer, CuteDSL, AITER, SYCL),
-whose kernels keep the chunk states to themselves, and speculative decoding,
-whose draft tokens advance a state the layer later discards.
+Not served: a prefill on a backend that exports no chunk checkpoints (CuteDSL,
+AITER, SYCL), and speculative decoding, whose draft tokens advance a state the
+layer later discards.
 """
 
 from __future__ import annotations
@@ -140,8 +140,53 @@ def _install() -> None:
 
             return decode
 
+        def recording_flashinfer(inner: Callable) -> Callable:
+            """Wrap ``fi_chunk_gated_delta_rule`` to request 64-token chunk checkpoints during a served call."""
+
+            def prefill(*args: Any, **kwargs: Any) -> Any:
+                calls = _capture.calls
+                if calls is None or args or kwargs.get("cu_seqlens") is None:
+                    return inner(*args, **kwargs)
+                chunk_size = 64
+                bounds = kwargs["cu_seqlens"].tolist()
+                call_kwargs = dict(kwargs)
+                if call_kwargs.get("state_checkpoints") is None:
+                    counts = [(stop - start) // chunk_size for start, stop in zip(bounds, bounds[1:])]
+                    total = sum(counts)
+                    if total > 0:
+                        q, v = kwargs["q"], kwargs["v"]
+                        heads = max(q.shape[-2], v.shape[-2])
+                        checkpoints = torch.empty((total, heads, v.shape[-1], q.shape[-1]), dtype=torch.float32, device=q.device)
+                        cu_starts = [0]
+                        for count in counts:
+                            cu_starts.append(cu_starts[-1] + count)
+                        call_kwargs["state_checkpoints"] = checkpoints
+                        call_kwargs["checkpoint_cu_starts"] = torch.tensor(cu_starts, dtype=torch.int64, device=q.device)
+                        call_kwargs["checkpoint_every_n_tokens"] = chunk_size
+                else:
+                    chunk_size = int(call_kwargs["checkpoint_every_n_tokens"])
+                initial = kwargs.get("initial_state")
+                if initial is not None:
+                    initial = initial.detach().clone()
+                output, final = inner(**call_kwargs)
+                calls.append({
+                    "kind": "fi_chunk",
+                    "name": "fi_chunk_gated_delta_rule",
+                    **kwargs,
+                    "initial": initial,
+                    "checkpoints": call_kwargs.get("state_checkpoints"),
+                    "checkpoint_cu_starts": call_kwargs.get("checkpoint_cu_starts"),
+                    "chunk_size": chunk_size,
+                    "final": final,
+                })
+                return output, final
+
+            return prefill
+
         states = {0: "h", 2: "final"}
         layer.fla_chunk_gated_delta_rule = recording_prefill(layer.fla_chunk_gated_delta_rule, "chunk_gated_delta_rule")
+        if hasattr(layer, "fi_chunk_gated_delta_rule"):
+            layer.fi_chunk_gated_delta_rule = recording_flashinfer(layer.fi_chunk_gated_delta_rule)
         olmo.chunk_gated_delta_rule = recording_prefill(olmo.chunk_gated_delta_rule, "chunk_gated_delta_rule")
         chunk.chunk_gated_delta_rule_fwd_h = recording(chunk.chunk_gated_delta_rule_fwd_h, states)
         for name in _DECODE:
@@ -269,10 +314,35 @@ class Scan(Sites):
                     _walk(step, FLA_CHUNK_SIZE),
                     call["name"],
                 )
+            if call["kind"] == "fi_chunk" and slot in self.prefill_slots and call.get("final") is not None:
+                index = self.prefill_slots.index(slot)
+                bounds = call["cu_seqlens"].tolist()
+                tokens = slice(bounds[index], bounds[index + 1])
+                length = tokens.stop - tokens.start
+                chunk_size = call["chunk_size"]
+                chunks = -(-length // chunk_size)
+                final = call["final"][index : index + 1].float()
+                initial = call["initial"]
+                start_state = torch.zeros_like(final) if initial is None else initial[index : index + 1].float()
+                if chunks > 1 and call["checkpoints"] is not None:
+                    ckpt_start = call["checkpoint_cu_starts"].tolist()[index]
+                    mid = call["checkpoints"][ckpt_start : ckpt_start + chunks - 1].float()
+                    entry = torch.cat([start_state, mid], dim=0).unsqueeze(0)
+                else:
+                    entry = start_state.unsqueeze(0)
+                step = _gated_delta_step(*(call[name][:, tokens] for name in ("k", "v", "g", "beta")), call.get("use_qk_l2norm_in_kernel", False))
+                return recurrence(
+                    entry.transpose(-1, -2),
+                    final.transpose(-1, -2),
+                    chunk_size,
+                    length,
+                    _walk(step, chunk_size),
+                    call["name"],
+                )
         ran = sorted({call.get("name", call["kind"]) for call in self.calls}) or ["no recorded kernel"]
         return Unavailable(
             f"{NAME}: this request's state was advanced by a kernel that exports no states on this call (ran: {', '.join(ran)}); "
-            "kernel sites cover the Triton/FLA prefill kernel and the one-token decode kernels"
+            "kernel sites cover the Triton/FLA and FlashInfer prefill kernels and the one-token decode kernels"
         )
 
     def local(self, axis: str) -> int:

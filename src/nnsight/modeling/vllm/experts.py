@@ -84,7 +84,9 @@ def _install() -> None:
         def recording_multiply(*args: Any, **kwargs: Any) -> Any:
             calls = _capture.calls
             if calls and "closed" not in calls[-1]:
-                calls[-1]["inputs"].append(args[0].detach().clone())
+                inputs = calls[-1]["inputs"]
+                # Call 0's input is hidden_states (already cloned in recording_apply); only call 1 holds expert activations.
+                inputs.append(tuple(args[0].shape) if not inputs else args[0].detach().clone())
             return multiply(*args, **kwargs)
 
         triton_moe.TritonExperts.apply = recording_apply
@@ -116,8 +118,9 @@ def serve(fn: Callable, args: tuple, kwargs: dict) -> tuple[Any, Sites]:
     if experts._lora_context is not None or experts.quant_dtype is not None or experts.weight_quant_dtype is not None:
         return output, Unavailable(f"{NAME}: kernel sites are not served with LoRA or quantization")
     pairs = index.numel()
-    if len(inputs) != 2 or inputs[1].shape[0] != pairs or inputs[1].shape[1] != bound["w2"].shape[2]:
-        return output, Unavailable(f"{NAME} ran {len(inputs)} fused multiplies with inputs {[tuple(v.shape) for v in inputs]}; expected two, the second over {pairs} activation rows")
+    if len(inputs) != 2 or not isinstance(inputs[1], torch.Tensor) or inputs[1].shape[0] != pairs or inputs[1].shape[1] != bound["w2"].shape[2]:
+        shapes = [tuple(v.shape) if isinstance(v, torch.Tensor) else v for v in inputs]
+        return output, Unavailable(f"{NAME} ran {len(inputs)} fused multiplies with inputs {shapes}; expected two, the second over {pairs} activation rows")
     # A replayed graph carries the rows of the batch size it was recorded for; the step fills the first of them.
     metadata = get_forward_context().attn_metadata
     actual = next(iter(metadata.values())).num_actual_tokens if isinstance(metadata, dict) and metadata else index.shape[0]
