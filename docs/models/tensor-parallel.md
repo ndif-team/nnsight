@@ -327,20 +327,27 @@ An EP load also wraps the model with FSDP2 even at `fsdp_size=1`, and the
 pipeline prints a "The model 'FSDP...ForCausalLM' is not supported for
 text-generation" warning on every rank. It is cosmetic.
 
-**Plain tensor parallelism on an MoE is also fine.** Without an EP request the
-experts shard along their feature dimensions like any MLP (`moe_tp_experts`), and
-every read and edit behaves as above.
+**Plain tensor parallelism on an MoE is also fine**, and every read and edit
+behaves as above. What it does to the experts depends on the transformers
+release. Before 5.25 they shard along their feature dimensions like any MLP
+(`moe_tp_experts`). From 5.25 most models' tensor-parallel plans leave the
+experts out, so without an EP request every rank holds all of them whole: ask
+for expert parallelism to split them.
 
 ## What is not supported
 
-Two styles are refused: `moe_identity_expert` and MLA's split kv projection
-(`mla_kv_a_proj`). A plan
+Four styles are refused: `moe_identity_expert` (gone from transformers 5.25),
+MLA's split kv projection (`mla_kv_a_proj`), and the two transformers 5.25 added,
+`unit_colwise` and `unit_rowwise`. A plan
 containing one supports no degree, so the load is refused with
 `UnshardableCheckpoint` (DeepSeek-V2-Lite: `mla_kv_a_proj` rules out tensor
 parallelism, but expert parallelism is still open). A style added to a plan
 *after* the load raises `UnsupportedParallelStyle`, naming the module and style.
-They are refused because no model in the test set exercises them, not because
-they are known to be ungatherable.
+The first two are refused because no model in the test set exercises them, not
+because they are known to be ungatherable. The `unit_*` styles (MiniCPM5-MoE's
+key and value projections) give several ranks the same attention heads when the
+degree does not divide the head count, which the gather here cannot yet put
+back together.
 
 **Results differ slightly from one GPU**, because an all-reduce sums in a
 different order than one matmul. In `bfloat16` expect relative differences
