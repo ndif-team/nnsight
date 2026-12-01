@@ -69,7 +69,8 @@ class StatusDisplay:
 
     Active states animate a spinner (advanced by [`refresh`][nnsight.intervention.backends.display.StatusDisplay.refresh] between
     messages); terminal states end the line. LOG messages print on their own
-    line and don't replace the current lifecycle status.
+    line and don't replace the current lifecycle status. A disabled display
+    renders no status, and still prints LOG messages, as plain text.
     """
 
     def __init__(self, enabled: bool = True, verbose: bool = False) -> None:
@@ -86,10 +87,13 @@ class StatusDisplay:
         self._handle = None  # IPython display handle for in-place notebook updates
 
     def update(self, response: ResponseModel) -> None:
-        if not self.enabled:
-            return
+        # A LOG is the block's own `print` output, not status. It is handled
+        # before the `enabled` check, which would otherwise drop it whenever the
+        # status line is switched off.
         if response.status is Status.LOG:
             self._log(response)
+            return
+        if not self.enabled:
             return
         now = time.time()
         if self.job_start is None:
@@ -139,6 +143,11 @@ class StatusDisplay:
         self._write(line, terminal=terminal, persist=self.verbose)
 
     def _log(self, response: ResponseModel) -> None:
+        # With the status line off there is no line to keep clear of and no job
+        # to label, so the text is printed as the block wrote it.
+        if not self.enabled:
+            print(response.description or "")
+            return
         # A standalone message: print on its own line, keep the current status.
         line = (
             f"{self._color('ℹ', Status.LOG)} "

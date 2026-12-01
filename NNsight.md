@@ -1702,7 +1702,8 @@ Two `CONFIG.APP` switches shape remote runs beyond `DEBUG` (see
   Mounting adds `.save` to all objects process-wide, so anything checking
   `hasattr(x, "save")` will see it.
 - `CONFIG.APP.REMOTE_LOGGING` (default `True`) shows the live status display and
-  the download progress bar. Set it `False` for silent runs.
+  the download progress bar. Set it `False` to hide both; `print` output from a
+  remote block is still shown, as plain text.
 
 To target a different deployment, set `CONFIG.API.HOST` (persistently, or via the
 `NDIF_HOST` env var), or override per call by passing the host URL as `remote=`;
