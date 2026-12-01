@@ -243,6 +243,16 @@ class Meta(Loadable):
         return super().interleave(fn, *args, **kwargs)
 
 
+    def __getstate__(self) -> dict:
+        state = super().__getstate__()
+        # What the model was loaded with stays on the machine that loaded it. The
+        # far side resolves this model to one it already has and never loads from
+        # these (see `__setstate__`), and they can hold what must not travel: an
+        # access token passed as `token=`, a local path.
+        state.pop("args", None)
+        state.pop("kwargs", None)
+        return state
+
     def __setstate__(self, state):
         super().__setstate__(state)
         # A deserialized model resolves to the server's already-loaded module, so
