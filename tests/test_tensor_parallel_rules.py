@@ -87,8 +87,7 @@ def _sharded(style: str | None, path: str = "model.thing", size: int = 2, **attr
     root._resolve_parallel_plans = lambda distributed_config: (plan, {}, {})
     root._device_mesh = _FakeMesh(size)
 
-    # A Linear, because colwise and rowwise refuse a module without
-    # `out_features`/`in_features`.
+    # A Linear, so a shard's rule has `out_features`/`in_features` to record.
     module = torch.nn.Linear(8, 6)
     for name, value in attrs.items():
         setattr(module, name, value)
@@ -112,18 +111,18 @@ class TestStyleCoverage:
             f"carry a shard) or to UNSUPPORTED."
         )
 
-    # Styles the tables carry ahead of the floor: CI installs the latest
-    # transformers while the floor trails it, so an entry for a style a newer
-    # release added is not stale on an install that predates it. Each names
-    # the release that introduced it; drop an entry here once the floor
-    # passes that release.
-    FORWARD_STYLES: set = set()
+    # Styles only some supported releases have: CI installs the latest
+    # transformers while the floor trails it, so a rule for one of these is
+    # not stale on an install without the style. 5.25 added `unit_colwise` and
+    # `unit_rowwise` and removed `moe_identity_expert`. Once the floor reaches
+    # 5.25, empty this and drop `moe_identity_expert` from UNSUPPORTED.
+    NOT_IN_EVERY_RELEASE: set = {"unit_colwise", "unit_rowwise", "moe_identity_expert"}
 
     def test_no_rule_names_a_style_that_no_longer_exists(self):
         stale = (
             (set(SIDES) | set(UNSUPPORTED))
             - _upstream_styles()
-            - self.FORWARD_STYLES
+            - self.NOT_IN_EVERY_RELEASE
         )
         assert not stale, (
             f"rules name parallel styles transformers no longer has: "
@@ -182,6 +181,25 @@ class TestInstrument:
     def test_an_unknown_style_raises(self, monkeypatch):
         with pytest.raises(UnsupportedParallelStyle, match="not a parallel style"):
             _sharded("something_new_upstream")
+
+    @pytest.mark.parametrize("style", ["colwise", "replicated_with_grad_allreduce"])
+    def test_what_transformers_applied_is_in_place_once(self, style):
+        # One style transformers applies as a wrapper, and one it applies as a
+        # forward pre-hook from 5.25, which the controller does not displace.
+        pytest.importorskip("transformers", minversion=MINIMUM_TRANSFORMERS)
+        from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
+
+        from nnsight.intervention.source import _framework_forward
+        from nnsight.modeling.tp.fragments import _keep_tp_forward
+
+        module, mesh = torch.nn.Linear(8, 6), _FakeMesh()
+        ALL_PARALLEL_STYLES[style].install_forward(module, mesh)
+        wrapped, hooks = _framework_forward(module), len(module._forward_pre_hooks)
+
+        _keep_tp_forward(_FakeEnvoy(module), ALL_PARALLEL_STYLES[style], mesh)
+
+        assert _framework_forward(module) == wrapped
+        assert len(module._forward_pre_hooks) == hooks
 
 
 def test_an_unsharded_model_is_never_asked():

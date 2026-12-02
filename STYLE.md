@@ -67,8 +67,9 @@ returns nothing. It installs a controller into `module.__dict__["forward"]`.
 "Hook" is right for `tensor.register_hook` in `intervention/backward.py`,
 accelerate's `_hf_hook`, and the public `Envoy.__call__(hook=...)` kwarg (which
 asks whether the *trace* watches a call); everywhere else it names something
-that isn't one. (transformers tensor parallelism keeps none either — its
-collectives live in the wrapper `install_forward` puts over `module.forward`.)
+that isn't one. (transformers tensor parallelism keeps one, from 5.25: the
+forward pre-hook behind `replicated_with_grad_allreduce`. Its other collectives
+live in the wrapper `install_forward` puts over `module.forward`.)
 
 **Delete before you add.** The strongest version of a change is usually the one
 that removes a concept rather than introducing one. Prefer a plain method to a

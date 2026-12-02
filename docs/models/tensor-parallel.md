@@ -328,19 +328,22 @@ pipeline prints a "The model 'FSDP...ForCausalLM' is not supported for
 text-generation" warning on every rank. It is cosmetic.
 
 **Plain tensor parallelism on an MoE is also fine.** Without an EP request the
-experts shard along their feature dimensions like any MLP (`moe_tp_experts`), and
-every read and edit behaves as above.
+experts shard along their feature dimensions like any MLP (`moe_tp_experts`) on
+transformers before 5.25; from 5.25 most models' plans leave them out, so every
+rank holds all of them. Every read and edit behaves as above.
 
 ## What is not supported
 
-Two styles are refused: `moe_identity_expert` and MLA's split kv projection
-(`mla_kv_a_proj`). A plan
+Four styles are refused: `moe_identity_expert`, MLA's split kv projection
+(`mla_kv_a_proj`), `unit_colwise` and `unit_rowwise`. A plan
 containing one supports no degree, so the load is refused with
 `UnshardableCheckpoint` (DeepSeek-V2-Lite: `mla_kv_a_proj` rules out tensor
 parallelism, but expert parallelism is still open). A style added to a plan
 *after* the load raises `UnsupportedParallelStyle`, naming the module and style.
-They are refused because no model in the test set exercises them, not because
-they are known to be ungatherable.
+The first two are refused because no model in the test set exercises them, not
+because they are known to be ungatherable. The `unit_*` styles (MiniCPM5-MoE
+uses `unit_colwise`) give several ranks the same attention heads when the
+degree does not divide the head count, which the gather does not handle.
 
 **Results differ slightly from one GPU**, because an all-reduce sums in a
 different order than one matmul. In `bfloat16` expect relative differences
