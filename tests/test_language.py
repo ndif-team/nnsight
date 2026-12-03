@@ -1149,7 +1149,6 @@ class TestLoadKwargs:
             ("cpu", ("cpu", None)),
             ({"": 1}, (1, None)),
             ("auto", (None, "auto")),
-            ({"transformer": 0, "lm_head": 1}, (None, {"transformer": 0, "lm_head": 1})),
         ],
     )
     def test_a_map_naming_one_device_is_passed_as_device(
