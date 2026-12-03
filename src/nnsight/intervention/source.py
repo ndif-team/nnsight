@@ -64,6 +64,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, NamedTuple
 
 import torch
 
+from ..tracing.globals import SOURCED
 from .eproperty import eproperty
 from .interleaver import Mediator
 from .util import first_input, replace_first_input
@@ -719,7 +720,8 @@ def install_source(envoy: "Envoy") -> Compiled:
     """Source-instrument ``envoy``'s module and install the controller.
 
     Returns the module's [`Compiled`][nnsight.intervention.source.Compiled]. Upgrades the controller's body to the
-    instrumented forward (built once per module, from code cached per code object).
+    instrumented forward (built from code cached per code object), for good, or
+    until the [`block_scope`][nnsight.tracing.globals.block_scope] it is built under closes.
     """
     state = install_controller(envoy)
     if not state.sourced:
@@ -729,6 +731,8 @@ def install_source(envoy: "Envoy") -> Compiled:
             state.original, make_op(lambda: state.active()[:2])
         )
         state.sourced = True
+        if SOURCED:
+            SOURCED[-1].append(state)
     return state.compiled
 
 

@@ -642,7 +642,8 @@ class Envoy:
         # Intermediate operations inside this module's forward, addressable as
         # source.{name}_{occurrence} (e.g. source.relu_0.output). A class-level
         # property, so it wins over the __getattr__ module fallthrough. Building
-        # it permanently source-instruments the module (inert outside a trace).
+        # it source-instruments the module (inert outside a trace) for good, or
+        # until the `block_scope` it is built under closes.
         return Source(self, self.path, install_source(self))  # raises SourceNotAvailable
 
 

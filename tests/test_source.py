@@ -649,6 +649,20 @@ class TestInstall:
         assert "forward" in model.__dict__
         assert model.__dict__[STATE].sourced is True
 
+    def test_block_scope_puts_back_only_what_it_sourced(self):
+        from nnsight.tracing.globals import block_scope
+
+        model = MLP()
+        envoy = Envoy(model)
+        envoy.fc1.source
+        kept = model.fc1.__dict__[STATE].body
+        with block_scope():
+            envoy.source
+            envoy.fc1.source
+        state = model.__dict__[STATE]
+        assert state.body is state.original and not state.sourced
+        assert model.fc1.__dict__[STATE].body is kept
+
     def test_untraced_inference_matches_reference(self, x):
         model = MLP()
         envoy = Envoy(model)

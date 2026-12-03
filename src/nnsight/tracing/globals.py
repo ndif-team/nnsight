@@ -35,10 +35,15 @@ SOURCES: dict[str, str] = {}
 #: negative verdict is cached too, so repeated non-block captures don't reparse).
 BLOCKS: dict[tuple[str, int, str, int], tuple[AST | None, CodeType | None]] = {}
 
+#: One list per open `block_scope`, innermost last: the module ``State``s that
+#: ``install_source`` instrumented under it.
+SOURCED: list[list] = []
+
 
 @contextlib.contextmanager
 def block_scope() -> Iterator[None]:
-    """Undo, on exit, what building a received block added to these caches and ``linecache``.
+    """Undo, on exit, what building a received block added to these caches and
+    ``linecache``, and the ``.source`` instrumentation running it installed.
 
     [`RequestModel.deserialize`][nnsight.schema.request.RequestModel.deserialize]
     registers a block's source in ``linecache`` under the client's filename, and
@@ -52,9 +57,12 @@ def block_scope() -> Iterator[None]:
     must not interleave.
     """
     lines, sources, blocks = dict(linecache.cache), dict(SOURCES), dict(BLOCKS)
+    SOURCED.append([])
     try:
         yield
     finally:
+        for state in SOURCED.pop():
+            state.body, state.sourced, state.compiled = state.original, False, None
         linecache.cache.clear()
         linecache.cache.update(lines)
         SOURCES.clear()
