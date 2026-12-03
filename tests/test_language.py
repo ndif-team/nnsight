@@ -1714,6 +1714,23 @@ class TestPeft:
         assert not torch.allclose(on, off, atol=1e-4)
         assert torch.equal(request(False), on)
 
+    @torch.no_grad()
+    def test_the_next_request_gets_an_edited_adapter_as_saved(self, trained_peft_bundle):
+        base_path, adapter = trained_peft_bundle
+        ids = torch.tensor([[2, 5, 7, 3]])
+        server = TransformersModel(base_path, task="text-generation", dispatch=True)
+        server._remoteable_set_env({"peft": adapter})
+        with server.trace(ids):
+            saved = server.output.logits.save()
+        # What a request's optimizer step on the adapter does.
+        for name, parameter in server._module.named_parameters():
+            if "lora_" in name:
+                parameter.add_(1.0)
+        server._remoteable_set_env({"peft": adapter})
+        with server.trace(ids):
+            logits = server.output.logits.save()
+        assert torch.equal(logits, saved)
+
     def test_an_adapter_that_fails_to_load_leaves_the_base_as_it_was(
         self, tiny_peft_bundle, tmp_path
     ):

@@ -236,6 +236,11 @@ def is_enabled(model: torch.nn.Module) -> bool:
     )
 
 
+def versions(model: torch.nn.Module) -> list[int]:
+    """The version counter of each parameter of ``model``; an in-place edit moves it."""
+    return [parameter._version for parameter in model.parameters()]
+
+
 def swap(model, requested: Optional[str], autocast_adapter_dtype: bool = True) -> None:
     """Swap ``model``'s loaded PEFT adapter to ``requested``, and re-point its envoy tree.
 
@@ -278,5 +283,6 @@ def swap(model, requested: Optional[str], autocast_adapter_dtype: bool = True) -
                 autocast_adapter_dtype=autocast_adapter_dtype,
             )
             model.peft = requested
+            model._attached_versions = versions(model._module)
     finally:
         model._update(model._module)

@@ -302,6 +302,7 @@ class TransformersModel(HuggingFaceModel):
         # the module (`adapters_enabled`).
         self.peft = peft
         self.autocast_adapter_dtype = autocast_adapter_dtype
+        self._attached_versions = None
 
         # A sharded module called ad hoc — a logit lens — deals in one rank's
         # slices either side, where the caller is holding whole tensors.
@@ -779,6 +780,9 @@ class TransformersModel(HuggingFaceModel):
                 one this model cannot switch to.
         """
         env = env or {}
+        # Edited in place since the attach: the swap below reads the adapter again.
+        if self.peft is not None and peft.versions(self._module) != self._attached_versions:
+            peft.swap(self, None)
         peft.swap(self, env.get("peft"))
         if self.peft is not None:
             peft.set_enabled(self._module, env.get("adapters_enabled", True))
