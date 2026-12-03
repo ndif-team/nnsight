@@ -173,7 +173,7 @@ direction of the same norm does not.
 
 ```python
 scale = 0.5
-probe_direction = direction.to(model.device)
+probe_direction = direction.to(model.transformer.h[LAYER].device)
 
 test_prompt = "The movie was"
 good = model.tokenizer.encode(" great")[0]
@@ -197,7 +197,7 @@ random_generator = torch.Generator().manual_seed(0)
 random_gaps = []
 for _ in range(8):
     noise = torch.randn(probe_direction.shape, generator=random_generator)
-    random_gaps.append(logit_gap((noise / noise.norm()).to(model.device)))
+    random_gaps.append(logit_gap((noise / noise.norm()).to(model.transformer.h[LAYER].device)))
 
 print(f"baseline {baseline:+.3f}   probe {steered:+.3f}   negated {negated:+.3f}")
 print(f"random directions: mean {sum(random_gaps) / len(random_gaps):+.3f}"

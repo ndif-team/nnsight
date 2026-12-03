@@ -179,7 +179,7 @@ differ; see [What your block sees on vLLM](../models/vllm.md#what-your-block-see
 
 ## Gotchas
 
-- Device placement: `direction.to(model.device)` if computed elsewhere.
+- Device placement: `direction.to(model.transformer.h[LAYER].device)` if computed elsewhere.
 - For Llama-family, the residual is at `model.model.layers[L].output`, not
   `model.transformer.h[L].output`. Use `print(model)`.
 - Steering one layer is *cumulative* downstream — every later layer reads the
