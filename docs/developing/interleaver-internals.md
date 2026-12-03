@@ -116,9 +116,7 @@ section of its docstring in `src/nnsight/intervention/interleaver.py`.
 Given a visit of `provider`, `Mediator.handle` returns immediately unless the
 worker is parked on this provider at this occurrence. Otherwise it loops: a
 `VALUE` is served the value (narrowed to the worker's rows when batching); a
-`SWAP` replaces the value with the worker's, each floating-point tensor cast to
-the dtype of the one it replaces and each tensor moved to its device (`like`),
-and widened back into the batch; a
+`SWAP` replaces the value with the worker's (widened back into the batch); a
 `SKIP` gathers the worker's replacement. Each `switch` returns the worker's next
 `Pending`; the loop continues while it is still this visit — a worker may read a
 location and then assign it before parking elsewhere or finishing. See

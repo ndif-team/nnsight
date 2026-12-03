@@ -38,7 +38,9 @@ location the model already ran past raises [`OutOfOrderError`][nnsight.intervent
 
 from __future__ import annotations
 
+import copy
 import enum
+import operator
 import warnings
 import weakref
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional
@@ -466,8 +468,7 @@ class Mediator:
         """Drain the worker's events parked on this visit to ``provider``; return the value.
 
         A read ([`Event.VALUE`][nnsight.intervention.interleaver.Event.VALUE]) is served ``value``; a swap
-        ([`Event.SWAP`][nnsight.intervention.interleaver.Event.SWAP]) replaces ``value`` with the worker's, cast to
-        ``value``'s dtype and moved to its device by [`like`][nnsight.intervention.interleaver.like]. The worker may
+        ([`Event.SWAP`][nnsight.intervention.interleaver.Event.SWAP]) replaces ``value`` with the worker's. The worker may
         do both in turn (read a location, then assign it), so loop until it parks
         somewhere else or finishes. The returned value flows back up through
         [`Interleaver.handle`][nnsight.intervention.interleaver.Interleaver.handle] to the controller, which substitutes it into the run.
@@ -527,11 +528,7 @@ class Mediator:
 
 def like(new: Any, old: Any) -> Any:
     """``new`` with each floating-point tensor cast to the dtype of the one it replaces in ``old``,
-    and each tensor moved to that one's device.
-
-    A swap's value goes where the model's own value was, and the forward after it
-    runs on the model's device and in its dtype. Containers are matched element by
-    element; a value with no counterpart in ``old`` is left as it is.
+    and each tensor moved to that one's device; a value with no counterpart in ``old`` is left as it is.
     """
     if isinstance(new, torch.Tensor):
         if isinstance(old, torch.Tensor):
@@ -540,15 +537,23 @@ def like(new: Any, old: Any) -> Any:
             if new.device != old.device:
                 new = new.to(old.device)
         return new
+    # A container with nothing to change stays the caller's object: the callee may mutate it.
     if isinstance(new, (list, tuple)) and isinstance(old, (list, tuple)) and len(new) == len(old):
         items = [like(n, o) for n, o in zip(new, old)]
-        # namedtuples take positional fields, not a single iterable.
+        if all(map(operator.is_, items, new)):
+            return new
         return type(new)(*items) if hasattr(new, "_fields") else type(new)(items)
     if isinstance(new, dict) and isinstance(old, dict):
-        # Copy first to keep the exact type (OrderedDict, a HF ModelOutput, ...).
-        out = new.copy()
-        for key in new.keys() & old.keys():
-            out[key] = like(new[key], old[key])
+        changed = {
+            key: value
+            for key in new.keys() & old.keys()
+            if (value := like(new[key], old[key])) is not new[key]
+        }
+        if not changed:
+            return new
+        out = copy.copy(new)
+        for key, value in changed.items():
+            out[key] = value
         return out
     return new
 

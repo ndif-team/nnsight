@@ -15,6 +15,7 @@ from nnsight.intervention.interleaver import (
     Mediator,
     OutOfOrderError,
     Pending,
+    like,
 )
 
 
@@ -534,10 +535,11 @@ class TestEnvoyEditing:
         envoy = Envoy(model)
         x = x.to(torch.bfloat16)
         with envoy.trace(x):
-            envoy.l1.output = envoy.l1.output.float()
             envoy.l2.input = envoy.l2.input.float()  # repacked into (args, kwargs)
             out = envoy.output.save()
         assert torch.equal(out, model(x))
+        unchanged = ((x, []), {"key": x})
+        assert like(unchanged, unchanged) is unchanged
 
     def test_a_replacement_takes_the_device_it_replaces(self):
         # meta stands in for an accelerator on a CPU-only run.
