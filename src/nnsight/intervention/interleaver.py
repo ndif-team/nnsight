@@ -43,6 +43,7 @@ import warnings
 import weakref
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional
 
+import torch
 from greenlet import GreenletExit, getcurrent, greenlet
 
 from ..tracing.util import Scope
@@ -465,7 +466,8 @@ class Mediator:
         """Drain the worker's events parked on this visit to ``provider``; return the value.
 
         A read ([`Event.VALUE`][nnsight.intervention.interleaver.Event.VALUE]) is served ``value``; a swap
-        ([`Event.SWAP`][nnsight.intervention.interleaver.Event.SWAP]) replaces ``value`` with the worker's. The worker may
+        ([`Event.SWAP`][nnsight.intervention.interleaver.Event.SWAP]) replaces ``value`` with the worker's, cast to
+        ``value``'s dtype by [`like`][nnsight.intervention.interleaver.like]. The worker may
         do both in turn (read a location, then assign it), so loop until it parks
         somewhere else or finishes. The returned value flows back up through
         [`Interleaver.handle`][nnsight.intervention.interleaver.Interleaver.handle] to the controller, which substitutes it into the run.
@@ -505,10 +507,11 @@ class Mediator:
                 served = value if batcher is None else batcher.narrow(value, self.batch_group)
                 self.pending = self.switch(served)
             elif pending.event is Event.SWAP:  # splice its edit back into the batch
+                edited = like(pending.value, value)
                 if batcher is None:
-                    value = pending.value
+                    value = edited
                 else:
-                    value = batcher.widen(value, self.batch_group, pending.value)
+                    value = batcher.widen(value, self.batch_group, edited)
                 self.pending = self.switch()
             elif pending.event is Event.SKIP:  # gather per-invoke replacements
                 if batcher is None:
@@ -520,6 +523,31 @@ class Mediator:
                 self.pending = self.switch()
             pending = self.pending
         return value
+
+
+def like(new: Any, old: Any) -> Any:
+    """``new`` with each floating-point tensor cast to the dtype of the one it replaces in ``old``.
+
+    A swap's value goes where the model's own value was, and the forward after it
+    runs in the model's dtype. Containers are matched element by element; a value
+    with no counterpart in ``old`` is left as it is.
+    """
+    if isinstance(new, torch.Tensor):
+        if isinstance(old, torch.Tensor):
+            if new.dtype != old.dtype and new.is_floating_point() and old.is_floating_point():
+                new = new.to(old.dtype)
+        return new
+    if isinstance(new, (list, tuple)) and isinstance(old, (list, tuple)) and len(new) == len(old):
+        items = [like(n, o) for n, o in zip(new, old)]
+        # namedtuples take positional fields, not a single iterable.
+        return type(new)(*items) if hasattr(new, "_fields") else type(new)(items)
+    if isinstance(new, dict) and isinstance(old, dict):
+        # Copy first to keep the exact type (OrderedDict, a HF ModelOutput, ...).
+        out = new.copy()
+        for key in new.keys() & old.keys():
+            out[key] = like(new[key], old[key])
+        return out
+    return new
 
 
 def dangling_unwind(mediator: "Mediator") -> tuple[BaseException, Optional[str]]:

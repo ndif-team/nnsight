@@ -529,6 +529,16 @@ class TestEnvoyEditing:
             captured["out"] = envoy.output
         assert torch.allclose(captured["out"], model.l2(torch.ones(2, 8)))
 
+    def test_a_replacement_takes_the_dtype_it_replaces(self, x):
+        model = Net().to(torch.bfloat16)
+        envoy = Envoy(model)
+        x = x.to(torch.bfloat16)
+        with envoy.trace(x):
+            envoy.l1.output = envoy.l1.output.float()
+            envoy.l2.input = envoy.l2.input.float()  # repacked into (args, kwargs)
+            out = envoy.output.save()
+        assert torch.equal(out, model(x))
+
 
 class Loop(nn.Module):
     """Calls `block` `steps` times, feeding each output back in (a decode loop)."""
