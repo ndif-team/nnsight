@@ -1558,6 +1558,12 @@ class TestPeft:
         model.load_adapter(None)
         assert {name: p.requires_grad for name, p in model._module.named_parameters()} == before
 
+    def test_an_adapter_is_attached_in_the_models_mode(self, tiny_peft_bundle):
+        base_path, adapter_a, _ = tiny_peft_bundle
+        model = TransformersModel(base_path, task="text-generation", dispatch=True)
+        model.load_adapter(adapter_a)
+        assert not any(module.training for module in model._module.modules())
+
     def test_a_backward_runs_with_an_adapter_and_after_it(self, trained_peft_bundle):
         # The server path: one request brings an adapter, the next one does
         # not. A saved adapter is frozen, so with the base frozen as well

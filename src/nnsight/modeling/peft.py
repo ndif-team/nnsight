@@ -121,6 +121,8 @@ def attach(
     try:
         with _requires_grad_kept(model):
             peft.inject_adapter_in_model(config, model)
+        # peft makes the adapter's modules in training mode, whatever the model's.
+        model.train(model.training)
         cast_adapter_dtype(model, "default", autocast_adapter_dtype=autocast_adapter_dtype)
         if not weights:
             return
