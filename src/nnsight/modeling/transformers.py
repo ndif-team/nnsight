@@ -346,6 +346,16 @@ class TransformersModel(HuggingFaceModel):
         # cache and branch.
         from transformers import pipeline
 
+        # The pipeline moves a model that is on one device to its own `device`,
+        # the first accelerator unless given, whatever a map said.
+        device_map = kwargs.get("device_map")
+        if isinstance(device_map, dict) and len(set(device_map.values())) == 1:
+            device_map = next(iter(device_map.values()))
+        if not isinstance(device_map, dict) and device_map not in (
+            None, "auto", "balanced", "balanced_low_0", "sequential"
+        ):
+            kwargs = {"device": device_map, **kwargs, "device_map": None}
+
         top_level, model_kwargs = _split_pipeline_kwargs(kwargs)
         if isinstance(model, str):
             # The pipeline infers every preprocessor from the repo id; only

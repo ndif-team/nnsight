@@ -31,18 +31,18 @@ model = TransformersModel("openai-community/gpt2", device="cpu", dispatch=True)
 
 ### Choosing a device
 
-Pass `device=` (`"cpu"`, `"cuda:1"`, `0`) to put the whole model on one device; `device_map=` is for spreading it across several. The model loads through `transformers.pipeline(...)`, which moves a single-device model to its own `device` (the first accelerator by default), silently overriding a single-device `device_map`. This holds for `dispatch=True` and lazy dispatch alike; check with `next(model.parameters()).device`.
+Pass `device=` (`"cpu"`, `"cuda:1"`, `0`) to put the whole model on one device; `device_map=` is for spreading it across several.
 
 | Argument (one GPU present) | Model ends up on |
 |---|---|
 | none | `cuda:0` (CPU only when no accelerator exists) |
 | `device="cpu"` | `cpu` |
 | `device="cuda"` / `device=0` | `cuda:0` |
-| `device_map="cpu"` / `device_map={"": "cpu"}` | `cuda:0` |
+| `device_map="cpu"` / `device_map={"": "cpu"}` | `cpu` |
 | `device_map="cuda"` / `device_map="auto"` | `cuda:0` |
 | `device_map=` dict naming two or more devices | as mapped (the pipeline leaves a multi-device model where it is) |
 
-`DiffusionModel` loads through diffusers instead and works the other way round: there `device_map="cuda"` places the pipeline and `device=` is ignored (see [diffusion-model.md](diffusion-model.md)).
+`DiffusionModel` loads through diffusers instead: there `device_map="cuda"` places the pipeline and `device=` is ignored (see [diffusion-model.md](diffusion-model.md)).
 
 Inferring the task asks the Hub for the checkpoint's metadata, and a fully cached
 checkpoint does not change that. Under `HF_HUB_OFFLINE=1` the first form raises
@@ -95,7 +95,7 @@ TransformersModel(
 | `dispatch` | `True` loads real weights during `__init__`; `False` (default) builds the architecture on the `meta` device and loads weights lazily on the first `trace`/`generate`/`pipe`. |
 | `dtype` | Forwarded. A torch dtype, or a quantization name (`"nf4"`, `"int8"`, ...) — see [quantization.md](quantization.md). The transformers 4 spelling `torch_dtype` is still accepted. |
 | `device` | The single device to load onto (`"cpu"`, `"cuda:1"`, `0`). Defaults to the first accelerator. See [Choosing a device](#choosing-a-device). |
-| `device_map`, `trust_remote_code`, `attn_implementation`, ... | Forwarded to the pipeline / `from_pretrained`; `trust_remote_code` also joins the remote model key (see [Remote](#remote)). `device_map` spreads a model across devices; a single-device map such as `"cpu"` is overridden by the pipeline's `device`. `attn_implementation` (`"eager"` when attention weights are wanted) is read back as `model.attn_implementation` and travels with every remote request so the server runs the same one (see [Remote](#remote)). |
+| `device_map`, `trust_remote_code`, `attn_implementation`, ... | Forwarded to the pipeline / `from_pretrained`; `trust_remote_code` also joins the remote model key (see [Remote](#remote)). `device_map` spreads a model across devices. `attn_implementation` (`"eager"` when attention weights are wanted) is read back as `model.attn_implementation` and travels with every remote request so the server runs the same one (see [Remote](#remote)). |
 | `config` | A config object the model is built from in place of the checkpoint's own, on the meta build and the real load alike. Keyword overrides are not merged into it, as with `from_pretrained`. |
 | `rename` | Module-path aliases (see [rename-modules.md](../usage/rename-modules.md)). |
 

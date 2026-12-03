@@ -4,6 +4,7 @@ Covers generation, activation read/modify, input setting, source ops, iteration
 over generation, early stop, gradients, caching, sessions, and module aliasing.
 """
 
+import functools
 import importlib.util
 import json
 import os
@@ -1141,6 +1142,26 @@ class TestLoadKwargs:
     def test_model_kwargs_are_load_kwargs(self, custom_hub_cache, loads_from_custom_cache, path):
         read = loads_from_custom_cache[f"model_kwargs {path}"]
         assert read == custom_hub_cache["sizes"]["pinned"]
+
+    @pytest.mark.parametrize(
+        "device_map, passed",
+        [
+            ("cpu", ("cpu", None)),
+            ({"": 1}, (1, None)),
+            ("auto", (None, "auto")),
+            ({"transformer": 0, "lm_head": 1}, (None, {"transformer": 0, "lm_head": 1})),
+        ],
+    )
+    def test_a_map_naming_one_device_is_passed_as_device(
+        self, gpt2_meta, monkeypatch, device_map, passed
+    ):
+        import transformers
+
+        # Wrapped so it keeps the factory's signature, which `_split_pipeline_kwargs` reads.
+        spy = functools.wraps(transformers.pipeline)(lambda *args, **kwargs: kwargs)
+        monkeypatch.setattr(transformers, "pipeline", spy)
+        kwargs = gpt2_meta._build_pipeline("gpt2", {"device_map": device_map})
+        assert (kwargs.get("device"), kwargs["device_map"]) == passed
 
 
 def _has_lora(model) -> bool:
