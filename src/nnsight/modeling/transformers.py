@@ -302,7 +302,7 @@ class TransformersModel(HuggingFaceModel):
         # the module (`adapters_enabled`).
         self.peft = peft
         self.autocast_adapter_dtype = autocast_adapter_dtype
-        self._attached_versions = None
+        self._adapter_state = []
 
         # A sharded module called ad hoc — a logit lens — deals in one rank's
         # slices either side, where the caller is holding whole tensors.
@@ -780,8 +780,11 @@ class TransformersModel(HuggingFaceModel):
                 one this model cannot switch to.
         """
         env = env or {}
-        # Edited in place since the attach: the swap below reads the adapter again.
-        if self.peft is not None and peft.versions(self._module) != self._attached_versions:
+        # Edited or trained since the attach: the swap below reads the adapter again.
+        if any(
+            p._version != version or p.requires_grad != requires_grad or p.grad is not None
+            for p, version, requires_grad in self._adapter_state
+        ):
             peft.swap(self, None)
         peft.swap(self, env.get("peft"))
         if self.peft is not None:
@@ -915,6 +918,8 @@ class TransformersModel(HuggingFaceModel):
 
     def __getstate__(self) -> dict:
         state = super().__getstate__()
+        # It holds the adapter's parameters, which a request does not carry.
+        state["_adapter_state"] = []
         # Reference the pipeline and preprocessors by persistent id instead of
         # serializing them; the server resolves each to its live object. The
         # pipeline stays in state (tagged) so generate's `self.pipeline` resolves.

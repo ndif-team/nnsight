@@ -1548,6 +1548,7 @@ class TestPeft:
         assert 0 < sum(before.values()) < len(before)
 
         model.load_adapter(adapter)
+        assert not any(m.training for m in model._module.modules())
         base = [p for p in model._module.parameters() if id(p) in by_identity]
         added = [p for p in model._module.parameters() if id(p) not in by_identity]
         assert len(base) == len(by_identity) and added
@@ -1557,12 +1558,6 @@ class TestPeft:
 
         model.load_adapter(None)
         assert {name: p.requires_grad for name, p in model._module.named_parameters()} == before
-
-    def test_an_adapter_is_attached_in_the_models_mode(self, tiny_peft_bundle):
-        base_path, adapter_a, _ = tiny_peft_bundle
-        model = TransformersModel(base_path, task="text-generation", dispatch=True)
-        model.load_adapter(adapter_a)
-        assert not any(module.training for module in model._module.modules())
 
     def test_a_backward_runs_with_an_adapter_and_after_it(self, trained_peft_bundle):
         # The server path: one request brings an adapter, the next one does
@@ -1714,7 +1709,6 @@ class TestPeft:
         assert not torch.allclose(on, off, atol=1e-4)
         assert torch.equal(request(False), on)
 
-    @torch.no_grad()
     def test_the_next_request_gets_an_edited_adapter_as_saved(self, trained_peft_bundle):
         base_path, adapter = trained_peft_bundle
         ids = torch.tensor([[2, 5, 7, 3]])
@@ -1722,14 +1716,15 @@ class TestPeft:
         server._remoteable_set_env({"peft": adapter})
         with server.trace(ids):
             saved = server.output.logits.save()
-        # What a request's optimizer step on the adapter does.
-        for name, parameter in server._module.named_parameters():
-            if "lora_" in name:
-                parameter.add_(1.0)
-        server._remoteable_set_env({"peft": adapter})
-        with server.trace(ids):
-            logits = server.output.logits.save()
-        assert torch.equal(logits, saved)
+        # The second edit is what a fused optimizer does: no version counter moves.
+        for edit in (lambda p: p.add_(1.0), lambda p: p.requires_grad_(True).data.add_(1.0)):
+            for name, parameter in server._module.named_parameters():
+                if "lora_" in name:
+                    edit(parameter)
+            server._remoteable_set_env({"peft": adapter})
+            with server.trace(ids):
+                logits = server.output.logits.save()
+            assert torch.equal(logits, saved)
 
     def test_an_adapter_that_fails_to_load_leaves_the_base_as_it_was(
         self, tiny_peft_bundle, tmp_path

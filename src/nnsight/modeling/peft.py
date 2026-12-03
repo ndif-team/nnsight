@@ -236,11 +236,6 @@ def is_enabled(model: torch.nn.Module) -> bool:
     )
 
 
-def versions(model: torch.nn.Module) -> list[int]:
-    """The version counter of each parameter of ``model``; an in-place edit moves it."""
-    return [parameter._version for parameter in model.parameters()]
-
-
 def swap(model, requested: Optional[str], autocast_adapter_dtype: bool = True) -> None:
     """Swap ``model``'s loaded PEFT adapter to ``requested``, and re-point its envoy tree.
 
@@ -268,9 +263,11 @@ def swap(model, requested: Optional[str], autocast_adapter_dtype: bool = True) -
         # The module is the base checkpoint from here; keep `model.peft` honest
         # so a refused load below leaves the model self-consistent.
         model.peft = None
+        model._adapter_state = []
     model.autocast_adapter_dtype = autocast_adapter_dtype
     try:
         if requested:
+            base = set(map(id, model._module.parameters()))
             # Refused before the tree is rebuilt, so a no-op adapter is never
             # what it describes. A swap is where that matters most: sweeping
             # several adapters over one loaded base is exactly the workload
@@ -283,6 +280,10 @@ def swap(model, requested: Optional[str], autocast_adapter_dtype: bool = True) -
                 autocast_adapter_dtype=autocast_adapter_dtype,
             )
             model.peft = requested
-            model._attached_versions = versions(model._module)
+            model._adapter_state = [
+                (p, p._version, p.requires_grad)
+                for p in model._module.parameters()
+                if id(p) not in base
+            ]
     finally:
         model._update(model._module)
