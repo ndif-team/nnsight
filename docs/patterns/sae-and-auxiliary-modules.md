@@ -46,14 +46,15 @@ class SAE(torch.nn.Module):
     def forward(self, x):
         return self.decoder(torch.relu(self.encoder(x)))
 
-LAYER = 6
 d_model = model.config.n_embd
-sae = SAE(d_model, 4 * d_model).to(model.transformer.h[LAYER].device)
+sae = SAE(d_model, 4 * d_model)
 
+LAYER = 6
 prompt = "The Eiffel Tower is in the city of"
 
 with model.trace(prompt):
     hs = model.transformer.h[LAYER].output          # plain tensor (B, S, H)
+    sae.to(hs.device)
     feats = torch.relu(sae.encoder(hs)).save()      # SAE features, computed directly
     model.transformer.h[LAYER].output = sae(hs)     # replace with reconstruction
     logits = model.lm_head.output[:, -1, :].save()
@@ -74,11 +75,12 @@ it in an `edit()`, and every later trace runs the SAE and can read
 `sae.encoder.output`.
 
 ```python
-sae = SAE(d_model, 4 * d_model).to(model.transformer.h[LAYER].device)
+sae = SAE(d_model, 4 * d_model)
 model.transformer.h[LAYER].sae = sae            # attach -> mirrored as an Envoy
 
 with model.edit(inplace=True):
     acts = model.transformer.h[LAYER].output
+    model.transformer.h[LAYER].sae.to(acts.device)
     model.transformer.h[LAYER].output = model.transformer.h[LAYER].sae(acts, hook=True)
 
 with model.trace(prompt):
@@ -110,11 +112,12 @@ a generation loop, put the passthrough under the edit tracer's `iter`:
 import nnsight
 
 model.clear_edits()                         # or the edit above runs a second time
-model.transformer.h[LAYER].sae = SAE(d_model, 4 * d_model).to(model.transformer.h[LAYER].device)
+model.transformer.h[LAYER].sae = SAE(d_model, 4 * d_model)
 
 with model.edit(inplace=True) as tracer:
     for _ in tracer.iter[:]:
         acts = model.transformer.h[LAYER].output
+        model.transformer.h[LAYER].sae.to(acts.device)
         model.transformer.h[LAYER].output = model.transformer.h[LAYER].sae(acts, hook=True)
 
 with model.generate("The Eiffel Tower is in", max_new_tokens=3, do_sample=False) as tracer:
@@ -165,10 +168,11 @@ splice it in with an `edit`, and read its internals from any later trace:
 
 ```python
 model.clear_edits()
-model.transformer.h[LAYER].sae = ModuleSAE(d_model, n_features).to(model.transformer.h[LAYER].device)
+model.transformer.h[LAYER].sae = ModuleSAE(d_model, n_features)
 
 with model.edit(inplace=True):
     acts = model.transformer.h[LAYER].output
+    model.transformer.h[LAYER].sae.to(acts.device)
     model.transformer.h[LAYER].output = model.transformer.h[LAYER].sae(acts, hook=True)
 
 with model.trace(prompt):
@@ -192,10 +196,11 @@ If your transcoder is meant to *replace* the MLP, skip the MLP and feed the
 transcoder's output as its result:
 
 ```python
-transcoder = SAE(d_model, 4 * d_model).to(model.transformer.h[LAYER].mlp.device)
+transcoder = SAE(d_model, 4 * d_model)
 
 with model.trace(prompt):
     mlp_in = model.transformer.h[LAYER].mlp.input
+    transcoder.to(mlp_in.device)
     model.transformer.h[LAYER].mlp.skip(transcoder(mlp_in))
     out = model.transformer.h[LAYER].mlp.output.save()
 
@@ -219,13 +224,15 @@ from nnsight.intervention.eproperty import eproperty
 class SAEView(Envoy):
     @eproperty(key="output")
     def features(self, value):                       # value = layer output [B, S, H]
+        self.sae.to(value.device)
         return torch.relu(self.sae.encoder(value))   # computed view of the served tensor
+
+SAEView.sae = SAE(d_model, 4 * d_model)   # class-level, like a config
 
 model = TransformersModel(
     "openai-community/gpt2", task="text-generation",
     envoys={"transformer.h.6": SAEView}, dispatch=True,   # a type key would wrap every block
 )
-SAEView.sae = SAE(d_model, 4 * d_model).to(model.transformer.h[6].device)   # class-level, like a config
 with model.trace(prompt):
     feats = model.transformer.h[6].features.save()   # torch.Size([1, 10, 3072])
 ```
@@ -249,7 +256,7 @@ in [extending-envoy.md](../developing/extending-envoy.md).
 ## Gotchas
 
 - **Device placement** of the SAE must match the activation site
-  (`sae.to(model.transformer.h[LAYER].device)`).
+  (`sae.to(hs.device)`).
 - **A batched trace pads, and the SAE fires on the padding.** Everything in one
   trace is left-padded to the batch's longest input, so
   `sae.encode(block.output).reshape(-1, d_features)` over prompts of different

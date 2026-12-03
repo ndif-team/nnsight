@@ -173,7 +173,6 @@ direction of the same norm does not.
 
 ```python
 scale = 0.5
-probe_direction = direction.to(model.transformer.h[LAYER].device)
 
 test_prompt = "The movie was"
 good = model.tokenizer.encode(" great")[0]
@@ -183,21 +182,22 @@ def logit_gap(vector):
     """logit(' great') - logit(' bad') after adding `vector` at LAYER, or nothing."""
     with model.trace(test_prompt):
         if vector is not None:
-            norm = model.transformer.h[LAYER].output[0, -1].norm()
-            model.transformer.h[LAYER].output[:, -1, :] += scale * norm * vector
+            hs = model.transformer.h[LAYER].output
+            norm = hs[0, -1].norm()
+            hs[:, -1, :] += scale * norm * vector.to(hs.device)
         logits = model.output.logits[0, -1]
         gap = (logits[good] - logits[bad]).detach().save()
     return float(gap)
 
 baseline = logit_gap(None)
-steered = logit_gap(probe_direction)
-negated = logit_gap(-probe_direction)
+steered = logit_gap(direction)
+negated = logit_gap(-direction)
 
 random_generator = torch.Generator().manual_seed(0)
 random_gaps = []
 for _ in range(8):
-    noise = torch.randn(probe_direction.shape, generator=random_generator)
-    random_gaps.append(logit_gap((noise / noise.norm()).to(model.transformer.h[LAYER].device)))
+    noise = torch.randn(direction.shape, generator=random_generator)
+    random_gaps.append(logit_gap(noise / noise.norm()))
 
 print(f"baseline {baseline:+.3f}   probe {steered:+.3f}   negated {negated:+.3f}")
 print(f"random directions: mean {sum(random_gaps) / len(random_gaps):+.3f}"
