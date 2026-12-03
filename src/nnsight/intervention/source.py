@@ -720,8 +720,7 @@ def install_source(envoy: "Envoy") -> Compiled:
     """Source-instrument ``envoy``'s module and install the controller.
 
     Returns the module's [`Compiled`][nnsight.intervention.source.Compiled]. Upgrades the controller's body to the
-    instrumented forward (built from code cached per code object), for good, or
-    until the [`block_scope`][nnsight.tracing.globals.block_scope] it is built under closes.
+    instrumented forward (built from code cached per code object).
     """
     state = install_controller(envoy)
     if not state.sourced:

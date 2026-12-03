@@ -62,7 +62,7 @@ def block_scope() -> Iterator[None]:
         yield
     finally:
         for state in SOURCED.pop():
-            state.body, state.sourced, state.compiled = state.original, False, None
+            state.body, state.sourced = state.original, False
         linecache.cache.clear()
         linecache.cache.update(lines)
         SOURCES.clear()
