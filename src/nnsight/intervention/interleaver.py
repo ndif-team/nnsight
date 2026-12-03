@@ -467,7 +467,7 @@ class Mediator:
 
         A read ([`Event.VALUE`][nnsight.intervention.interleaver.Event.VALUE]) is served ``value``; a swap
         ([`Event.SWAP`][nnsight.intervention.interleaver.Event.SWAP]) replaces ``value`` with the worker's, cast to
-        ``value``'s dtype by [`like`][nnsight.intervention.interleaver.like]. The worker may
+        ``value``'s dtype and moved to its device by [`like`][nnsight.intervention.interleaver.like]. The worker may
         do both in turn (read a location, then assign it), so loop until it parks
         somewhere else or finishes. The returned value flows back up through
         [`Interleaver.handle`][nnsight.intervention.interleaver.Interleaver.handle] to the controller, which substitutes it into the run.
@@ -526,16 +526,19 @@ class Mediator:
 
 
 def like(new: Any, old: Any) -> Any:
-    """``new`` with each floating-point tensor cast to the dtype of the one it replaces in ``old``.
+    """``new`` with each floating-point tensor cast to the dtype of the one it replaces in ``old``,
+    and each tensor moved to that one's device.
 
     A swap's value goes where the model's own value was, and the forward after it
-    runs in the model's dtype. Containers are matched element by element; a value
-    with no counterpart in ``old`` is left as it is.
+    runs on the model's device and in its dtype. Containers are matched element by
+    element; a value with no counterpart in ``old`` is left as it is.
     """
     if isinstance(new, torch.Tensor):
         if isinstance(old, torch.Tensor):
             if new.dtype != old.dtype and new.is_floating_point() and old.is_floating_point():
                 new = new.to(old.dtype)
+            if new.device != old.device:
+                new = new.to(old.device)
         return new
     if isinstance(new, (list, tuple)) and isinstance(old, (list, tuple)) and len(new) == len(old):
         items = [like(n, o) for n, o in zip(new, old)]

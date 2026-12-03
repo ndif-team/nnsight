@@ -152,5 +152,5 @@ Before dispatch, parameters are **meta** tensors — right shape and dtype, no s
 
 ## Gotchas
 
-- A tensor you build inside the block (`torch.randn(768)`) is on CPU; only the inputs passed to `trace` are moved for you. Derive it from the activation it combines with — `torch.randn(hs.shape[-1], device=hs.device, dtype=hs.dtype)` — or you get `Expected all tensors to be on the same device`. Under `device_map="auto"` each layer can be on a different device.
+- A tensor you build inside the block (`torch.randn(768)`) is on CPU; only the inputs passed to `trace`, and a value assigned in place of a module's input or output, are moved for you. Derive it from the activation it combines with — `torch.randn(hs.shape[-1], device=hs.device, dtype=hs.dtype)` — or you get `Expected all tensors to be on the same device`. Under `device_map="auto"` each layer can be on a different device.
 - Bypassing a module's compute: [skip](skip.md). Operations inside a module's forward: [source](source.md).

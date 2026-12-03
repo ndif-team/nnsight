@@ -539,6 +539,14 @@ class TestEnvoyEditing:
             out = envoy.output.save()
         assert torch.equal(out, model(x))
 
+    def test_a_replacement_takes_the_device_it_replaces(self):
+        # meta stands in for an accelerator on a CPU-only run.
+        envoy = Envoy(Net().to("meta"))
+        with envoy.trace(torch.empty(2, 8, device="meta")):
+            envoy.l1.output = torch.zeros(2, 8)
+            out = envoy.output.save()
+        assert out.device.type == "meta"
+
 
 class Loop(nn.Module):
     """Calls `block` `steps` times, feeding each output back in (a decode loop)."""
