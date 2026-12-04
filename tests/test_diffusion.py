@@ -89,7 +89,11 @@ class TestBuild:
         model.dispatch()
         assert model.dispatched is True
         assert next(model.unet.parameters()).device.type != "meta"
-        assert model.pipeline is model._module.pipeline
+
+    def test_the_pipeline_cannot_be_assigned(self, sd):
+        # An assigned copy would hide the pipeline that runs.
+        with pytest.raises(AttributeError):
+            sd.pipeline = sd.pipeline
 
 
 class TestGeneration:
@@ -240,13 +244,12 @@ class TestTask:
         client = DiffusionModel(REPO, task="inpainting")
         server._remoteable_set_env(client._remoteable_get_env())
         assert type(server.pipeline).__name__ == "StableDiffusionInpaintPipeline"
-        assert server._module.pipeline is server.pipeline
         for name, component in loaded.components.items():
             shared = server.pipeline.components[name] is component
             assert shared == (name != "scheduler")
 
         server._remoteable_set_env({"task": None})
-        assert server.pipeline is loaded and server._module.pipeline is loaded
+        assert server.pipeline is loaded
 
 
 class TestTheTaskInputsReachTheModel:
@@ -336,7 +339,6 @@ class TestLoadKwargs:
         pipeline = diffusers.DiffusionPipeline.from_pretrained(REPO)
         model = DiffusionModel(pipeline, task="image-to-image")
         assert type(model.pipeline).__name__ == "StableDiffusionImg2ImgPipeline"
-        assert model._module.pipeline is model.pipeline
         assert model._module.loaded is pipeline
 
     def test_diffusers_below_the_floor_is_refused(self, monkeypatch):
