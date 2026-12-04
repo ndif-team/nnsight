@@ -5,9 +5,10 @@ the two run modes (both run the whole pipeline; ``trace`` defaults to one denois
 step, ``generate`` to the pipeline's default), running a single component directly
 (``model.unet.trace(...)``), reading and modifying activations, ``seed=``
 reproducibility, multi-prompt batching via ``DiffusionBatcher``
-(classifier-free-guidance doubling and ``num_images_per_prompt``), and
+(classifier-free-guidance doubling and ``num_images_per_prompt``),
 ``task=``, which loads the weights for a task other than the one the repo
-declares.
+declares, and the load kwargs (``dtype=``, ``device=``, the lazy build's,
+a loaded pipeline).
 """
 
 
@@ -233,6 +234,58 @@ class TestTheTaskInputsReachTheModel:
             results.append(numpy.asarray(out.images[0]))
 
         assert not numpy.allclose(*results)
+
+
+class TestLoadKwargs:
+    @pytest.mark.parametrize(
+        "kwargs,expected",
+        [
+            ({"dtype": "bfloat16"}, torch.bfloat16),
+            ({"torch_dtype": "torch.float16"}, torch.float16),
+            ({"dtype": {"unet": torch.float16, "default": torch.float32}}, torch.float16),
+        ],
+    )
+    def test_dtype(self, kwargs, expected):
+        model = DiffusionModel(REPO, dispatch=True, **kwargs)
+        assert model.unet.dtype == expected
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    def test_device_places_every_component(self):
+        # How an NDIF server loads a one-card deployment.
+        model = DiffusionModel(REPO, dispatch=True, dtype="bfloat16", device=0)
+        assert {p.device for p in model._module.parameters()} == {torch.device("cuda:0")}
+
+    def test_the_lazy_build_fetches_with_the_hub_kwargs(self, tmp_path):
+        DiffusionModel(REPO, cache_dir=str(tmp_path))
+        fetched = {path.parent.name for path in tmp_path.rglob("*.json")}
+        components = {"unet", "vae", "text_encoder", "tokenizer", "scheduler", "feature_extractor"}
+        assert components <= fetched
+
+    def test_a_component_kwarg_is_used_by_the_lazy_build(self):
+        import diffusers
+
+        repo = "hf-internal-testing/tiny-sd3-pipe"
+        vae = diffusers.AutoencoderKL.from_pretrained(repo, subfolder="vae")
+        model = DiffusionModel(repo, vae=vae, text_encoder_3=None)
+        assert model.vae._module is vae
+        lazy = set(model._module._modules)
+        model.dispatch()
+        assert set(model._module._modules) == lazy
+
+    def test_a_loaded_pipeline_is_wrapped(self):
+        import diffusers
+
+        pipeline = diffusers.DiffusionPipeline.from_pretrained(REPO)
+        model = DiffusionModel(pipeline)
+        assert model.pipeline is pipeline and model.unet._module is pipeline.unet
+        assert model.repo_id == REPO
+
+    def test_diffusers_below_the_floor_is_refused(self, monkeypatch):
+        import diffusers
+
+        monkeypatch.setattr(diffusers, "__version__", "0.39.1")
+        with pytest.raises(RuntimeError, match="0.40.0"):
+            DiffusionModel(REPO)
 
 
 class TestSeed:
