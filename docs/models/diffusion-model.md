@@ -39,7 +39,7 @@ DiffusionModel(
 | Parameter | Description |
 |-----------|-------------|
 | `repo_id` | HuggingFace repo id (e.g. `"stabilityai/stable-diffusion-2-1"`, `"black-forest-labs/FLUX.1-schnell"`), a local path, or a loaded `DiffusionPipeline`, whose `name_or_path` becomes `model.repo_id`. A loaded pipeline is moved by `device=` and switched to the class of `task=`; `dtype=` is not applied to it. |
-| `task` | What to load the weights for: `"text-to-image"`, `"image-to-image"`, `"inpainting"` or `"text-to-audio"`. Default `None` loads the class the repo's `model_index.json` declares. See [A different task from the same weights](#a-different-task-from-the-same-weights). |
+| `task` | What to load the weights for: `"text-to-image"`, `"image-to-image"` or `"inpainting"`. Default `None` loads the class the repo's `model_index.json` declares. See [A different task from the same weights](#a-different-task-from-the-same-weights). |
 | `dispatch` | `True` loads real weights via `from_pretrained` during `__init__`. `False` (default) builds a meta pipeline: each `nn.Module` component from its config on the `meta` device, light components (schedulers, tokenizers) loaded normally (`_build_component`). |
 | `rename` | Module-path aliases, e.g. `{"unet": "denoiser"}`. |
 | `dtype`, `device` | See [Precision and placement](#precision-and-placement). |
@@ -223,7 +223,7 @@ Renaming components (`rename={"unet": "denoiser"}`) works as on any wrapper; see
 
 | Attribute | Description | Source |
 |-----------|-------------|--------|
-| `model.pipeline` | The raw `diffusers.DiffusionPipeline`. Use it for non-traced operations (scheduler swaps, `save_pretrained`, ...). | `DiffusionModel._load` |
+| `model.pipeline` | The raw `diffusers.DiffusionPipeline`. Use it for non-traced operations (scheduler swaps, `save_pretrained`, ...). | `_PipelineModule` |
 | `model.unet` / `model.transformer` | The denoiser envoy (attribute name depends on the pipeline). | `_PipelineModule.__init__` |
 | `model.vae`, `model.text_encoder` (and `_2` for SDXL/Flux) | Other `nn.Module` components, as envoys. | same |
 | `model.output` | The pipeline's return object (e.g. `.images`) inside a trace. | — |

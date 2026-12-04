@@ -2186,12 +2186,12 @@ and hands it to `interleave(batcher=...)`, so setting the attribute is all the
 wiring required.
 
 `DiffusionBatcher` (`src/nnsight/modeling/diffusion.py`) is the worked example.
-It reads `num_images_per_prompt` off the trace's forward kwargs, and in `add` it
-records, alongside each invoke's plain group, an *image-expanded* group in the
-repeated batch. Its `_narrow_tensor` then picks the case by the tensor's leading
-dim at run time — an un-expanded activation (`rows == total`) narrows on the
-plain group; an image-repeated one (`rows == image_total`) narrows on the image
-group; a guidance-doubled one (`rows == image_total * 2`) narrows *both* halves
+It reads `num_images_per_prompt` off the trace's forward kwargs and scales each
+invoke's plain group by it into an *image-expanded* group in the repeated batch.
+Its `_narrow_tensor` then picks the case by the tensor's leading dim at run
+time — an un-expanded activation (`rows == total`) narrows on the plain group;
+an image-repeated one narrows on the image group; a guidance-doubled one (twice
+the image-repeated rows) narrows *both* halves
 and concatenates them, so an intervention on `model.unet` reads exactly its
 invoke's rows across the unconditional and conditional passes alike.
 `_widen_tensor` inverts each case, chunking a doubled edit back into its two

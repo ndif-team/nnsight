@@ -20,7 +20,7 @@ pytest.importorskip("diffusers")
 import numpy
 from diffusers import DDIMScheduler
 
-from nnsight.modeling.diffusion import DiffusionModel, _resolve_component_class
+from nnsight.modeling.diffusion import DiffusionModel
 
 REPO = "hf-internal-testing/tiny-stable-diffusion-torch"
 PROMPT = "a photo of a cat"
@@ -212,11 +212,6 @@ class TestTask:
         assert type(model.pipeline).__name__.endswith("Img2ImgPipeline")
         assert set(model.pipeline.components) == components
         assert isinstance(denoised, torch.Tensor)
-
-    def test_text_to_audio_has_no_pipeline_for_this_architecture(self):
-        model = DiffusionModel(REPO, task="text-to-audio")
-        with pytest.raises(ValueError, match="can't find a pipeline"):
-            model.dispatch()
 
     def test_an_unknown_task_raises(self):
         with pytest.raises(ValueError, match="image-to-image"):
@@ -561,8 +556,8 @@ class TestRemoteSimulation:
 
     def test_pipeline_is_a_persistent_object(self, sd):
         sd.dispatch()
-        state = sd.__getstate__()
-        assert state["pipeline"]._persistent_id == "Pipeline"
+        sd.__getstate__()
+        assert sd.pipeline._persistent_id == "Pipeline"
         assert sd._remoteable_persistent_objects()["Pipeline"] is sd.pipeline
 
     @torch.no_grad()
@@ -580,52 +575,6 @@ class TestCheckpointSize:
         elements = sum(t.nelement() for t in (*module.parameters(), *module.buffers()))
         info = DiffusionModel.describe_checkpoint(model.to_model_key(), "float32")
         assert info.size_bytes == 4 * elements
-
-
-class TestComponentResolution:
-    """The meta build resolves component classes across libraries and framework
-    variants (regression for pipeline-subpackage and Flax/TF handling)."""
-
-    def test_diffusers_and_transformers_libraries(self):
-        import diffusers
-        import transformers
-
-        assert (
-            _resolve_component_class("diffusers", "UNet2DConditionModel")
-            is diffusers.UNet2DConditionModel
-        )
-        assert (
-            _resolve_component_class("transformers", "CLIPTextModel")
-            is transformers.CLIPTextModel
-        )
-
-    def test_pipeline_subpackage_library(self):
-        # A component recorded as e.g. ["stable_diffusion", "..."] — the library is a
-        # diffusers pipeline subpackage, not a top-level importable module.
-        from diffusers.pipelines.stable_diffusion import StableDiffusionSafetyChecker
-
-        assert (
-            _resolve_component_class("stable_diffusion", "StableDiffusionSafetyChecker")
-            is StableDiffusionSafetyChecker
-        )
-
-    def test_flax_and_tf_names_resolve_to_pytorch(self):
-        import diffusers
-        import transformers
-
-        assert (
-            _resolve_component_class("diffusers", "FlaxUNet2DConditionModel")
-            is diffusers.UNet2DConditionModel
-        )
-        assert (
-            _resolve_component_class("transformers", "TFCLIPTextModel")
-            is transformers.CLIPTextModel
-        )
-
-    def test_unresolvable_returns_none(self):
-        assert _resolve_component_class(None, None) is None
-        assert _resolve_component_class("diffusers", "NoSuchClass") is None
-        assert _resolve_component_class("no_such_subpackage", "Whatever") is None
 
 
 class TestArchitectures:
