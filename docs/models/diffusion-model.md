@@ -65,9 +65,9 @@ Each task loads through diffusers' `AutoPipelineFor*` class for it, which picks 
 
 ### Precision and placement
 
-`dtype=` is a `torch.dtype` or its name (`"bfloat16"`, `"torch.float16"`). `torch_dtype=` is the same keyword.
+`dtype=` is a `torch.dtype` or its name (`"bfloat16"`, `"torch.float16"`). `torch_dtype=` is the same keyword. A quantization name (`"nf4"`, `"int8"`, ...) loads the pipeline quantized on the current GPU; see [Quantization](quantization.md#diffusionmodel).
 
-`device=` (`"cuda"`, `"cuda:1"`, `0`) moves the loaded pipeline to one device. With neither `device=` nor `device_map=`, the pipeline loads on CPU. `device_map=` goes to diffusers unchanged. The lazy build does not apply the dtype.
+`device=` (`"cuda"`, `"cuda:1"`, `0`) moves the loaded pipeline to one device. With neither `device=` nor `device_map=`, an unquantized pipeline loads on CPU. `device_map=` goes to diffusers unchanged. The lazy build does not apply the dtype.
 
 ```python
 model = DiffusionModel(REPO, dtype="bfloat16", device="cuda", dispatch=True)

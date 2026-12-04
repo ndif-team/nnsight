@@ -216,10 +216,11 @@ class DiffusionModel(HuggingFaceModel):
             loads the class the repo's ``model_index.json`` declares.
         **kwargs: Forwarded to the mixin chain and, on dispatch, to
             ``from_pretrained``. ``device=`` moves the loaded pipeline to one
-            device; ``dtype=`` (or ``torch_dtype=``) also takes a dtype name.
-            ``rename=`` exposes components under different envoy names (e.g.
-            ``{"unet": "denoiser"}``); ``dispatch=True`` loads real weights
-            immediately instead of building lazily on the meta device.
+            device; ``dtype=`` (or ``torch_dtype=``) also takes a dtype name or a
+            quantization name (``"nf4"``, ``"int8"``, ...). ``rename=`` exposes
+            components under different envoy names (e.g. ``{"unet": "denoiser"}``);
+            ``dispatch=True`` loads real weights immediately instead of building
+            lazily on the meta device.
 
     Examples:
         >>> from nnsight.modeling.diffusion import DiffusionModel
@@ -336,7 +337,30 @@ class DiffusionModel(HuggingFaceModel):
     def _load(
         self, repo_id: str, *args: Any, device: Any = None, **kwargs: Any
     ) -> torch.nn.Module:
-        from .quantization import _torch_dtype
+        import diffusers
+
+        from .quantization import QUANTIZATIONS, _torch_dtype, quantization, resolve_load_kwargs
+
+        fmt = quantization(kwargs.get("dtype", kwargs.get("torch_dtype")))
+        if fmt is QUANTIZATIONS["fp8"]:
+            raise ValueError("diffusers has no backend for dtype='fp8'; use 'nf4' or 'int8'.")
+        kwargs = resolve_load_kwargs(kwargs)
+        if fmt is not None:
+            # diffusers' `from_pretrained` refuses any config but a pipeline-level one.
+            config = kwargs["quantization_config"]
+            kwargs["quantization_config"] = diffusers.PipelineQuantizationConfig(
+                quant_backend="bitsandbytes_4bit" if config.load_in_4bit else "bitsandbytes_8bit",
+                quant_kwargs=config.to_dict(),
+                # Not the VAE: pipelines cast it to float32 (`force_upcast`), which a
+                # quantized model refuses. The other conditions keep diffusers from warning.
+                components_to_quantize=[
+                    name
+                    for name, spec in diffusers.DiffusionPipeline.load_config(
+                        repo_id, revision=self.revision, **kwargs
+                    ).items()
+                    if isinstance(spec, list) and spec[0] and name not in kwargs and name != "vae"
+                ],
+            )
 
         # diffusers reads a dtype name as float32.
         for key in ("dtype", "torch_dtype"):
@@ -345,6 +369,9 @@ class DiffusionModel(HuggingFaceModel):
         self.pipeline = self._pipeline_class(self.task).from_pretrained(
             repo_id, revision=self.revision, **kwargs
         )
+        if fmt is not None and device is None and kwargs.get("device_map") is None:
+            # Where bitsandbytes put the quantized components; the VAE loaded on CPU.
+            device = torch.cuda.current_device()
         # diffusers' `from_pretrained` takes no `device`.
         if device is not None:
             self.pipeline.to(device)

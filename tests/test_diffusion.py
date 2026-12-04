@@ -7,7 +7,7 @@ step, ``generate`` to the pipeline's default), running a single component direct
 reproducibility, multi-prompt batching via ``DiffusionBatcher``
 (classifier-free-guidance doubling and ``num_images_per_prompt``),
 ``task=``, which loads the weights for a task other than the one the repo
-declares, and the load kwargs.
+declares, the load kwargs, and quantization names in ``dtype=``.
 """
 
 
@@ -322,6 +322,32 @@ class TestLoadKwargs:
         monkeypatch.setattr(diffusers, "__version__", "0.39.1")
         with pytest.raises(RuntimeError, match="0.40.0"):
             DiffusionModel(REPO)
+
+
+class TestQuantization:
+    @torch.no_grad()
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    def test_a_name_quantizes_every_component_but_the_vae(self):
+        model = DiffusionModel(REPO, dispatch=True, dtype="nf4")
+
+        def linears(envoy):
+            return {type(m).__name__ for m in envoy._module.modules() if isinstance(m, torch.nn.Linear)}
+
+        assert linears(model.unet) == linears(model.text_encoder) == {"Linear4bit"}
+        assert linears(model.vae) == {"Linear"}
+        with model.trace(PROMPT, **KWARGS):
+            latents = model.unet.output[0].save()
+        assert latents.dtype == torch.bfloat16
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    def test_a_name_loads_with_a_device_map(self):
+        # How an NDIF server loads a deployment across cards.
+        model = DiffusionModel(REPO, dispatch=True, dtype="nf4", device_map="balanced")
+        assert model.pipeline.hf_device_map
+
+    def test_fp8_is_refused(self):
+        with pytest.raises(ValueError, match="no backend"):
+            DiffusionModel(REPO, dispatch=True, dtype="fp8")
 
 
 class TestSeed:
