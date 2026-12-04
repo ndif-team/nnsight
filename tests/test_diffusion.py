@@ -204,7 +204,8 @@ class TestTask:
         assert type(server.pipeline).__name__ == "StableDiffusionInpaintPipeline"
         assert server._module.pipeline is server.pipeline
         for name, component in loaded.components.items():
-            assert server.pipeline.components[name] is component
+            shared = server.pipeline.components[name] is component
+            assert shared == (name != "scheduler")
 
         server._remoteable_set_env({"task": None})
         assert server.pipeline is loaded and server._module.pipeline is loaded
