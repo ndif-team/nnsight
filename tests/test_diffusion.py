@@ -7,8 +7,8 @@ step, ``generate`` to the pipeline's default), running a single component direct
 reproducibility, multi-prompt batching via ``DiffusionBatcher``
 (classifier-free-guidance doubling and ``num_images_per_prompt``),
 ``task=``, which loads the weights for a task other than the one the repo
-declares, and the load kwargs (``dtype=``, ``device=``, the lazy build's,
-a loaded pipeline).
+declares, the load kwargs (``dtype=``, ``device=``, the lazy build's,
+a loaded pipeline), and quantization names in ``dtype=``.
 """
 
 
@@ -286,6 +286,29 @@ class TestLoadKwargs:
         monkeypatch.setattr(diffusers, "__version__", "0.39.1")
         with pytest.raises(RuntimeError, match="0.40.0"):
             DiffusionModel(REPO)
+
+
+class TestQuantization:
+    @torch.no_grad()
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    @pytest.mark.parametrize(
+        "name,linear,compute",
+        [("nf4", "Linear4bit", torch.bfloat16), ("int8", "Linear8bitLt", torch.float16)],
+    )
+    def test_a_name_quantizes_every_component(self, name, linear, compute):
+        lazy = DiffusionModel(REPO, dtype=name)
+        model = DiffusionModel(REPO, dispatch=True, dtype=name, device=0)
+        modules = list(model._module.named_modules())
+        assert [path for path, _ in modules] == [path for path, _ in lazy._module.named_modules()]
+        assert {type(m).__name__ for _, m in modules if isinstance(m, torch.nn.Linear)} == {linear}
+        assert {p.device for p in model._module.parameters()} == {torch.device("cuda:0")}
+        with model.trace(PROMPT, **KWARGS):
+            latents = model.unet.output[0].save()
+        assert latents.dtype == compute
+
+    def test_fp8_is_refused(self):
+        with pytest.raises(ValueError, match="no backend"):
+            DiffusionModel(REPO, dispatch=True, dtype="fp8")
 
 
 class TestSeed:

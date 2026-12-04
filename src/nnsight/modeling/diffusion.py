@@ -214,7 +214,9 @@ class DiffusionModel(HuggingFaceModel):
         **kwargs: Forwarded to the mixin chain and, on dispatch, to
             ``from_pretrained``. ``device=`` moves the loaded pipeline to one
             device (an int is a CUDA index). ``dtype=`` (or ``torch_dtype=``) is
-            a ``torch.dtype``, its name, or diffusers' per-component dict. The
+            a ``torch.dtype``, its name, diffusers' per-component dict, or a
+            bitsandbytes quantization name (``"nf4"``, ``"int8"``, ...), which
+            quantizes every module component. The
             lazy build reads every config with ``cache_dir``, ``token``,
             ``local_files_only``, ``force_download`` and ``proxies``, and a kwarg
             naming a component is used in place of building it (``None`` leaves
@@ -337,7 +339,21 @@ class DiffusionModel(HuggingFaceModel):
     def _load(
         self, repo_id: str, *args: Any, device: Any = None, **kwargs: Any
     ) -> torch.nn.Module:
-        from .quantization import _torch_dtype
+        from diffusers import PipelineQuantizationConfig
+
+        from .quantization import QUANTIZATIONS, _torch_dtype, quantization, resolve_load_kwargs
+
+        fmt = quantization(kwargs.get("dtype", kwargs.get("torch_dtype")))
+        if fmt is QUANTIZATIONS["fp8"]:
+            raise ValueError("diffusers has no backend for dtype='fp8'; use 'nf4' or 'int8'.")
+        kwargs = resolve_load_kwargs(kwargs)
+        if fmt is not None:
+            # diffusers' `from_pretrained` refuses any config but a pipeline-level one.
+            config = kwargs["quantization_config"]
+            kwargs["quantization_config"] = PipelineQuantizationConfig(
+                quant_backend="bitsandbytes_4bit" if config.load_in_4bit else "bitsandbytes_8bit",
+                quant_kwargs=config.to_dict(),
+            )
 
         # diffusers reads a dtype name as float32 and deprecates `torch_dtype`.
         dtype = kwargs.pop("dtype", kwargs.pop("torch_dtype", None))

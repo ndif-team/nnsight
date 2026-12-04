@@ -1,9 +1,9 @@
 ---
 title: Quantization
 one_liner: Hold a model's weights in 4 or 8 bits by naming the format where you would name a dtype — activations, module paths, and traces are unchanged.
-tags: [models, transformers, quantization, bitsandbytes, memory, 4-bit, 8-bit]
-related: [docs/models/transformers-model.md, docs/models/tensor-parallel.md, docs/models/index.md, docs/remote/index.md]
-sources: [src/nnsight/modeling/quantization.py, src/nnsight/modeling/mixins/remotable.py, tests/test_quantization.py]
+tags: [models, transformers, diffusers, quantization, bitsandbytes, memory, 4-bit, 8-bit]
+related: [docs/models/transformers-model.md, docs/models/diffusion-model.md, docs/models/tensor-parallel.md, docs/models/index.md, docs/remote/index.md]
+sources: [src/nnsight/modeling/quantization.py, src/nnsight/modeling/diffusion.py, src/nnsight/modeling/mixins/remotable.py, tests/test_quantization.py, tests/test_diffusion.py]
 ---
 
 # Quantization
@@ -159,7 +159,8 @@ answer for an MoE that does not fit; see
 transformers raises `ImportError` naming whichever is missing when the load
 reaches the quantizer.
 
-A GPU is not required: bitsandbytes quantizes and runs `nf4` and `int8` on CPU.
+A `TransformersModel` needs no GPU: bitsandbytes quantizes and runs `nf4` and
+`int8` on CPU.
 What the quantizers reject is the `meta` device.
 
 That refusal is why `dispatch=False` is still fine: the **meta build ignores the
@@ -189,6 +190,43 @@ ValueError: Could not load model meta-llama/Llama-3.2-1B with any of the followi
 Use `dtype="nf4"` or `dtype="int8"`. A `quantization_config=BitsAndBytesConfig(...)`
 of your own also still works, though not together with a quantization name:
 passing both raises, since they are two answers to how the weights are held.
+
+## DiffusionModel
+
+`DiffusionModel` takes the names diffusers has a backend for, the bitsandbytes
+ones: `nf4`, `int4`, `4bit`, `fp4`, `int8` and `8bit`. `fp8` raises `ValueError`,
+since diffusers has no backend for transformers' FP8 quantizer.
+
+```python
+from nnsight import DiffusionModel
+
+model = DiffusionModel("stabilityai/stable-diffusion-xl-base-1.0", dtype="nf4", dispatch=True)
+```
+
+**Every module component is quantized**: the denoiser, the text encoders, the VAE,
+and the safety checker where the pipeline has one. bitsandbytes swaps `nn.Linear`
+only, so a conv-heavy UNet or VAE shrinks less than the nominal width. GPU memory
+held by the loaded pipeline:
+
+| Pipeline | `bfloat16` | `int8` | `nf4` |
+|---|---|---|---|
+| `stable-diffusion-v1-5/stable-diffusion-v1-5` | 2.58 GiB | 1.96 GiB | 1.69 GiB |
+| `stabilityai/stable-diffusion-xl-base-1.0` | 6.57 GiB | 3.83 GiB | 2.55 GiB |
+
+The SD 1.5 VAE holds 0.15 GiB in all three. NDIF sizes a deployment as the
+name's bytes per weight times the weight count, which gives 0.64 GiB for SD 1.5 at
+`nf4`, under 40% of what it holds.
+
+diffusers' bitsandbytes backend needs a GPU. The pipeline loads onto the current
+CUDA device, and `device=` moves it from there. A
+`quantization_config=PipelineQuantizationConfig(...)` of your own goes to diffusers
+unchanged, though not together with a quantization name.
+
+**SDXL fails at `int8` when it decodes.** `int8` computes in float16, the SDXL
+pipeline casts its VAE to float32 for the decode, and diffusers refuses to cast a
+quantized model: `ValueError: Casting a quantized model to a new dtype is
+unsupported`. Every pipeline that reads the VAE's `force_upcast` does the same. Use
+`nf4`.
 
 ## On NDIF
 
