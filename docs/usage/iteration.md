@@ -44,20 +44,28 @@ with model.generate("Hello", max_new_tokens=3, do_sample=False) as tracer:
 
 ## Selecting steps
 
-The selector is a slice, an int, or a list; only the loop header changes:
+The selector is a slice, an int, or a list. These are alternative loop headers:
 
 ```python
 with model.generate("Hello", max_new_tokens=5, do_sample=False) as tracer:
     out = nnsight.save([])
-    for step in tracer.iter[1:3]:      # steps 1 and 2
-    # for step in tracer.iter[0]:          only the prefill step
-    # for step in tracer.iter[[0, 2, 4]]:  those steps only
+    for step in tracer.iter[1:3]:
         out.append(model.lm_head.output)
 ```
 
+| Loop header | Selected steps |
+|---|---|
+| `for step in tracer.iter[1:3]:` | 1 and 2 |
+| `for step in tracer.iter[0:5:2]:` | 0, 2, and 4 |
+| `for step in tracer.iter[::2]:` | Every other step, until the run ends |
+| `for step in tracer.iter[0]:` | Only step 0 |
+| `for step in tracer.iter[[0, 2, 4]]:` | Steps 0, 2, and 4 |
+
 `step` is a plain int, so `if step == 2:` inside the body targets one step of a
 wider loop. Negative steps raise `ValueError` (`tracer.iter step cannot be
-negative: -1`); there is no "last step" shorthand.
+negative: -1`); there is no "last step" shorthand. A zero slice step raises
+`ValueError`, and negative slice steps are unsupported because model occurrences
+are reached in ascending order.
 
 `with tracer.iter[...]:` (the block form) is deprecated
 (`NNsightDeprecationWarning`); unlike the loop it silently truncates an over-run
