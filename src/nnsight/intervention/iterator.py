@@ -23,6 +23,7 @@ it wants — the running [`Mediator`][nnsight.intervention.interleaver.Mediator]
 from __future__ import annotations
 
 import warnings
+from operator import index
 from types import CodeType
 from typing import TYPE_CHECKING, Iterator
 
@@ -56,7 +57,8 @@ class Iterations(Tracer):
 
     The occurrences are chosen by indexing:
 
-    * a slice — ``tracer.iter[:3]`` is steps 0–2, ``tracer.iter[2:5]`` is 2–4;
+    * a slice — ``tracer.iter[:3]`` is steps 0–2, ``tracer.iter[2:5]`` is 2–4,
+      and ``tracer.iter[0:6:2]`` is 0, 2, 4;
     * an int — ``tracer.iter[2]`` is just step 2;
     * a list — ``tracer.iter[[0, 2, 4]]`` is those steps only (the skipped
       occurrences still advance the model's per-location count, so index 2 binds
@@ -87,6 +89,7 @@ class Iterations(Tracer):
         start: First occurrence index for a range; ignored when ``steps`` is set.
         stop: One past the last for a range, or ``None`` to run open-ended.
         steps: An explicit list of occurrence indices, or ``None`` for a range.
+        stride: Distance between occurrence indices for a range.
     """
 
     def __init__(
@@ -94,16 +97,24 @@ class Iterations(Tracer):
         start: int = 0,
         stop: int | None = None,
         steps: list[int] | None = None,
+        stride: int = 1,
     ) -> None:
         super().__init__()
+        stride = index(stride)
+        if stride == 0:
+            raise ValueError("tracer.iter slice step cannot be zero")
+        if stride < 0:
+            raise ValueError("tracer.iter slice step cannot be negative")
         self.start = start
         self.stop = stop
         self.steps = steps
+        self.stride = stride
 
     def __getitem__(self, key: slice | int | list[int]) -> Iterations:
-        """Select occurrences via ``[:n]`` / ``[a:b]`` / ``[i]`` / ``[[i, j, ...]]``."""
+        """Select occurrences via slices, an integer, or an explicit list."""
         if isinstance(key, slice):
-            return Iterations(key.start or 0, key.stop)
+            stride = 1 if key.step is None else index(key.step)
+            return Iterations(key.start or 0, key.stop, stride=stride)
         if isinstance(key, (list, tuple)):
             return Iterations(steps=list(key))
         return Iterations(key, key + 1)
@@ -116,7 +127,7 @@ class Iterations(Tracer):
         step = self.start
         while self.stop is None or step < self.stop:
             yield step
-            step += 1
+            step += self.stride
 
     def __iter__(self) -> Iterator[int]:
         """Walk the running mediator's ``iteration`` across the selected steps.
