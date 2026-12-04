@@ -411,31 +411,32 @@ class DiffusionModel(HuggingFaceModel):
         return 1
 
     def _batch(self, invokes: list, fn: Any) -> tuple:
-        """Join the invokes' per-prompt keywords into one pipeline call.
+        """Join the invokes' ``_ROW_KEYWORDS`` into one pipeline call.
 
-        Each keyword in ``_ROW_KEYWORDS`` is joined across invokes: tensors
-        concatenate on dim 0, anything else becomes one list with an entry per row
-        (a single value in an invoke of N prompts is repeated N times). Every other
-        keyword is a call argument, and a later invoke's wins. A per-prompt keyword
-        that some invokes give and others leave out raises ``ValueError``.
+        Tensors concatenate on dim 0; anything else becomes one list with an entry per
+        row, a single value in an invoke of N prompts repeated N times. Every other
+        keyword is a call argument, and a later invoke's wins. Across two or more
+        invokes a list or tensor must hold one entry per prompt of its invoke; a lone
+        invoke's passes as given, since diffusers takes some lists that are not per
+        prompt (MultiControlNet's ``image=[canny, depth]``).
         """
         sizes = [self._batch_size(*inputs, **kwargs) for inputs, kwargs in invokes]
         calls = [
             {**kwargs, "prompt": inputs[0]} if inputs else kwargs
             for inputs, kwargs in invokes
         ]
-        forward: dict = {}
-        for kwargs in calls:
-            forward.update({k: v for k, v in kwargs.items() if k not in _ROW_KEYWORDS})
+        forward = {k: v for kwargs in calls for k, v in kwargs.items() if k not in _ROW_KEYWORDS}
         for key in _ROW_KEYWORDS:
             values = [kwargs.get(key) for kwargs in calls]
             if all(value is None for value in values):
                 continue
             if any(value is None for value in values):
-                raise ValueError(
-                    f"{key!r} is given in some invokes and not in others; give it in "
-                    "every invoke or in none."
-                )
+                raise ValueError(f"{key!r} is given in some invokes and not others")
+            if len(calls) > 1 and any(
+                isinstance(value, (list, tuple, torch.Tensor)) and len(value) != size
+                for value, size in zip(values, sizes)
+            ):
+                raise ValueError(f"{key!r} does not hold one entry per prompt of its invoke")
             if isinstance(values[0], torch.Tensor):
                 forward[key] = torch.cat(values, dim=0)
                 continue

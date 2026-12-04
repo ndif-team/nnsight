@@ -578,7 +578,7 @@ class TestBatching:
         assert bool((dog != 0).any())
 
     @torch.no_grad()
-    def test_negative_prompt_per_invoke(self, sd):
+    def test_each_invoke_encodes_its_own_negative_prompt(self, sd):
         # The text encoder's second call encodes the negative prompts.
         with sd.generate(**KWARGS) as tracer:
             with tracer.invoke("a cat", negative_prompt="blurry"):
@@ -591,7 +591,7 @@ class TestBatching:
         assert not torch.equal(cat[0], pair[0])
 
     @torch.no_grad()
-    def test_prompt_embeds_per_invoke(self, sd):
+    def test_prompt_embeds_reach_their_own_rows(self, sd):
         dim = sd.unet.config.cross_attention_dim
         embeds = torch.randn(2, 4, dim)
         attn = sd.unet.mid_block.attentions[0].transformer_blocks[0].attn2
@@ -610,6 +610,14 @@ class TestBatching:
                 with tracer.invoke("a cat"):
                     pass
                 with tracer.invoke(prompt_embeds=torch.randn(1, 4, dim)):
+                    pass
+
+    def test_a_list_without_one_entry_per_prompt_raises(self, sd):
+        with pytest.raises(ValueError, match="'negative_prompt'"):
+            with sd.generate(**KWARGS) as tracer:
+                with tracer.invoke("a cat", negative_prompt=["n1", "n2"]):
+                    pass
+                with tracer.invoke(["a dog", "a fox"], negative_prompt=["z"]):
                     pass
 
 
