@@ -74,6 +74,8 @@ class _PipelineModule(torch.nn.Module):
         # `loaded` is what `DiffusionModel._remoteable_set_env` switches back to.
         self.pipeline = pipeline
         self.loaded = pipeline
+        # Where `HuggingFaceModel` reads the repo id of a module it is handed.
+        self.name_or_path = pipeline.name_or_path
         for name, component in pipeline.components.items():
             if isinstance(component, torch.nn.Module):
                 self.add_module(name, component)
@@ -99,6 +101,16 @@ class _PipelineModule(torch.nn.Module):
         if total > 1:
             return [torch.Generator(device).manual_seed(seed + i) for i in range(total)]
         return torch.Generator(device).manual_seed(seed)
+
+
+#: The pipeline call's keywords that hold one entry per prompt.
+_ROW_KEYWORDS = (
+    "prompt", "prompt_2", "prompt_3",
+    "negative_prompt", "negative_prompt_2", "negative_prompt_3",
+    "image", "mask_image", "control_image",
+    "prompt_embeds", "negative_prompt_embeds",
+    "pooled_prompt_embeds", "negative_pooled_prompt_embeds",
+)
 
 
 class DiffusionBatcher(Batcher):
@@ -160,7 +172,7 @@ class DiffusionBatcher(Batcher):
             uncond, cond = edited.chunk(2, dim=0)
             full = self._splice(full, start, size, uncond)
             return self._splice(full, start + self.image_total, size, cond)
-        return full
+        return edited
 
     @staticmethod
     def _splice(
@@ -193,18 +205,21 @@ class DiffusionModel(HuggingFaceModel):
     tokenizer, ...) load normally, and a meta pipeline of the same shape is
     assembled from them.
 
-    Requires the optional ``diffusers`` package.
+    Requires the optional ``diffusers`` package, 0.40 or later.
 
     Args:
-        repo_id: A ``diffusers`` pipeline repo id (or local path) to load.
+        repo_id: A ``diffusers`` pipeline repo id (or local path) to load, or a
+            loaded ``DiffusionPipeline`` to wrap.
         *args: Forwarded to the mixin chain.
         task: What to load the weights for: ``"text-to-image"``,
             ``"image-to-image"``, ``"inpainting"`` or ``"text-to-audio"``, each
             loaded through diffusers' ``AutoPipelineFor*`` class for it. ``None``
             loads the class the repo's ``model_index.json`` declares.
         **kwargs: Forwarded to the mixin chain and, on dispatch, to
-            ``from_pretrained``. ``rename=`` exposes components
-            under different envoy names (e.g. ``{"unet": "denoiser"}``);
+            ``from_pretrained``. ``device=`` moves the loaded pipeline to one
+            device; ``dtype=`` (or ``torch_dtype=``) also takes a dtype name or a
+            quantization name (``"nf4"``, ``"int8"``, ...). ``rename=`` exposes
+            components under different envoy names (e.g. ``{"unet": "denoiser"}``);
             ``dispatch=True`` loads real weights immediately instead of building
             lazily on the meta device.
 
@@ -222,12 +237,23 @@ class DiffusionModel(HuggingFaceModel):
     def __init__(
         self, repo_id: Any, *args: Any, task: str | None = None, **kwargs: Any
     ) -> None:
+        import diffusers
+        from packaging.version import Version
+
+        if Version(diffusers.__version__) < Version("0.40.0"):
+            raise RuntimeError(
+                f"DiffusionModel needs diffusers >= 0.40.0, but {diffusers.__version__} "
+                "is installed."
+            )
         if task is not None and task not in _TASKS:
             raise ValueError(
                 f"DiffusionModel has no task {task!r}; the tasks are {list(_TASKS)}."
             )
         self.pipeline = None
         self.task = task
+        # The mixins wrap an `nn.Module` and load anything else as a repo id.
+        if isinstance(repo_id, diffusers.DiffusionPipeline):
+            repo_id = _PipelineModule(repo_id)
         super().__init__(repo_id, *args, **kwargs)
 
     def _pipeline_class(self, task: str | None) -> type:
@@ -240,26 +266,38 @@ class DiffusionModel(HuggingFaceModel):
 
     # -- loading -------------------------------------------------------------
 
-    def _meta_pipeline(self, repo_id: str) -> "DiffusionPipeline":
+    def _meta_pipeline(self, repo_id: str, **kwargs: Any) -> "DiffusionPipeline":
         # Build the pipeline component-by-component so no weights are loaded:
         # module components come from their config on meta (see MetaDevice),
         # everything else (schedulers, tokenizers, processors) loads normally.
         import diffusers
 
-        config = diffusers.DiffusionPipeline.load_config(
-            repo_id, revision=self.revision
-        )
+        # Only the Hub kwargs: a tokenizer keeps any kwarg it does not know as
+        # an init kwarg.
+        fetch = {
+            k: v
+            for k, v in kwargs.items()
+            if k in ("cache_dir", "token", "local_files_only", "force_download", "proxies")
+        }
+        fetch["revision"] = self.revision
+        config = diffusers.DiffusionPipeline.load_config(repo_id, **fetch)
         # The declared class whatever the task: an Auto class cannot be
         # constructed, and every task's class takes the same components.
         pipeline_cls = getattr(diffusers, config["_class_name"])
 
         expected = set(inspect.signature(pipeline_cls.__init__).parameters) - {"self"}
 
-        components: dict[str, Any] = {}
+        # Every constructor argument, as `from_pretrained` passes them on.
+        components: dict[str, Any] = {k: v for k, v in kwargs.items() if k in expected}
         for name, spec in config.items():
             # Each component is recorded as [library_name, class_name]; scalars
             # like `_class_name` or `requires_safety_checker` aren't components.
-            if name.startswith("_") or not isinstance(spec, list) or name not in expected:
+            if (
+                name in components
+                or name.startswith("_")
+                or not isinstance(spec, list)
+                or name not in expected
+            ):
                 continue
             library, class_name = spec
             klass = _resolve_component_class(library, class_name)
@@ -268,24 +306,22 @@ class DiffusionModel(HuggingFaceModel):
                 # would for a disabled one (e.g. a safety checker).
                 components[name] = None
                 continue
-            components[name] = self._build_component(klass, repo_id, name)
+            components[name] = self._build_component(klass, repo_id, name, fetch)
 
         return pipeline_cls(**components)
 
-    def _build_component(self, klass: type, repo_id: str, name: str) -> Any:
+    def _build_component(self, klass: type, repo_id: str, name: str, fetch: dict) -> Any:
         import transformers
 
         # Module components carry the weights, so build them empty from config.
         if isinstance(klass, type) and issubclass(klass, torch.nn.Module):
             if hasattr(klass, "from_config") and hasattr(klass, "load_config"):
                 # diffusers ModelMixin / ConfigMixin.
-                sub_config = klass.load_config(
-                    repo_id, subfolder=name, revision=self.revision
-                )
+                sub_config = klass.load_config(repo_id, subfolder=name, **fetch)
                 return klass.from_config(sub_config)
             # transformers PreTrainedModel.
             sub_config = transformers.AutoConfig.from_pretrained(
-                repo_id, subfolder=name, revision=self.revision
+                repo_id, subfolder=name, **fetch
             )
             return klass._from_config(sub_config)
 
@@ -293,17 +329,64 @@ class DiffusionModel(HuggingFaceModel):
         # fully, on a real device: their constructors may move buffers around,
         # which a meta tensor can't do.
         with MetaDevice.real():
-            return klass.from_pretrained(repo_id, subfolder=name, revision=self.revision)
+            return klass.from_pretrained(repo_id, subfolder=name, **fetch)
 
     def _load_meta(self, repo_id: str, *args: Any, **kwargs: Any) -> torch.nn.Module:
-        self.pipeline = self._meta_pipeline(repo_id)
+        self.pipeline = self._meta_pipeline(repo_id, **kwargs)
         return _PipelineModule(self.pipeline)
 
-    def _load(self, repo_id: str, *args: Any, **kwargs: Any) -> torch.nn.Module:
+    def _load(
+        self, repo_id: str, *args: Any, device: Any = None, **kwargs: Any
+    ) -> torch.nn.Module:
+        import diffusers
+
+        from .quantization import QUANTIZATIONS, _torch_dtype, quantization, resolve_load_kwargs
+
+        fmt = quantization(kwargs.get("dtype", kwargs.get("torch_dtype")))
+        if fmt is QUANTIZATIONS["fp8"]:
+            raise ValueError("diffusers has no backend for dtype='fp8'; use 'nf4' or 'int8'.")
+        kwargs = resolve_load_kwargs(kwargs)
+        if fmt is not None:
+            # diffusers' `from_pretrained` refuses any config but a pipeline-level one.
+            config = kwargs["quantization_config"]
+            kwargs["quantization_config"] = diffusers.PipelineQuantizationConfig(
+                quant_backend="bitsandbytes_4bit" if config.load_in_4bit else "bitsandbytes_8bit",
+                quant_kwargs=config.to_dict(),
+                # Not the VAE: pipelines cast it to float32 (`force_upcast`), which a
+                # quantized model refuses. The other conditions keep diffusers from warning.
+                components_to_quantize=[
+                    name
+                    for name, spec in diffusers.DiffusionPipeline.load_config(
+                        repo_id, revision=self.revision, **kwargs
+                    ).items()
+                    if isinstance(spec, list) and spec[0] and name not in kwargs and name != "vae"
+                ],
+            )
+
+        # diffusers reads a dtype name as float32.
+        for key in ("dtype", "torch_dtype"):
+            if isinstance(kwargs.get(key), str):
+                kwargs[key] = _torch_dtype(kwargs[key])
         self.pipeline = self._pipeline_class(self.task).from_pretrained(
             repo_id, revision=self.revision, **kwargs
         )
+        if fmt is not None and device is None and kwargs.get("device_map") is None:
+            # Where bitsandbytes put the quantized components; the VAE loaded on CPU.
+            device = torch.cuda.current_device()
+        # diffusers' `from_pretrained` takes no `device`.
+        if device is not None:
+            self.pipeline.to(device)
         return _PipelineModule(self.pipeline)
+
+    def _wrap(
+        self, module: _PipelineModule, *args: Any, device: Any = None, **kwargs: Any
+    ) -> torch.nn.Module:
+        if self.task is not None:
+            module.pipeline = self._pipeline_class(self.task).from_pipe(module.loaded)
+        self.pipeline = module.pipeline
+        if device is not None:
+            self.pipeline.to(device)
+        return module
 
     # -- running -------------------------------------------------------------
 
@@ -394,26 +477,39 @@ class DiffusionModel(HuggingFaceModel):
         return 1
 
     def _batch(self, invokes: list, fn: Any) -> tuple:
-        """Merge invokes' prompts (or ``prompt_embeds``) into one pipeline call."""
-        prompts: list = []
-        embeds: list = []
-        forward: dict = {}
-        for inputs, kwargs in invokes:
-            data = inputs[0] if inputs else kwargs.get("prompt")
-            embed = kwargs.get("prompt_embeds")
-            if embed is not None:
-                embeds.append(embed if embed.ndim == 3 else embed.unsqueeze(0))
-            elif isinstance(data, str):
-                prompts.append(data)
-            elif data is not None:
-                prompts.extend(data)
-            forward.update(
-                {k: v for k, v in kwargs.items() if k not in ("prompt", "prompt_embeds")}
-            )
-        if embeds:
-            forward["prompt_embeds"] = torch.cat(embeds, dim=0)
-        else:
-            forward["prompt"] = prompts
+        """Join the invokes' ``_ROW_KEYWORDS`` into one pipeline call.
+
+        Tensors concatenate on dim 0; anything else becomes one list with an entry per
+        row, a single value in an invoke of N prompts repeated N times. Every other
+        keyword is a call argument, and a later invoke's wins. Across two or more
+        invokes a list or tensor must hold one entry per prompt of its invoke; a lone
+        invoke's passes as given, since diffusers takes some lists that are not per
+        prompt (MultiControlNet's ``image=[canny, depth]``).
+        """
+        sizes = [self._batch_size(*inputs, **kwargs) for inputs, kwargs in invokes]
+        calls = [
+            {**kwargs, "prompt": inputs[0]} if inputs else kwargs
+            for inputs, kwargs in invokes
+        ]
+        forward = {k: v for kwargs in calls for k, v in kwargs.items() if k not in _ROW_KEYWORDS}
+        for key in _ROW_KEYWORDS:
+            values = [kwargs.get(key) for kwargs in calls]
+            if all(value is None for value in values):
+                continue
+            if any(value is None for value in values):
+                raise ValueError(f"{key!r} is given in some invokes and not others")
+            if len(calls) > 1 and any(
+                isinstance(value, (list, tuple, torch.Tensor)) and len(value) != size
+                for value, size in zip(values, sizes)
+            ):
+                raise ValueError(f"{key!r} does not hold one entry per prompt of its invoke")
+            if isinstance(values[0], torch.Tensor):
+                forward[key] = torch.cat(values, dim=0)
+                continue
+            joined: list = []
+            for value, size in zip(values, sizes):
+                joined.extend(value if isinstance(value, (list, tuple)) else [value] * size)
+            forward[key] = joined
         return tuple(), forward
 
     # -- remote --------------------------------------------------------------

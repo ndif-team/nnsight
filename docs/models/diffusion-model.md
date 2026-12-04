@@ -20,27 +20,30 @@ from nnsight import DiffusionModel
 sd = DiffusionModel("stabilityai/stable-diffusion-2-1", dispatch=True)
 ```
 
+`DiffusionModel` needs diffusers 0.40 or later.
+
 ### Constructor
 
 ```python
 DiffusionModel(
-    repo_id,
+    repo_id,                # repo id, or a loaded DiffusionPipeline
     *,
     task=None,              # "image-to-image", "inpainting", ...
     revision=None,          # git branch / tag / commit
     dispatch=False,         # True = load real weights now; False = lazy meta build
     rename=None,            # dict of module-path aliases
-    **kwargs,               # forwarded to from_pretrained()
+    **kwargs,               # forwarded to from_pretrained(), except device=
 )
 ```
 
 | Parameter | Description |
 |-----------|-------------|
-| `repo_id` | HuggingFace repo id (e.g. `"stabilityai/stable-diffusion-2-1"`, `"black-forest-labs/FLUX.1-schnell"`). |
+| `repo_id` | HuggingFace repo id (e.g. `"stabilityai/stable-diffusion-2-1"`, `"black-forest-labs/FLUX.1-schnell"`), a local path, or a loaded `DiffusionPipeline`, whose `name_or_path` becomes `model.repo_id`. A loaded pipeline is moved by `device=` and switched to the class of `task=`; `dtype=` is not applied to it. |
 | `task` | What to load the weights for: `"text-to-image"`, `"image-to-image"`, `"inpainting"` or `"text-to-audio"`. Default `None` loads the class the repo's `model_index.json` declares. See [A different task from the same weights](#a-different-task-from-the-same-weights). |
 | `dispatch` | `True` loads real weights via `from_pretrained` during `__init__`. `False` (default) builds a meta pipeline: each `nn.Module` component from its config on the `meta` device, light components (schedulers, tokenizers) loaded normally (`_build_component`). |
 | `rename` | Module-path aliases, e.g. `{"unet": "denoiser"}`. |
-| `torch_dtype`, `safety_checker=None`, `variant`, ... | Forwarded to `from_pretrained` for real loading. |
+| `dtype`, `device` | See [Precision and placement](#precision-and-placement). |
+| `device_map`, `variant`, `safety_checker=None`, ... | Forwarded to `from_pretrained`. The lazy build reads every config with `cache_dir`, `token`, `local_files_only` and `force_download`, and a kwarg naming a component is used there too: `unet=my_unet` in place of building it, `None` to leave it out (`text_encoder_3=None`). |
 
 ### A different task from the same weights
 
@@ -62,18 +65,13 @@ Each task loads through diffusers' `AutoPipelineFor*` class for it, which picks 
 
 ### Precision and placement
 
-Precision goes by **`torch_dtype=`**, diffusers' spelling, since the keyword is forwarded to `DiffusionPipeline.from_pretrained` untouched. `dtype=`, which is what `TransformersModel` takes, is accepted and ignored:
+`dtype=` is a `torch.dtype` or its name (`"bfloat16"`, `"torch.float16"`). `torch_dtype=` is the same keyword. A quantization name (`"nf4"`, `"int8"`, ...) loads the pipeline quantized on the current GPU; see [Quantization](quantization.md#diffusionmodel).
+
+`device=` (`"cuda"`, `"cuda:1"`, `0`) moves the loaded pipeline to one device. With neither `device=` nor `device_map=`, an unquantized pipeline loads on CPU. `device_map=` goes to diffusers unchanged. The lazy build does not apply the dtype.
 
 ```python
-DiffusionModel(REPO, torch_dtype=torch.float16, dispatch=True).unet.dtype   # torch.float16
-DiffusionModel(REPO, dtype=torch.float16, dispatch=True).unet.dtype         # torch.float32
-```
-
-Placement follows diffusers too, and is the reverse of `TransformersModel`: `device_map="cuda"` puts the pipeline on the GPU, and `device=` is accepted and ignored. With neither, the pipeline loads on CPU.
-
-```python
-DiffusionModel(REPO, device_map="cuda", dispatch=True).unet.device   # cuda:0
-DiffusionModel(REPO, device="cuda", dispatch=True).unet.device       # cpu
+model = DiffusionModel(REPO, dtype="bfloat16", device="cuda", dispatch=True)
+model.unet.dtype, model.unet.device   # torch.bfloat16, cuda:0
 ```
 
 ## Canonical pattern
@@ -144,7 +142,21 @@ with sd.generate(num_inference_steps=2, output_type="np") as tracer:
 # a.shape[0] == 2 and b.shape[0] == 2  (each invoke sees its own uncond + cond rows)
 ```
 
-With `num_images_per_prompt=2`, each invoke's denoiser view is `2 images x guidance = 4` rows. Edits stay isolated to their invoke — zeroing one prompt's denoiser rows leaves the other prompt's rows untouched.
+With `num_images_per_prompt=2` on the trace call, each invoke's denoiser view is `2 images x guidance = 4` rows. Edits stay isolated to their invoke — zeroing one prompt's denoiser rows leaves the other prompt's rows untouched.
+
+An invoke also takes the pipeline keywords that hold one entry per prompt: `prompt` and `negative_prompt` with their `_2` and `_3` forms, `image`, `mask_image`, `control_image`, and `prompt_embeds` and `pooled_prompt_embeds` with their `negative_` forms. They are joined across invokes in row order. A single string or image covers every prompt of its invoke; a list or a tensor holds one entry per prompt, and tensors are concatenated on dim 0:
+
+```python
+with sd.generate(num_inference_steps=2, output_type="np") as tracer:
+    with tracer.invoke("a cat", negative_prompt="blurry"):
+        a = sd.unet.output[0].save()
+    with tracer.invoke(["a dog", "a fox"], negative_prompt="dark"):
+        b = sd.unet.output[0].save()
+```
+
+Giving such a keyword in some invokes only, or a list or tensor whose length is not its invoke's prompt count, raises `ValueError`. Keywords on the trace call itself (`sd.trace(strength=0.6)`) go to the pipeline as they are, so give the per-prompt ones in the invokes.
+
+Narrowing knows three layouts of a denoiser tensor: one row per prompt, one row per image, and twice that under guidance. A tensor whose leading dim matches none of them is not split, so every invoke reads all of it. InstructPix2Pix triples its denoiser batch for guidance, so there each invoke reads every prompt's rows.
 
 The *pipeline result object* cannot be read per invoke in a batched trace; read component tensors like `sd.unet.output[0]` inside each invoke.
 

@@ -1,9 +1,9 @@
 ---
 title: Quantization
 one_liner: Hold a model's weights in 4 or 8 bits by naming the format where you would name a dtype — activations, module paths, and traces are unchanged.
-tags: [models, transformers, quantization, bitsandbytes, memory, 4-bit, 8-bit]
-related: [docs/models/transformers-model.md, docs/models/tensor-parallel.md, docs/models/index.md, docs/remote/index.md]
-sources: [src/nnsight/modeling/quantization.py, src/nnsight/modeling/mixins/remotable.py, tests/test_quantization.py]
+tags: [models, transformers, diffusers, quantization, bitsandbytes, memory, 4-bit, 8-bit]
+related: [docs/models/transformers-model.md, docs/models/diffusion-model.md, docs/models/tensor-parallel.md, docs/models/index.md, docs/remote/index.md]
+sources: [src/nnsight/modeling/quantization.py, src/nnsight/modeling/diffusion.py, src/nnsight/modeling/mixins/remotable.py, tests/test_quantization.py, tests/test_diffusion.py]
 ---
 
 # Quantization
@@ -107,7 +107,9 @@ can measure and buys back most of the time.
 > embeddings, norms and the LM head stay 16-bit in every format here, and the
 > format stores a scale per block. Llama-3.2-1B at `nf4` takes 1.00 GB where 0.5
 > bytes/weight predicts 0.58; counting the embeddings at 2 bytes and the rest at
-> the format's width predicts 0.94. Measure when it matters.
+> the format's width predicts 0.94. A diffusion pipeline is further off: SD 1.5 at
+> `nf4` holds 1.69 GiB where 0.5 bytes/weight predicts 0.64. Measure when it
+> matters.
 
 ## Compute dtype
 
@@ -156,16 +158,17 @@ answer for an MoE that does not fit; see
 ## Requirements
 
 `pip install bitsandbytes accelerate`. Neither is a dependency of nnsight, and
-transformers raises `ImportError` naming whichever is missing when the load
-reaches the quantizer.
+transformers (diffusers, for a `DiffusionModel`) raises `ImportError` naming
+whichever is missing when the load reaches the quantizer.
 
-A GPU is not required: bitsandbytes quantizes and runs `nf4` and `int8` on CPU.
-What the quantizers reject is the `meta` device.
+A `TransformersModel` needs no GPU: bitsandbytes quantizes and runs `nf4` and
+`int8` on CPU. A `DiffusionModel` does: diffusers' bitsandbytes backend raises
+without one. What the quantizers reject is the `meta` device.
 
 That refusal is why `dispatch=False` is still fine: the **meta build ignores the
-quantization** and builds the architecture at the compute dtype, which is what
-makes the lazy path work and what lets a client model a checkpoint a server holds
-quantized. The weights are only quantized when they are actually loaded.
+quantization**, which is what makes the lazy path work and what lets a client model
+a checkpoint a server holds quantized; a `TransformersModel` builds it at the
+compute dtype. The weights are only quantized when they are actually loaded.
 
 ## Names that are not formats
 
@@ -190,11 +193,31 @@ Use `dtype="nf4"` or `dtype="int8"`. A `quantization_config=BitsAndBytesConfig(.
 of your own also still works, though not together with a quantization name:
 passing both raises, since they are two answers to how the weights are held.
 
+## DiffusionModel
+
+`DiffusionModel` takes every name but `fp8`, which raises `ValueError`: `fp8` names
+transformers' own FP8 quantizer, and diffusers has no backend for it.
+
+```python
+from nnsight import DiffusionModel
+
+model = DiffusionModel("stabilityai/stable-diffusion-xl-base-1.0", dtype="nf4", dispatch=True)
+```
+
+**Every module component but the VAE is quantized**: bitsandbytes swaps
+`nn.Linear` only and a VAE has few, and some pipelines cast their VAE to float32,
+which a quantized model refuses. A conv-heavy pipeline shrinks less than the names
+table says: SDXL holds 6.57 GiB at `bfloat16`, 3.84 GiB at `int8` and
+2.56 GiB at `nf4`.
+
+A `quantization_config=PipelineQuantizationConfig(...)` of your own goes to diffusers
+unchanged, though not together with a quantization name.
+
 ## On NDIF
 
-A **client cannot ask for a quantization.** A remote model key is the repo id,
-revision, task and `trust_remote_code`, and says nothing about how the weights are held; the
-deployment decides. A client-side `dtype=` only shapes its own meta build.
+A **client cannot ask for a quantization.** A remote model key says nothing about
+how the weights are held; the deployment decides. A client-side `dtype=` only
+shapes its own meta build.
 
 ## Related
 

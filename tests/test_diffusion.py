@@ -5,9 +5,9 @@ the two run modes (both run the whole pipeline; ``trace`` defaults to one denois
 step, ``generate`` to the pipeline's default), running a single component directly
 (``model.unet.trace(...)``), reading and modifying activations, ``seed=``
 reproducibility, multi-prompt batching via ``DiffusionBatcher``
-(classifier-free-guidance doubling and ``num_images_per_prompt``), and
+(classifier-free-guidance doubling and ``num_images_per_prompt``),
 ``task=``, which loads the weights for a task other than the one the repo
-declares.
+declares, the load kwargs, and quantization names in ``dtype=``.
 """
 
 
@@ -277,6 +277,91 @@ class TestTheTaskInputsReachTheModel:
         assert not numpy.allclose(*results)
 
 
+class TestLoadKwargs:
+    @pytest.mark.parametrize(
+        "kwargs,expected",
+        [
+            ({"dtype": "bfloat16"}, torch.bfloat16),
+            ({"torch_dtype": "torch.float16"}, torch.float16),
+        ],
+    )
+    def test_dtype(self, kwargs, expected):
+        model = DiffusionModel(REPO, dispatch=True, **kwargs)
+        assert model.unet.dtype == expected
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    @pytest.mark.parametrize("loaded", [False, True], ids=["repo", "pipeline"])
+    def test_device_places_every_component(self, loaded):
+        import diffusers
+
+        source = diffusers.DiffusionPipeline.from_pretrained(REPO) if loaded else REPO
+        model = DiffusionModel(source, dispatch=True, device=0)
+        assert {p.device for p in model._module.parameters()} == {torch.device("cuda:0")}
+
+    def test_the_lazy_build_fetches_with_the_hub_kwargs(self, tmp_path):
+        DiffusionModel(REPO, cache_dir=str(tmp_path))
+        assert any(tmp_path.rglob("model_index.json"))
+        fetched = {path.parent.name for path in tmp_path.rglob("*.json")}
+        components = {"unet", "vae", "text_encoder", "tokenizer", "scheduler", "feature_extractor"}
+        assert components <= fetched
+
+    def test_a_component_kwarg_is_used_by_the_lazy_build(self):
+        model = DiffusionModel(REPO, text_encoder=None)
+        lazy = set(model._module._modules)
+        model.dispatch()
+        assert set(model._module._modules) == lazy
+
+    def test_a_loaded_pipeline_is_wrapped(self):
+        import diffusers
+
+        pipeline = diffusers.DiffusionPipeline.from_pretrained(REPO)
+        model = DiffusionModel(pipeline)
+        assert model.pipeline is pipeline and model.unet._module is pipeline.unet
+        assert model.repo_id == REPO
+
+    def test_a_loaded_pipeline_takes_the_task(self):
+        import diffusers
+
+        pipeline = diffusers.DiffusionPipeline.from_pretrained(REPO)
+        model = DiffusionModel(pipeline, task="image-to-image")
+        assert type(model.pipeline).__name__ == "StableDiffusionImg2ImgPipeline"
+        assert model._module.pipeline is model.pipeline
+        assert model._module.loaded is pipeline
+
+    def test_diffusers_below_the_floor_is_refused(self, monkeypatch):
+        import diffusers
+
+        monkeypatch.setattr(diffusers, "__version__", "0.39.1")
+        with pytest.raises(RuntimeError, match="0.40.0"):
+            DiffusionModel(REPO)
+
+
+class TestQuantization:
+    @torch.no_grad()
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    def test_a_name_quantizes_every_component_but_the_vae(self):
+        model = DiffusionModel(REPO, dispatch=True, dtype="nf4")
+
+        def linears(envoy):
+            return {type(m).__name__ for m in envoy._module.modules() if isinstance(m, torch.nn.Linear)}
+
+        assert linears(model.unet) == linears(model.text_encoder) == {"Linear4bit"}
+        assert linears(model.vae) == {"Linear"}
+        with model.trace(PROMPT, **KWARGS):
+            latents = model.unet.output[0].save()
+        assert latents.dtype == torch.bfloat16
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    def test_a_name_loads_with_a_device_map(self):
+        # How an NDIF server loads a deployment across cards.
+        model = DiffusionModel(REPO, dispatch=True, dtype="nf4", device_map="balanced")
+        assert model.pipeline.hf_device_map
+
+    def test_fp8_is_refused(self):
+        with pytest.raises(ValueError, match="no backend"):
+            DiffusionModel(REPO, dispatch=True, dtype="fp8")
+
+
 class TestSeed:
     @torch.no_grad()
     def test_seed_is_reproducible(self, sd):
@@ -339,6 +424,64 @@ class TestBatching:
             with tracer.invoke("a dog"):
                 dog = sd.unet.output[0].save()
         assert bool((dog != 0).any())
+
+    @torch.no_grad()
+    def test_each_invoke_encodes_its_own_negative_prompt(self, sd):
+        # The text encoder's second call encodes the negative prompts.
+        with sd.generate(**KWARGS) as tracer:
+            with tracer.invoke("a cat", negative_prompt="blurry"):
+                for step in tracer.iter[1]:
+                    cat = sd.text_encoder.input.save()
+            with tracer.invoke(["a dog", "a fox"], negative_prompt="dark"):
+                for step in tracer.iter[1]:
+                    pair = sd.text_encoder.input.save()
+        assert torch.equal(pair[0], pair[1])
+        assert not torch.equal(cat[0], pair[0])
+
+    @torch.no_grad()
+    def test_prompt_embeds_reach_their_own_rows(self, sd):
+        dim = sd.unet.config.cross_attention_dim
+        embeds = torch.randn(2, 4, dim)
+        attn = sd.unet.mid_block.attentions[0].transformer_blocks[0].attn2
+        with sd.generate(**KWARGS) as tracer:
+            with tracer.invoke(prompt_embeds=torch.randn(1, 4, dim)):
+                pass
+            with tracer.invoke(prompt_embeds=embeds):
+                seen = attn.inputs[1]["encoder_hidden_states"].save()
+        # Under guidance an invoke's unconditional rows come before its prompts'.
+        assert torch.equal(seen[2:], embeds)
+
+    def test_prompt_in_some_invokes_only_raises(self, sd):
+        dim = sd.unet.config.cross_attention_dim
+        with pytest.raises(ValueError, match="'prompt'"):
+            with sd.generate(**KWARGS) as tracer:
+                with tracer.invoke("a cat"):
+                    pass
+                with tracer.invoke(prompt_embeds=torch.randn(1, 4, dim)):
+                    pass
+
+    def test_a_list_without_one_entry_per_prompt_raises(self, sd):
+        with pytest.raises(ValueError, match="'negative_prompt'"):
+            with sd.generate(**KWARGS) as tracer:
+                with tracer.invoke("a cat", negative_prompt=["n1", "n2"]):
+                    pass
+                with tracer.invoke(["a dog", "a fox"], negative_prompt=["z"]):
+                    pass
+
+    @torch.no_grad()
+    def test_assigning_a_tensor_in_no_batch_layout_replaces_it(self, sd):
+        # The position embedding is [1, seq, dim] whatever the batch size.
+        embeddings = sd.text_encoder.embeddings
+        with sd.generate(**KWARGS) as tracer:
+            with tracer.invoke("a cat"):
+                tokens = embeddings.token_embedding.output.save()
+                embeddings.position_embedding.output = torch.zeros_like(
+                    embeddings.position_embedding.output
+                )
+                summed = embeddings.output.save()
+            with tracer.invoke("a dog"):
+                pass
+        assert torch.equal(summed, tokens)
 
 
 # ---------------------------------------------------------------------------
