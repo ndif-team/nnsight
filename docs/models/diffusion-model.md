@@ -82,7 +82,7 @@ DiffusionModel(REPO, device="cuda", dispatch=True).unet.device       # cpu
 
 !!! warning "`.trace()` denoises once by default"
 
-    `.trace()` defaults to `num_inference_steps=1` — a fast probe pass. `.generate()` uses the pipeline's own default. A single step gives a noise blob rather than an image, with nothing printed to say so.
+    `.trace()` defaults to `num_inference_steps=1` — a fast probe pass. A pipeline that takes `strength` (image-to-image, inpainting) can keep as few as `int(num_inference_steps * strength)` of its steps, so there the default is `ceil(1 / strength)`, which leaves at least one. `.generate()` uses the pipeline's own default. A single step gives a noise blob rather than an image, with nothing printed to say so.
 
     **Pass `num_inference_steps=N` whenever the image itself matters.**
 

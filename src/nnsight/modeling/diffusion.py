@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import importlib
 import inspect
+import math
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -310,8 +311,9 @@ class DiffusionModel(HuggingFaceModel):
         """Trace the whole pipeline, defaulting to a single denoising step.
 
         ``num_inference_steps=1`` unless overridden — a fast one-step pass for
-        inspecting or editing activations. ``model.output`` is the pipeline's
-        output object.
+        inspecting or editing activations. On a pipeline that takes ``strength``
+        the default is ``ceil(1 / strength)``, which leaves at least one step.
+        ``model.output`` is the pipeline's output object.
 
         Examples:
             >>> with model.trace("a photo of a cat"):
@@ -323,7 +325,13 @@ class DiffusionModel(HuggingFaceModel):
         return super().trace(*inputs, fn=fn, **kwargs)
 
     def _call(self, *inputs: Any, **kwargs: Any) -> Any:
-        kwargs.setdefault("num_inference_steps", 1)
+        if "num_inference_steps" not in kwargs:
+            parameters = inspect.signature(self.pipeline.__call__).parameters
+            # A pipeline that takes `strength` can keep as few as `int(steps * strength)` steps.
+            strength = kwargs.get(
+                "strength", parameters["strength"].default if "strength" in parameters else 1
+            )
+            kwargs["num_inference_steps"] = math.ceil(1 / strength)
         return self._module(*inputs, **kwargs)
 
     def scan(self, *inputs: Any, **kwargs: Any):
