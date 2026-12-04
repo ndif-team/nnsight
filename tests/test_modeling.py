@@ -147,6 +147,10 @@ class TestMetaDevice:
             pass
         assert torch.zeros(1).device.type == "cpu"
 
+    def test_item_of_a_meta_tensor_reads_zero(self):
+        with MetaDevice():
+            assert torch.ones(1).item() == 0
+
 
 class FromId(Loadable):
     def _load(self, name, n_layers=2):

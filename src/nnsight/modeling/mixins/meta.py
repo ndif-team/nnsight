@@ -104,11 +104,15 @@ class MetaDevice(TorchFunctionMode):
         kwargs = dict(kwargs or {})
         if getattr(self._suspended, "on", False):
             return func(*args, **kwargs)
+        # A meta tensor has no value. Constructors read one as a stochastic-depth
+        # rate, which is off at 0.
+        if func is torch.Tensor.item and args[0].is_meta:
+            return 0
         # Redirect every destination device to meta so tensors always land
         # there, however they're created or moved. Moving a meta tensor onto a
         # real device would otherwise raise — there's no data to copy — so these
         # become no-ops on meta, letting a constructor that relocates a buffer
-        # during init just work. Value-dependent ops (``.item()``, ``.numpy()``,
+        # during init just work. Other value-dependent ops (``.numpy()``,
         # data-dependent branching) can't be faked this way; build those
         # components under [`real`][nnsight.modeling.mixins.meta.MetaDevice.real] instead.
         if kwargs.get("device") is not None:
