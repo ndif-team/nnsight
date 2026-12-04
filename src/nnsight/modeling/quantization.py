@@ -272,5 +272,5 @@ def _torch_dtype(dtype: Any) -> Any:
 
     resolved = getattr(torch, str(dtype).removeprefix("torch."), None)
     if not isinstance(resolved, torch.dtype):
-        raise ValueError(f"Unknown compute dtype: {dtype!r}")
+        raise ValueError(f"Unknown dtype: {dtype!r}")
     return resolved

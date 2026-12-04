@@ -211,15 +211,10 @@ class DiffusionModel(HuggingFaceModel):
             loads the class the repo's ``model_index.json`` declares.
         **kwargs: Forwarded to the mixin chain and, on dispatch, to
             ``from_pretrained``. ``device=`` moves the loaded pipeline to one
-            device (an int is a CUDA index). ``dtype=`` (or ``torch_dtype=``) is
-            a ``torch.dtype``, its name, or diffusers' per-component dict. The
-            lazy build reads every config with ``cache_dir``, ``token``,
-            ``local_files_only``, ``force_download`` and ``proxies``, and a kwarg
-            naming a component is used in place of building it (``None`` leaves
-            it out). ``rename=`` exposes components
-            under different envoy names (e.g. ``{"unet": "denoiser"}``);
-            ``dispatch=True`` loads real weights immediately instead of building
-            lazily on the meta device.
+            device; ``dtype=`` (or ``torch_dtype=``) also takes a dtype name.
+            ``rename=`` exposes components under different envoy names (e.g.
+            ``{"unet": "denoiser"}``); ``dispatch=True`` loads real weights
+            immediately instead of building lazily on the meta device.
 
     Examples:
         >>> from nnsight.modeling.diffusion import DiffusionModel
@@ -251,7 +246,6 @@ class DiffusionModel(HuggingFaceModel):
         self.task = task
         # The mixins wrap an `nn.Module` and load anything else as a repo id.
         if isinstance(repo_id, diffusers.DiffusionPipeline):
-            self.pipeline = repo_id
             repo_id = _PipelineModule(repo_id)
         super().__init__(repo_id, *args, **kwargs)
 
@@ -339,10 +333,10 @@ class DiffusionModel(HuggingFaceModel):
     ) -> torch.nn.Module:
         from .quantization import _torch_dtype
 
-        # diffusers reads a dtype name as float32 and deprecates `torch_dtype`.
-        dtype = kwargs.pop("dtype", kwargs.pop("torch_dtype", None))
-        if dtype is not None:
-            kwargs["dtype"] = dtype if isinstance(dtype, dict) else _torch_dtype(dtype)
+        # diffusers reads a dtype name as float32.
+        for key in ("dtype", "torch_dtype"):
+            if isinstance(kwargs.get(key), str):
+                kwargs[key] = _torch_dtype(kwargs[key])
         self.pipeline = self._pipeline_class(self.task).from_pretrained(
             repo_id, revision=self.revision, **kwargs
         )
@@ -350,6 +344,16 @@ class DiffusionModel(HuggingFaceModel):
         if device is not None:
             self.pipeline.to(device)
         return _PipelineModule(self.pipeline)
+
+    def _wrap(
+        self, module: _PipelineModule, *args: Any, device: Any = None, **kwargs: Any
+    ) -> torch.nn.Module:
+        if self.task is not None:
+            module.pipeline = self._pipeline_class(self.task).from_pipe(module.loaded)
+        self.pipeline = module.pipeline
+        if device is not None:
+            self.pipeline.to(device)
+        return module
 
     # -- running -------------------------------------------------------------
 
