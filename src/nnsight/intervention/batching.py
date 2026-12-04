@@ -108,13 +108,17 @@ class Batcher:
     def narrow(self, value: Any, group: BatchGroup) -> Any:
         """Slice every batched tensor in ``value`` down to ``group``'s rows.
 
-        A tensor is batched only when its leading dim equals [`total`][nnsight.intervention.batching.Batcher.total] (the
-        combined batch size), so non-batched tensors pass through untouched. Returns
-        the whole value when not actually batching or for a groupless (empty) invoke.
+        A 0-d tensor has no batch axis and is served whole. Delegate other tensors
+        to the model's layout. Return the whole value when not actually batching
+        or for a groupless (empty) invoke.
         """
         if not self.batching or group is None:
             return value
-        return apply(value, lambda tensor: self._narrow_tensor(tensor, group), torch.Tensor)
+        return apply(
+            value,
+            lambda tensor: self._narrow_tensor(tensor, group) if tensor.ndim else tensor,
+            torch.Tensor,
+        )
 
     def _narrow_tensor(self, tensor: torch.Tensor, group: list) -> torch.Tensor:
         """Slice one batched tensor down to ``group``'s rows.
@@ -124,7 +128,7 @@ class Batcher:
         isn't batched and passes through. Overridden for non-stacked layouts.
         """
         start, size = group
-        if tensor.ndim and tensor.shape[0] == self.total:
+        if tensor.shape[0] == self.total:
             view = tensor.narrow(0, start, size)
             # Mark the slice so a `.backward()` gradient hook can tell it apart from a
             # user-made view: it isn't in the loss graph (the model runs on the full
@@ -140,14 +144,14 @@ class Batcher:
 
         Walks ``full`` and ``edited`` in parallel; for each batched tensor in
         ``full`` writes the corresponding ``edited`` tensor into the group's rows via
-        `_widen_tensor`. Returns ``edited`` unchanged when not batching or for
-        a groupless invoke.
+        `_widen_tensor`. A 0-d tensor is replaced outright. Return ``edited``
+        unchanged when not batching or for a groupless invoke.
         """
         if not self.batching or group is None:
             return edited
 
         def merge(full_value: Any, edited_value: Any) -> Any:
-            if isinstance(full_value, torch.Tensor):
+            if isinstance(full_value, torch.Tensor) and full_value.ndim:
                 return self._widen_tensor(full_value, group, edited_value)
             if isinstance(full_value, (list, tuple)):
                 merged = [merge(f, e) for f, e in zip(full_value, edited_value)]
@@ -175,7 +179,7 @@ class Batcher:
         through), so an invoke's edit of it is the whole tensor and replaces it.
         Overridden for non-stacked layouts.
         """
-        if not full.ndim or full.shape[0] != self.total:
+        if full.shape[0] != self.total:
             return edited
         start, size = group
         # cat (not in-place) keeps autograd correct for leaves/views and avoids
