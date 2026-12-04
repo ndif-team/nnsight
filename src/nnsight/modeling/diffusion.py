@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import importlib
 import inspect
+import math
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -390,11 +391,12 @@ class DiffusionModel(HuggingFaceModel):
     # -- running -------------------------------------------------------------
 
     def trace(self, *inputs: Any, fn: Any = None, **kwargs: Any):
-        """Trace the whole pipeline, defaulting to a single denoising step.
+        """Trace the whole pipeline, defaulting to one or two denoising steps.
 
-        ``num_inference_steps=1`` unless overridden — a fast one-step pass for
-        inspecting or editing activations. ``model.output`` is the pipeline's
-        output object.
+        ``num_inference_steps=1`` unless overridden — a fast pass for inspecting or
+        editing activations — or ``ceil(1 / strength)`` on a pipeline that takes
+        ``strength``, which leaves one step (two on some, such as Flux and SD3).
+        ``model.output`` is the pipeline's output object.
 
         Examples:
             >>> with model.trace("a photo of a cat"):
@@ -406,14 +408,19 @@ class DiffusionModel(HuggingFaceModel):
         return super().trace(*inputs, fn=fn, **kwargs)
 
     def _call(self, *inputs: Any, **kwargs: Any) -> Any:
-        kwargs.setdefault("num_inference_steps", 1)
+        if "num_inference_steps" not in kwargs:
+            signature = inspect.signature(self.pipeline.__call__)
+            parameter = signature.parameters.get("strength")
+            # Stable Diffusion keeps `int(steps * strength)` of the steps.
+            strength = kwargs.get("strength", parameter.default) if parameter else 1
+            kwargs["num_inference_steps"] = math.ceil(1 / strength)
         return self._module(*inputs, **kwargs)
 
     def scan(self, *inputs: Any, **kwargs: Any):
         """Refuse: the scheduler indexes by tensor values, which a fake tensor lacks."""
         raise NotImplementedError(
             "scan is unavailable on DiffusionModel; read shapes from "
-            "model.trace(...), which runs one denoising step by default"
+            "model.trace(...), which runs one or two denoising steps by default"
         )
 
     @traceable

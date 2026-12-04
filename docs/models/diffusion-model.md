@@ -78,9 +78,9 @@ model.unet.dtype, model.unet.device   # torch.bfloat16, cuda:0
 
 `.trace()` and `.generate()` both run the **whole pipeline**, and `model.output` (like `tracer.result`) is the pipeline's return object (with `.images`).
 
-!!! warning "`.trace()` denoises once by default"
+!!! warning "`.trace()` denoises once or twice by default"
 
-    `.trace()` defaults to `num_inference_steps=1` — a fast probe pass. `.generate()` uses the pipeline's own default. A single step gives a noise blob rather than an image, with nothing printed to say so.
+    `.trace()` defaults to `num_inference_steps=1` — a fast probe pass — or, on a pipeline that takes `strength` (image-to-image, inpainting), to `ceil(1 / strength)`, which leaves one denoising step (two on some, such as Flux and SD3). `.generate()` uses the pipeline's own default. A single text-to-image step gives a noise blob rather than an image, with nothing printed to say so.
 
     **Pass `num_inference_steps=N` whenever the image itself matters.**
 
