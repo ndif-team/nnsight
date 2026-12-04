@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import importlib
 import inspect
 from typing import TYPE_CHECKING, Any, Optional
@@ -13,6 +14,14 @@ from .mixins.meta import MetaDevice
 
 if TYPE_CHECKING:
     from diffusers import DiffusionPipeline
+
+#: The diffusers Auto class each ``task=`` loads through.
+_TASKS = {
+    "text-to-image": "AutoPipelineForText2Image",
+    "image-to-image": "AutoPipelineForImage2Image",
+    "inpainting": "AutoPipelineForInpainting",
+    "text-to-audio": "AutoPipelineForText2Audio",
+}
 
 
 def _resolve_component_class(library: Optional[str], class_name: Optional[str]) -> Optional[type]:
@@ -60,8 +69,10 @@ class _PipelineModule(torch.nn.Module):
 
     def __init__(self, pipeline: "DiffusionPipeline") -> None:
         super().__init__()
-        # Not a Module, so this is a plain attribute — never a registered child.
+        # Not Modules, so these are plain attributes — never registered children.
+        # `loaded` is what `DiffusionModel._remoteable_set_env` switches back to.
         self.pipeline = pipeline
+        self.loaded = pipeline
         for name, component in pipeline.components.items():
             if isinstance(component, torch.nn.Module):
                 self.add_module(name, component)
@@ -186,8 +197,12 @@ class DiffusionModel(HuggingFaceModel):
     Args:
         repo_id: A ``diffusers`` pipeline repo id (or local path) to load.
         *args: Forwarded to the mixin chain.
+        task: What to load the weights for: ``"text-to-image"``,
+            ``"image-to-image"``, ``"inpainting"`` or ``"text-to-audio"``, each
+            loaded through diffusers' ``AutoPipelineFor*`` class for it. ``None``
+            loads the class the repo's ``model_index.json`` declares.
         **kwargs: Forwarded to the mixin chain and, on dispatch, to
-            ``DiffusionPipeline.from_pretrained``. ``rename=`` exposes components
+            ``from_pretrained``. ``rename=`` exposes components
             under different envoy names (e.g. ``{"unet": "denoiser"}``);
             ``dispatch=True`` loads real weights immediately instead of building
             lazily on the meta device.
@@ -204,29 +219,27 @@ class DiffusionModel(HuggingFaceModel):
     pipeline: Optional["DiffusionPipeline"]
 
     def __init__(
-        self, repo_id: Any, *args: Any, automodel: Any = None, **kwargs: Any
+        self, repo_id: Any, *args: Any, task: str | None = None, **kwargs: Any
     ) -> None:
+        if task is not None and task not in _TASKS:
+            raise ValueError(
+                f"DiffusionModel has no task {task!r}; the tasks are {list(_TASKS)}."
+            )
         self.pipeline = None
-        #: The diffusers class to load with, as a class or a name in ``diffusers``.
-        #: ``DiffusionPipeline`` (the default) builds whatever class the repo's
-        #: ``model_index.json`` declares, which is the text-to-image one for every
-        #: Stable Diffusion repo whatever you meant to do with the weights. Naming
-        #: another asks the same weights for a different task.
-        self.automodel = automodel
+        self.task = task
         super().__init__(repo_id, *args, **kwargs)
 
-    def _pipeline_class(self, automodel: Any = None) -> Any:
-        """The diffusers class to load with, defaulting to ``DiffusionPipeline``."""
+    def _pipeline_class(self, task: str | None) -> type:
+        """The diffusers class to load ``task`` through."""
         import diffusers
 
-        chosen = automodel if automodel is not None else self.automodel
-        if chosen is None:
+        if task is None:
             return diffusers.DiffusionPipeline
-        return getattr(diffusers, chosen) if isinstance(chosen, str) else chosen
+        return getattr(diffusers, _TASKS[task])
 
     # -- loading -------------------------------------------------------------
 
-    def _meta_pipeline(self, repo_id: str, automodel: Any = None) -> "DiffusionPipeline":
+    def _meta_pipeline(self, repo_id: str) -> "DiffusionPipeline":
         # Build the pipeline component-by-component so no weights are loaded:
         # module components come from their config on meta (see MetaDevice),
         # everything else (schedulers, tokenizers, processors) loads normally.
@@ -235,30 +248,9 @@ class DiffusionModel(HuggingFaceModel):
         config = diffusers.DiffusionPipeline.load_config(
             repo_id, revision=self.revision
         )
+        # The declared class whatever the task: an Auto class cannot be
+        # constructed, and every task's class takes the same components.
         pipeline_cls = getattr(diffusers, config["_class_name"])
-
-        # An `AutoPipelineFor*` picks its class per architecture at load and
-        # refuses to be constructed directly, so it cannot assemble anything
-        # here; a concrete class can. Either way the meta pipeline only has to
-        # hold the same *components* as the real one, since that is what the
-        # envoy tree is built from — the task variants of one architecture share
-        # them, so falling back to the declared class stays correct.
-        requested = automodel if automodel is not None else self.automodel
-        if requested is not None:
-            chosen = self._pipeline_class(requested)
-            # Only a *concrete* pipeline can assemble anything here. Two things
-            # cannot: an `AutoPipelineFor*`, which picks its class at load and
-            # refuses direct construction, and `DiffusionPipeline` itself, which
-            # is a subclass of itself but has no components of its own — building
-            # from it filters every component out and yields a pipeline with no
-            # `.components` at all. Both fall back to the declared class, which is
-            # what the caller would have got anyway.
-            if (
-                isinstance(chosen, type)
-                and issubclass(chosen, diffusers.DiffusionPipeline)
-                and chosen is not diffusers.DiffusionPipeline
-            ):
-                pipeline_cls = chosen
 
         expected = set(inspect.signature(pipeline_cls.__init__).parameters) - {"self"}
 
@@ -302,21 +294,12 @@ class DiffusionModel(HuggingFaceModel):
         with MetaDevice.real():
             return klass.from_pretrained(repo_id, subfolder=name, revision=self.revision)
 
-    def _load_meta(
-        self, repo_id: str, *args: Any, automodel: Any = None, **kwargs: Any
-    ) -> torch.nn.Module:
-        self.pipeline = self._meta_pipeline(repo_id, automodel)
+    def _load_meta(self, repo_id: str, *args: Any, **kwargs: Any) -> torch.nn.Module:
+        self.pipeline = self._meta_pipeline(repo_id)
         return _PipelineModule(self.pipeline)
 
-    def _load(
-        self, repo_id: str, *args: Any, automodel: Any = None, **kwargs: Any
-    ) -> torch.nn.Module:
-        # `from_pretrained` is one classmethod shared by every pipeline class: on
-        # the base it reads the repo's declared class, on a concrete one it builds
-        # that class, and on an `AutoPipelineFor*` it picks the right class for
-        # the architecture. Loading through whichever was asked for is the whole
-        # of task selection.
-        self.pipeline = self._pipeline_class(automodel).from_pretrained(
+    def _load(self, repo_id: str, *args: Any, **kwargs: Any) -> torch.nn.Module:
+        self.pipeline = self._pipeline_class(self.task).from_pretrained(
             repo_id, revision=self.revision, **kwargs
         )
         return _PipelineModule(self.pipeline)
@@ -427,6 +410,39 @@ class DiffusionModel(HuggingFaceModel):
         return tuple(), forward
 
     # -- remote --------------------------------------------------------------
+
+    @staticmethod
+    def _hub_parameter_count(repo_id: str, revision: str | None) -> int | None:
+        """``None``, so the lazy build sizes the pipeline: the Hub counts its denoiser only."""
+        return None
+
+    def _remoteable_get_env(self) -> dict:
+        """Send the task with each request; the model key holds none, so one deployment serves every task."""
+        return {"task": self.task}
+
+    def _remoteable_set_env(self, env: dict | None) -> None:
+        """Switch the pipeline to the request's task.
+
+        The Auto class's ``from_pipe`` shares the loaded pipeline's components, so
+        nothing is reloaded and the envoy tree stays valid. The scheduler is copied
+        instead: a run changes it (``add_noise`` moves its tensors to the device),
+        and one task's run must not change the next request's. ``None`` restores
+        the loaded pipeline itself: ``DiffusionPipeline.from_pipe`` would cast every
+        component to float32.
+
+        Raises:
+            ValueError: for a task the architecture has no pipeline for.
+        """
+        task = (env or {}).get("task")
+        if task == self.task:
+            return
+        pipeline = self._module.loaded
+        if task is not None:
+            pipeline = self._pipeline_class(task).from_pipe(
+                pipeline, scheduler=copy.deepcopy(pipeline.scheduler)
+            )
+        self.task = task
+        self.pipeline = self._module.pipeline = pipeline
 
     def _remoteable_persistent_objects(self) -> dict:
         objects = super()._remoteable_persistent_objects()
