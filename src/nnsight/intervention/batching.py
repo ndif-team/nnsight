@@ -114,7 +114,12 @@ class Batcher:
         """
         if not self.batching or group is None:
             return value
-        return apply(value, lambda tensor: self._narrow_tensor(tensor, group), torch.Tensor)
+        # Here rather than in `_narrow_tensor`, so no override is handed a 0-dim tensor.
+        return apply(
+            value,
+            lambda tensor: self._narrow_tensor(tensor, group) if tensor.ndim else tensor,
+            torch.Tensor,
+        )
 
     def _narrow_tensor(self, tensor: torch.Tensor, group: list) -> torch.Tensor:
         """Slice one batched tensor down to ``group``'s rows.
@@ -147,7 +152,7 @@ class Batcher:
             return edited
 
         def merge(full_value: Any, edited_value: Any) -> Any:
-            if isinstance(full_value, torch.Tensor):
+            if isinstance(full_value, torch.Tensor) and full_value.ndim:
                 return self._widen_tensor(full_value, group, edited_value)
             if isinstance(full_value, (list, tuple)):
                 merged = [merge(f, e) for f, e in zip(full_value, edited_value)]

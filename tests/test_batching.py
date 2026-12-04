@@ -1159,6 +1159,46 @@ class TestUnbatchedTensorWrites:
         assert torch.equal(edited_a, envoy._module.fc2.bias.expand(2, 8))
 
 
+class _LossMLP(nn.Module):
+    """Returns its output and a 0-dim loss, as a HuggingFace model given ``labels=`` does."""
+
+    def __init__(self):
+        super().__init__()
+        self.fc1 = nn.Linear(8, 8)
+
+    def forward(self, x):
+        out = self.fc1(x)
+        return out, out.pow(2).mean()
+
+
+class TestZeroDimTensors:
+    """A 0-dim tensor (a loss, a diffusion timestep) has no rows, so it is not batched."""
+
+    @torch.no_grad()
+    def test_read_serves_it_whole(self):
+        model = _LossMLP()
+        envoy = _BatchEnvoy(model)
+        a_in, b_in = torch.randn(2, 8), torch.randn(3, 8)
+        with envoy.trace() as tracer:
+            with tracer.invoke(a_in):
+                loss = envoy.output[1].save()
+            with tracer.invoke(b_in):
+                pass
+        assert torch.equal(loss, model(torch.cat([a_in, b_in]))[1])
+
+    @torch.no_grad()
+    def test_assignment_replaces_it(self):
+        envoy = _BatchEnvoy(_LossMLP())
+        with envoy.trace() as tracer:
+            with tracer.invoke(torch.randn(2, 8)):
+                envoy.output = (torch.zeros(2, 8), torch.tensor(5.0))
+            with tracer.invoke(torch.randn(3, 8)):
+                pass
+            with tracer.invoke():  # the whole batch, so this read isn't narrowed
+                loss = envoy.output[1].save()
+        assert loss == 5
+
+
 class TestSanitizeOncePerPipeline:
     def test_generate_names_are_read_once_per_pipeline(self, gpt2):
         from nnsight.modeling import processing
