@@ -112,6 +112,12 @@ class TestGeneration:
         assert out.images.shape == (1, 128, 128, 3)
 
     @torch.no_grad()
+    def test_positional_inputs_after_the_prompt_reach_the_pipeline(self, sd):
+        # StableDiffusionPipeline.__call__(prompt, height, width, ...)
+        out = sd.generate(PROMPT, 64, 64, **KWARGS)
+        assert out.images.shape == (1, 64, 64, 3)
+
+    @torch.no_grad()
     def test_traced_generate_runs_the_pipeline_default_steps(self, sd):
         # The pipeline's default is 50 steps; PNDM calls the unet once more.
         with sd.generate(PROMPT, output_type="np") as tracer:

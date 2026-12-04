@@ -421,10 +421,9 @@ class DiffusionModel(HuggingFaceModel):
         prompt (MultiControlNet's ``image=[canny, depth]``).
         """
         sizes = [self._batch_size(*inputs, **kwargs) for inputs, kwargs in invokes]
-        calls = [
-            {**kwargs, "prompt": inputs[0]} if inputs else kwargs
-            for inputs, kwargs in invokes
-        ]
+        # Positional inputs take the pipeline's parameter names, in its order.
+        names = list(inspect.signature(self.pipeline.__call__).parameters)
+        calls = [{**kwargs, **dict(zip(names, inputs))} for inputs, kwargs in invokes]
         forward = {k: v for kwargs in calls for k, v in kwargs.items() if k not in _ROW_KEYWORDS}
         for key in _ROW_KEYWORDS:
             values = [kwargs.get(key) for kwargs in calls]
