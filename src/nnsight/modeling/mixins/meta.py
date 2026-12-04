@@ -73,7 +73,7 @@ class MetaDevice(TorchFunctionMode):
     def __enter__(self) -> MetaDevice:
         # Force torch's lazy machinery to initialize on a real device first;
         # e.g. importing torch._dynamo creates tensors and calls .item(), which
-        # would crash if those tensors were forced onto meta.
+        # would read 0 if those tensors were forced onto meta.
         import torch._dynamo  # noqa: F401
 
         self._default = torch.device("meta")

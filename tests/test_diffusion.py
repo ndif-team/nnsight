@@ -18,7 +18,7 @@ import torch
 pytest.importorskip("diffusers")
 
 import numpy
-from diffusers import DDIMScheduler
+from diffusers import DDIMScheduler, StableDiffusionPipeline
 
 from nnsight.modeling.diffusion import DiffusionModel
 
@@ -116,6 +116,16 @@ class TestGeneration:
         # StableDiffusionPipeline.__call__(prompt, height, width, ...)
         out = sd.generate(PROMPT, 64, 64, **KWARGS)
         assert out.images.shape == (1, 64, 64, 3)
+
+    @torch.no_grad()
+    def test_a_pipeline_that_hides_its_parameters_takes_the_prompt_first(self):
+        class Hidden(StableDiffusionPipeline):
+            def __call__(self, *args, **kwargs):
+                return super().__call__(*args, **kwargs)
+
+        model = DiffusionModel(Hidden.from_pretrained(REPO, safety_checker=None))
+        out = model.generate(PROMPT, **KWARGS)
+        assert out.images.shape == (1, 128, 128, 3)
 
     @torch.no_grad()
     def test_traced_generate_runs_the_pipeline_default_steps(self, sd):
@@ -420,10 +430,11 @@ class TestBatching:
     def test_num_images_per_prompt_given_in_the_invokes_scales_rows(self, sd):
         with sd.generate(**KWARGS) as tracer:
             with tracer.invoke("a cat", num_images_per_prompt=2):
-                a = sd.unet.output[0].save()
+                # An assignment is written back, which a read alone would not cover.
+                sd.unet.output = (torch.zeros_like(sd.unet.output[0]),)
             with tracer.invoke("a dog", num_images_per_prompt=2):
                 b = sd.unet.output[0].save()
-        assert a.shape[0] == 4 and b.shape[0] == 4
+        assert b.shape[0] == 4
 
     @torch.no_grad()
     def test_batched_edit_is_isolated(self, sd):
