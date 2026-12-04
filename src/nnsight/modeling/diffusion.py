@@ -172,9 +172,7 @@ class DiffusionModel(HuggingFaceModel):
     interventions firing on every component the denoising loop invokes;
     ``model.output`` (and ``tracer.result``) is the pipeline's output object.
 
-    `trace` runs one denoising step by default; `generate` runs the pipeline's own
-    step count, inside a ``with`` or not. To run one component's forward on its
-    own, trace that envoy directly —
+    To run one component's forward on its own, trace that envoy directly —
     ``with model.unet.trace(sample, timestep, encoder_hidden_states=...):``.
 
     On dispatch a real pipeline is built with real weights. The lazy meta build
@@ -348,9 +346,8 @@ class DiffusionModel(HuggingFaceModel):
     def scan(self, *inputs: Any, **kwargs: Any):
         """Refuse: the scheduler indexes by tensor values, which a fake tensor lacks."""
         raise NotImplementedError(
-            "scan is unavailable on DiffusionModel: the scheduler indexes by the "
-            "timestep's value, which a fake tensor lacks. Read shapes from "
-            "model.trace(...), which runs one denoising step by default."
+            "scan is unavailable on DiffusionModel; read shapes from "
+            "model.trace(...), which runs one denoising step by default"
         )
 
     @traceable
