@@ -20,30 +20,30 @@ from nnsight import DiffusionModel
 sd = DiffusionModel("stabilityai/stable-diffusion-2-1", dispatch=True)
 ```
 
-`DiffusionModel` needs diffusers 0.40 or later; with an older one the constructor raises `RuntimeError`.
+`DiffusionModel` needs diffusers 0.40 or later.
 
 ### Constructor
 
 ```python
 DiffusionModel(
-    repo_id,                # repo id or local path, or a loaded DiffusionPipeline
+    repo_id,                # repo id, or a loaded DiffusionPipeline
     *,
     task=None,              # "image-to-image", "inpainting", ...
     revision=None,          # git branch / tag / commit
     dispatch=False,         # True = load real weights now; False = lazy meta build
     rename=None,            # dict of module-path aliases
-    **kwargs,               # dtype=, device=, and the rest go to from_pretrained()
+    **kwargs,               # forwarded to from_pretrained(), except device=
 )
 ```
 
 | Parameter | Description |
 |-----------|-------------|
-| `repo_id` | HuggingFace repo id (e.g. `"stabilityai/stable-diffusion-2-1"`, `"black-forest-labs/FLUX.1-schnell"`) or local path. A loaded `DiffusionPipeline` is wrapped as it is, and `model.repo_id` is its `name_or_path`. |
+| `repo_id` | HuggingFace repo id (e.g. `"stabilityai/stable-diffusion-2-1"`, `"black-forest-labs/FLUX.1-schnell"`), a local path, or a loaded `DiffusionPipeline`, whose `name_or_path` becomes `model.repo_id`. A loaded pipeline is moved by `device=` and switched to the class of `task=`; `dtype=` is not applied to it. |
 | `task` | What to load the weights for: `"text-to-image"`, `"image-to-image"`, `"inpainting"` or `"text-to-audio"`. Default `None` loads the class the repo's `model_index.json` declares. See [A different task from the same weights](#a-different-task-from-the-same-weights). |
 | `dispatch` | `True` loads real weights via `from_pretrained` during `__init__`. `False` (default) builds a meta pipeline: each `nn.Module` component from its config on the `meta` device, light components (schedulers, tokenizers) loaded normally (`_build_component`). |
 | `rename` | Module-path aliases, e.g. `{"unet": "denoiser"}`. |
 | `dtype`, `device` | See [Precision and placement](#precision-and-placement). |
-| `device_map`, `variant`, `safety_checker=None`, ... | Forwarded to `from_pretrained`. The lazy build reads every config with `cache_dir`, `token`, `local_files_only`, `force_download` and `proxies`, and a kwarg naming a component is used there too: `unet=my_unet` in place of building it, `None` to leave it out (`text_encoder_3=None`). |
+| `device_map`, `variant`, `safety_checker=None`, ... | Forwarded to `from_pretrained`. The lazy build reads every config with `cache_dir`, `token`, `local_files_only` and `force_download`, and a kwarg naming a component is used there too: `unet=my_unet` in place of building it, `None` to leave it out (`text_encoder_3=None`). |
 
 ### A different task from the same weights
 
@@ -61,13 +61,13 @@ with model.trace("a photo of a cat", image=source, strength=0.5,
     result = model.output.save()
 ```
 
-Each task loads through diffusers' `AutoPipelineFor*` class for it (`Text2Image`, `Image2Image`, `Inpainting`, `Text2Audio`), which picks the pipeline class for the architecture. Any other name raises `ValueError`.
+Each task loads through diffusers' `AutoPipelineFor*` class for it, which picks the pipeline class for the architecture. Any other name raises `ValueError`.
 
 ### Precision and placement
 
-`dtype=` is a `torch.dtype` or its name (`"bfloat16"`, `"torch.float16"`), or diffusers' per-component dict (`{"unet": torch.float16, "default": torch.float32}`). `torch_dtype=` is the same keyword. A quantization name (`"nf4"`, `"int8"`, ...) loads the pipeline quantized on the current GPU; see [Quantization](quantization.md#diffusionmodel).
+`dtype=` is a `torch.dtype` or its name (`"bfloat16"`, `"torch.float16"`). `torch_dtype=` is the same keyword. A quantization name (`"nf4"`, `"int8"`, ...) loads the pipeline quantized on the current GPU; see [Quantization](quantization.md#diffusionmodel).
 
-`device=` (`"cuda"`, `"cuda:1"`, `0`) moves the loaded pipeline to one device. With neither `device=` nor `device_map=`, an unquantized pipeline loads on CPU. `device_map=` goes to diffusers, which takes `"balanced"`, `"cuda"` and `"cpu"`, and refuses `device=` on a pipeline loaded with `"balanced"`. The lazy build applies neither the dtype nor the device.
+`device=` (`"cuda"`, `"cuda:1"`, `0`) moves the loaded pipeline to one device. With neither `device=` nor `device_map=`, an unquantized pipeline loads on CPU. `device_map=` goes to diffusers unchanged. The lazy build does not apply the dtype.
 
 ```python
 model = DiffusionModel(REPO, dtype="bfloat16", device="cuda", dispatch=True)

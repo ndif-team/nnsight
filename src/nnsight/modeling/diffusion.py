@@ -14,8 +14,7 @@ from .mixins.meta import MetaDevice
 if TYPE_CHECKING:
     from diffusers import DiffusionPipeline
 
-#: Each ``task=`` and the diffusers Auto class that picks its pipeline class per
-#: architecture.
+#: The diffusers Auto class each ``task=`` loads through.
 _TASKS = {
     "text-to-image": "AutoPipelineForText2Image",
     "image-to-image": "AutoPipelineForImage2Image",
@@ -70,8 +69,7 @@ class _PipelineModule(torch.nn.Module):
     def __init__(self, pipeline: "DiffusionPipeline") -> None:
         super().__init__()
         # Not Modules, so these are plain attributes — never registered children.
-        # `loaded` stays the pipeline built here when `pipeline` is switched to
-        # another task's (see `DiffusionModel._remoteable_set_env`).
+        # `loaded` is what `DiffusionModel._remoteable_set_env` switches back to.
         self.pipeline = pipeline
         self.loaded = pipeline
         # Where `HuggingFaceModel` reads the repo id of a module it is handed.
@@ -213,15 +211,9 @@ class DiffusionModel(HuggingFaceModel):
             loads the class the repo's ``model_index.json`` declares.
         **kwargs: Forwarded to the mixin chain and, on dispatch, to
             ``from_pretrained``. ``device=`` moves the loaded pipeline to one
-            device (an int is a CUDA index). ``dtype=`` (or ``torch_dtype=``) is
-            a ``torch.dtype``, its name, diffusers' per-component dict, or a
-            bitsandbytes quantization name (``"nf4"``, ``"int8"``, ...), which
-            quantizes every module component. The
-            lazy build reads every config with ``cache_dir``, ``token``,
-            ``local_files_only``, ``force_download`` and ``proxies``, and a kwarg
-            naming a component is used in place of building it (``None`` leaves
-            it out). ``rename=`` exposes components
-            under different envoy names (e.g. ``{"unet": "denoiser"}``);
+            device; ``dtype=`` (or ``torch_dtype=``) also takes a dtype name or a
+            quantization name (``"nf4"``, ``"int8"``, ...). ``rename=`` exposes
+            components under different envoy names (e.g. ``{"unet": "denoiser"}``);
             ``dispatch=True`` loads real weights immediately instead of building
             lazily on the meta device.
 
@@ -248,17 +240,18 @@ class DiffusionModel(HuggingFaceModel):
                 "is installed."
             )
         if task is not None and task not in _TASKS:
-            raise ValueError(f"Unknown task {task!r}; the tasks are {list(_TASKS)}.")
+            raise ValueError(
+                f"DiffusionModel has no task {task!r}; the tasks are {list(_TASKS)}."
+            )
         self.pipeline = None
         self.task = task
         # The mixins wrap an `nn.Module` and load anything else as a repo id.
         if isinstance(repo_id, diffusers.DiffusionPipeline):
-            self.pipeline = repo_id
             repo_id = _PipelineModule(repo_id)
         super().__init__(repo_id, *args, **kwargs)
 
     def _pipeline_class(self, task: str | None) -> type:
-        """The diffusers class to load ``task`` through: its Auto class, or ``DiffusionPipeline``."""
+        """The diffusers class to load ``task`` through."""
         import diffusers
 
         if task is None:
@@ -355,10 +348,10 @@ class DiffusionModel(HuggingFaceModel):
                 quant_kwargs=config.to_dict(),
             )
 
-        # diffusers reads a dtype name as float32 and deprecates `torch_dtype`.
-        dtype = kwargs.pop("dtype", kwargs.pop("torch_dtype", None))
-        if dtype is not None:
-            kwargs["dtype"] = dtype if isinstance(dtype, dict) else _torch_dtype(dtype)
+        # diffusers reads a dtype name as float32.
+        for key in ("dtype", "torch_dtype"):
+            if isinstance(kwargs.get(key), str):
+                kwargs[key] = _torch_dtype(kwargs[key])
         self.pipeline = self._pipeline_class(self.task).from_pretrained(
             repo_id, revision=self.revision, **kwargs
         )
@@ -366,6 +359,16 @@ class DiffusionModel(HuggingFaceModel):
         if device is not None:
             self.pipeline.to(device)
         return _PipelineModule(self.pipeline)
+
+    def _wrap(
+        self, module: _PipelineModule, *args: Any, device: Any = None, **kwargs: Any
+    ) -> torch.nn.Module:
+        if self.task is not None:
+            module.pipeline = self._pipeline_class(self.task).from_pipe(module.loaded)
+        self.pipeline = module.pipeline
+        if device is not None:
+            self.pipeline.to(device)
+        return module
 
     # -- running -------------------------------------------------------------
 
@@ -471,25 +474,19 @@ class DiffusionModel(HuggingFaceModel):
         return None
 
     def _remoteable_get_env(self) -> dict:
-        """The per-request environment this model wants applied server-side: its task.
-
-        The task is not in the model key, so one deployment serves every task;
-        each request names its own, ``None`` included, for `_remoteable_set_env`.
-        """
+        """Send the task with each request; the model key holds none, so one deployment serves every task."""
         return {"task": self.task}
 
     def _remoteable_set_env(self, env: dict | None) -> None:
-        """Apply a per-request environment on the server side.
+        """Switch the pipeline to the request's task.
 
-        The server's model is built from its key, which holds no task. A request
-        for a task gets that task's pipeline, built from the loaded one with the
-        Auto class's ``from_pipe``: it holds the same component objects, so
-        nothing is reloaded and the envoy tree stays valid. A request for no task
-        gets the loaded pipeline back; the declared class's own ``from_pipe``
-        would cast every component to float32.
+        The Auto class's ``from_pipe`` shares the loaded pipeline's components, so
+        nothing is reloaded and the envoy tree stays valid. ``None`` restores the
+        loaded pipeline itself: ``DiffusionPipeline.from_pipe`` would cast every
+        component to float32.
 
         Raises:
-            ValueError: diffusers', for a task the architecture has no pipeline for.
+            ValueError: for a task the architecture has no pipeline for.
         """
         task = (env or {}).get("task")
         if task == self.task:

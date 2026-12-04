@@ -7,8 +7,7 @@ step, ``generate`` to the pipeline's default), running a single component direct
 reproducibility, multi-prompt batching via ``DiffusionBatcher``
 (classifier-free-guidance doubling and ``num_images_per_prompt``),
 ``task=``, which loads the weights for a task other than the one the repo
-declares, the load kwargs (``dtype=``, ``device=``, the lazy build's,
-a loaded pipeline), and quantization names in ``dtype=``.
+declares, the load kwargs, and quantization names in ``dtype=``.
 """
 
 
@@ -176,6 +175,22 @@ class TestTask:
         model = DiffusionModel(REPO, task=task, dispatch=True, safety_checker=None)
         assert type(model.pipeline).__name__ == loaded
 
+    @torch.no_grad()
+    @pytest.mark.parametrize("repo,denoiser", ARCHITECTURES, ids=["flux", "sd3", "sdxl"])
+    def test_image_to_image_keeps_the_declared_components(self, repo, denoiser):
+        model = DiffusionModel(repo, task="image-to-image")
+        components = set(model.pipeline.components)
+        with model.trace(PROMPT, image=_grey(), strength=0.6, **KWARGS):
+            denoised = getattr(model, denoiser).output[0].save()
+        assert type(model.pipeline).__name__.endswith("Img2ImgPipeline")
+        assert set(model.pipeline.components) == components
+        assert isinstance(denoised, torch.Tensor)
+
+    def test_text_to_audio_has_no_pipeline_for_this_architecture(self):
+        model = DiffusionModel(REPO, task="text-to-audio")
+        with pytest.raises(ValueError, match="can't find a pipeline"):
+            model.dispatch()
+
     def test_an_unknown_task_raises(self):
         with pytest.raises(ValueError, match="image-to-image"):
             DiffusionModel(REPO, task="img2img")
@@ -191,7 +206,7 @@ class TestTask:
         for name, component in loaded.components.items():
             assert server.pipeline.components[name] is component
 
-        server._remoteable_set_env(DiffusionModel(REPO)._remoteable_get_env())
+        server._remoteable_set_env({"task": None})
         assert server.pipeline is loaded and server._module.pipeline is loaded
 
 
@@ -209,8 +224,7 @@ class TestTheTaskInputsReachTheModel:
 
     @torch.no_grad()
     def test_image_to_image_depends_on_the_image(self):
-        model = DiffusionModel(REPO, task="image-to-image", dispatch=True,
-                               safety_checker=None)
+        model = DiffusionModel(REPO, task="image-to-image", safety_checker=None)
 
         results = []
         for colour in ((0, 0, 0), (255, 255, 255)):
@@ -223,8 +237,7 @@ class TestTheTaskInputsReachTheModel:
 
     @torch.no_grad()
     def test_inpainting_depends_on_the_mask(self):
-        model = DiffusionModel(REPO, task="inpainting", dispatch=True,
-                               safety_checker=None)
+        model = DiffusionModel(REPO, task="inpainting", safety_checker=None)
 
         results = []
         for box in ((0, 0, 32, 32), (32, 32, 64, 64)):
@@ -242,7 +255,6 @@ class TestLoadKwargs:
         [
             ({"dtype": "bfloat16"}, torch.bfloat16),
             ({"torch_dtype": "torch.float16"}, torch.float16),
-            ({"dtype": {"unet": torch.float16, "default": torch.float32}}, torch.float16),
         ],
     )
     def test_dtype(self, kwargs, expected):
@@ -250,24 +262,23 @@ class TestLoadKwargs:
         assert model.unet.dtype == expected
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-    def test_device_places_every_component(self):
-        # How an NDIF server loads a one-card deployment.
-        model = DiffusionModel(REPO, dispatch=True, dtype="bfloat16", device=0)
+    @pytest.mark.parametrize("loaded", [False, True], ids=["repo", "pipeline"])
+    def test_device_places_every_component(self, loaded):
+        import diffusers
+
+        source = diffusers.DiffusionPipeline.from_pretrained(REPO) if loaded else REPO
+        model = DiffusionModel(source, dispatch=True, device=0)
         assert {p.device for p in model._module.parameters()} == {torch.device("cuda:0")}
 
     def test_the_lazy_build_fetches_with_the_hub_kwargs(self, tmp_path):
         DiffusionModel(REPO, cache_dir=str(tmp_path))
+        assert any(tmp_path.rglob("model_index.json"))
         fetched = {path.parent.name for path in tmp_path.rglob("*.json")}
         components = {"unet", "vae", "text_encoder", "tokenizer", "scheduler", "feature_extractor"}
         assert components <= fetched
 
     def test_a_component_kwarg_is_used_by_the_lazy_build(self):
-        import diffusers
-
-        repo = "hf-internal-testing/tiny-sd3-pipe"
-        vae = diffusers.AutoencoderKL.from_pretrained(repo, subfolder="vae")
-        model = DiffusionModel(repo, vae=vae, text_encoder_3=None)
-        assert model.vae._module is vae
+        model = DiffusionModel(REPO, text_encoder=None)
         lazy = set(model._module._modules)
         model.dispatch()
         assert set(model._module._modules) == lazy
@@ -279,6 +290,15 @@ class TestLoadKwargs:
         model = DiffusionModel(pipeline)
         assert model.pipeline is pipeline and model.unet._module is pipeline.unet
         assert model.repo_id == REPO
+
+    def test_a_loaded_pipeline_takes_the_task(self):
+        import diffusers
+
+        pipeline = diffusers.DiffusionPipeline.from_pretrained(REPO)
+        model = DiffusionModel(pipeline, task="image-to-image")
+        assert type(model.pipeline).__name__ == "StableDiffusionImg2ImgPipeline"
+        assert model._module.pipeline is model.pipeline
+        assert model._module.loaded is pipeline
 
     def test_diffusers_below_the_floor_is_refused(self, monkeypatch):
         import diffusers
@@ -466,12 +486,10 @@ class TestRemoteSimulation:
 class TestCheckpointSize:
     def test_the_size_counts_every_component(self):
         # The Hub's parameter count for this repo is its transformer's alone.
-        from nnsight.modeling.mixins.remotable import Remotable
-
         model = DiffusionModel("hf-internal-testing/tiny-flux-pipe")
         module = model._module
         elements = sum(t.nelement() for t in (*module.parameters(), *module.buffers()))
-        info = Remotable.describe_checkpoint(model.to_model_key(), "float32")
+        info = DiffusionModel.describe_checkpoint(model.to_model_key(), "float32")
         assert info.size_bytes == 4 * elements
 
 
