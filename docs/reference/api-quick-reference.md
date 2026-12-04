@@ -31,7 +31,7 @@ Each returns a tracer usable as `with model.<method>(...) as tracer:`. Give a ru
 | `model.trace(*inputs, **kw)` | all | One forward pass. | The forward's return value (e.g. a `CausalLMOutput`). |
 | `model.generate(*inputs, max_new_tokens=N, **kw)` | `TransformersModel`, `DiffusionModel` | Generation through the **model**, decoding with the checkpoint's own `generation_config` (which may sample — pass `do_sample=False` for greedy). | **Token ids** `[batch, seq]` (Transformers); pipeline output (Diffusers). |
 | `model.pipe(*inputs, **kw)` | `TransformersModel` | The whole task **pipeline** (preprocess + forward + postprocess). | Its **records** — decoded text, labels, etc. |
-| `model.scan(*inputs, **kw)` | all | One forward under fake tensors — shapes/dtypes only, no weights, no dispatch. | (Read shapes inside the block; fake tensors are invalid after it.) |
+| `model.scan(*inputs, **kw)` | all but `DiffusionModel`, `VLLM` | One forward under fake tensors — shapes/dtypes only, no weights, no dispatch. | (Read shapes inside the block; fake tensors are invalid after it.) |
 | `model.edit(*, inplace=False)` | all | Captures interventions as **defaults** replayed on every future trace. | `as (tracer, edited)` when `inplace=False`; `as tracer` when `inplace=True`. |
 | `model.session(*, remote=False)` | all | A scope enclosing several traces that share values without `.save()`. | (Only `nnsight.save`d values survive the session.) |
 | `with tensor.backward(...):` | any captured tensor | A backward pass; read `.grad` on tensors captured earlier in the forward. | — |

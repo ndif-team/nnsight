@@ -154,6 +154,15 @@ class TestGeneration:
         out = sd.generate(PROMPT, **KWARGS)
         assert out.images.shape == (1, 128, 128, 3)
 
+    @torch.no_grad()
+    def test_traced_generate_runs_the_pipeline_s_default_steps(self, sd):
+        # The pipeline's default is 50 steps; PNDM calls the unet once more.
+        with sd.generate(PROMPT, output_type="np") as tracer:
+            steps = nnsight.save([])
+            for _ in tracer.iter[:]:
+                steps.append(sd.unet.output[0])
+        assert len(steps) == 51
+
 
 class TestTrace:
     @torch.no_grad()
@@ -171,6 +180,12 @@ class TestTrace:
             for _ in tracer.iter[:]:
                 steps.append(sd.unet.output[0])
         assert len(steps) == 1
+
+
+class TestScan:
+    def test_scan_is_refused(self, sd):
+        with pytest.raises(NotImplementedError, match="Read shapes from model.trace"):
+            sd.scan(PROMPT)
 
 
 class TestComponentTrace:

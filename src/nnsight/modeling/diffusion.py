@@ -172,13 +172,9 @@ class DiffusionModel(HuggingFaceModel):
     interventions firing on every component the denoising loop invokes;
     ``model.output`` (and ``tracer.result``) is the pipeline's output object.
 
-    A traced run defaults to ``num_inference_steps=1`` — a fast one-step pass for
-    inspecting or editing activations — and ``with model.generate(...):`` is a
-    traced run, so it takes that default too; only a bare ``model.generate(...)``
-    call outside a trace uses the pipeline's own default. The same call means one
-    denoising step inside a ``with`` and fifty outside it, so pass
-    ``num_inference_steps=`` whenever the image itself matters. To run one
-    component's forward on its own, trace that envoy directly —
+    `trace` runs one denoising step by default; `generate` runs the pipeline's own
+    step count, inside a ``with`` or not. To run one component's forward on its
+    own, trace that envoy directly —
     ``with model.unet.trace(sample, timestep, encoder_hidden_states=...):``.
 
     On dispatch a real pipeline is built with real weights. The lazy meta build
@@ -329,21 +325,33 @@ class DiffusionModel(HuggingFaceModel):
 
     # -- running -------------------------------------------------------------
 
-    def trace(self, *inputs: Any, **kwargs: Any):
+    def trace(self, *inputs: Any, fn: Any = None, **kwargs: Any):
         """Trace the whole pipeline, defaulting to a single denoising step.
 
         ``num_inference_steps=1`` unless overridden — a fast one-step pass for
         inspecting or editing activations. ``model.output`` is the pipeline's
-        output object. ``with model.generate(...):`` routes here as well, so a
-        traced generation takes the one-step default too.
+        output object.
 
         Examples:
             >>> with model.trace("a photo of a cat"):
             ...     latents = model.unet.output[0].save()
             ...     images = model.output.save()
         """
+        if fn is None:
+            fn = self._call
+        return super().trace(*inputs, fn=fn, **kwargs)
+
+    def _call(self, *inputs: Any, **kwargs: Any) -> Any:
         kwargs.setdefault("num_inference_steps", 1)
-        return super().trace(*inputs, **kwargs)
+        return self._module(*inputs, **kwargs)
+
+    def scan(self, *inputs: Any, **kwargs: Any):
+        """Refuse: the scheduler indexes by tensor values, which a fake tensor lacks."""
+        raise NotImplementedError(
+            "scan is unavailable on DiffusionModel: the scheduler indexes by the "
+            "timestep's value, which a fake tensor lacks. Read shapes from "
+            "model.trace(...), which runs one denoising step by default."
+        )
 
     @traceable
     def generate(self, *inputs: Any, **kwargs: Any) -> Any:
@@ -352,12 +360,10 @@ class DiffusionModel(HuggingFaceModel):
         ``with model.generate(...):`` traces the whole pipeline, so the block's
         interventions run against every component the denoising loop invokes (use
         ``tracer.iter`` to target a particular inference step); calling it directly
-        just runs the pipeline. A traced run goes through `trace`, so it
-        defaults to one denoising step where a direct call takes the pipeline's own
-        default — name ``num_inference_steps`` to fix the count either way. The
-        return value is the pipeline's own output
-        object — read the images off its ``.images`` (or off ``model.output`` /
-        ``tracer.result`` inside a trace).
+        just runs the pipeline. Both forms run the pipeline's own default step
+        count unless ``num_inference_steps`` is given. The return value is the
+        pipeline's own output object — read the images off its ``.images`` (or
+        off ``model.output`` / ``tracer.result`` inside a trace).
 
         Examples:
             >>> with model.generate("a photo of a cat", num_inference_steps=20):
