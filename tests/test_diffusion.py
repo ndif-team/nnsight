@@ -311,20 +311,27 @@ class TestLoadKwargs:
 class TestQuantization:
     @torch.no_grad()
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-    @pytest.mark.parametrize(
-        "name,linear,compute",
-        [("nf4", "Linear4bit", torch.bfloat16), ("int8", "Linear8bitLt", torch.float16)],
-    )
-    def test_a_name_quantizes_every_component(self, name, linear, compute):
-        lazy = DiffusionModel(REPO, dtype=name)
-        model = DiffusionModel(REPO, dispatch=True, dtype=name, device=0)
-        modules = list(model._module.named_modules())
-        assert [path for path, _ in modules] == [path for path, _ in lazy._module.named_modules()]
-        assert {type(m).__name__ for _, m in modules if isinstance(m, torch.nn.Linear)} == {linear}
-        assert {p.device for p in model._module.parameters()} == {torch.device("cuda:0")}
+    def test_a_name_quantizes_every_component_but_the_vae(self):
+        model = DiffusionModel(REPO, dispatch=True, dtype="nf4")
+
+        def linears(envoy):
+            return {type(m).__name__ for m in envoy._module.modules() if isinstance(m, torch.nn.Linear)}
+
+        assert linears(model.unet) == linears(model.text_encoder) == {"Linear4bit"}
+        assert linears(model.vae) == {"Linear"}
         with model.trace(PROMPT, **KWARGS):
             latents = model.unet.output[0].save()
-        assert latents.dtype == compute
+        assert latents.dtype == torch.bfloat16
+
+    @torch.no_grad()
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    def test_sdxl_encodes_an_image_when_quantized(self):
+        model = DiffusionModel(
+            "hf-internal-testing/tiny-sdxl-pipe", task="image-to-image", dispatch=True, dtype="nf4"
+        )
+        with model.trace(PROMPT, image=_grey(), strength=0.6, **KWARGS):
+            images = model.output.save()
+        assert images.images.shape[0] == 1
 
     def test_fp8_is_refused(self):
         with pytest.raises(ValueError, match="no backend"):

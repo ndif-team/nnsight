@@ -107,7 +107,9 @@ can measure and buys back most of the time.
 > embeddings, norms and the LM head stay 16-bit in every format here, and the
 > format stores a scale per block. Llama-3.2-1B at `nf4` takes 1.00 GB where 0.5
 > bytes/weight predicts 0.58; counting the embeddings at 2 bytes and the rest at
-> the format's width predicts 0.94. Measure when it matters.
+> the format's width predicts 0.94. A diffusion pipeline is further off: SD 1.5 at
+> `nf4` holds 1.69 GiB where 0.5 bytes/weight predicts 0.64. Measure when it
+> matters.
 
 ## Compute dtype
 
@@ -156,17 +158,18 @@ answer for an MoE that does not fit; see
 ## Requirements
 
 `pip install bitsandbytes accelerate`. Neither is a dependency of nnsight, and
-transformers raises `ImportError` naming whichever is missing when the load
-reaches the quantizer.
+transformers (diffusers, for a `DiffusionModel`) raises `ImportError` naming
+whichever is missing when the load reaches the quantizer.
 
 A `TransformersModel` needs no GPU: bitsandbytes quantizes and runs `nf4` and
-`int8` on CPU.
-What the quantizers reject is the `meta` device.
+`int8` on CPU. A `DiffusionModel` does: diffusers' bitsandbytes backend raises
+without one. What the quantizers reject is the `meta` device.
 
 That refusal is why `dispatch=False` is still fine: the **meta build ignores the
-quantization** and builds the architecture at the compute dtype, which is what
-makes the lazy path work and what lets a client model a checkpoint a server holds
-quantized. The weights are only quantized when they are actually loaded.
+quantization** and, on a `TransformersModel`, builds the architecture at the
+compute dtype, which is what makes the lazy path work and what lets a client model
+a checkpoint a server holds quantized. The weights are only quantized when they
+are actually loaded.
 
 ## Names that are not formats
 
@@ -193,9 +196,8 @@ passing both raises, since they are two answers to how the weights are held.
 
 ## DiffusionModel
 
-`DiffusionModel` takes the names diffusers has a backend for, the bitsandbytes
-ones: `nf4`, `int4`, `4bit`, `fp4`, `int8` and `8bit`. `fp8` raises `ValueError`,
-since diffusers has no backend for transformers' FP8 quantizer.
+`DiffusionModel` takes every name but `fp8`, which raises `ValueError`: diffusers
+has no backend for it.
 
 ```python
 from nnsight import DiffusionModel
@@ -203,36 +205,20 @@ from nnsight import DiffusionModel
 model = DiffusionModel("stabilityai/stable-diffusion-xl-base-1.0", dtype="nf4", dispatch=True)
 ```
 
-**Every module component is quantized**: the denoiser, the text encoders, the VAE,
-and the safety checker where the pipeline has one. bitsandbytes swaps `nn.Linear`
-only, so a conv-heavy UNet or VAE shrinks less than the nominal width. GPU memory
-held by the loaded pipeline:
+**Every module component but the VAE is quantized**: bitsandbytes swaps
+`nn.Linear` only and a VAE has few, and some pipelines cast their VAE to float32,
+which a quantized model refuses. A conv-heavy pipeline shrinks less than the names
+table says: SDXL holds 6.57 GiB at `bfloat16`, 3.84 GiB at `int8` and
+2.56 GiB at `nf4`.
 
-| Pipeline | `bfloat16` | `int8` | `nf4` |
-|---|---|---|---|
-| `stable-diffusion-v1-5/stable-diffusion-v1-5` | 2.58 GiB | 1.96 GiB | 1.69 GiB |
-| `stabilityai/stable-diffusion-xl-base-1.0` | 6.57 GiB | 3.83 GiB | 2.55 GiB |
-
-The SD 1.5 VAE holds 0.15 GiB in all three. NDIF sizes a deployment as the
-name's bytes per weight times the weight count, which gives 0.64 GiB for SD 1.5 at
-`nf4`, under 40% of what it holds.
-
-diffusers' bitsandbytes backend needs a GPU. The pipeline loads onto the current
-CUDA device, and `device=` moves it from there. A
-`quantization_config=PipelineQuantizationConfig(...)` of your own goes to diffusers
+A `quantization_config=PipelineQuantizationConfig(...)` of your own goes to diffusers
 unchanged, though not together with a quantization name.
-
-**SDXL fails at `int8` when it decodes.** `int8` computes in float16, the SDXL
-pipeline casts its VAE to float32 for the decode, and diffusers refuses to cast a
-quantized model: `ValueError: Casting a quantized model to a new dtype is
-unsupported`. Every pipeline that reads the VAE's `force_upcast` does the same. Use
-`nf4`.
 
 ## On NDIF
 
-A **client cannot ask for a quantization.** A remote model key is the repo id,
-revision, task and `trust_remote_code`, and says nothing about how the weights are held; the
-deployment decides. A client-side `dtype=` only shapes its own meta build.
+A **client cannot ask for a quantization.** A remote model key says nothing about
+how the weights are held; the deployment decides. A client-side `dtype=` only
+shapes its own meta build.
 
 ## Related
 
