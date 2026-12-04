@@ -19,6 +19,16 @@ from nnsight.schema.response import ResponseModel, Status
 MODEL_KEY = "nnsight.modeling.transformers.TransformersModel:{}"
 
 
+class _Model:
+    """What a backend reads off its model as it sends a job."""
+
+    def to_model_key(self):
+        return MODEL_KEY
+
+    def _remoteable_get_env(self):
+        return {}
+
+
 class _FakeConnection:
     """A websocket stand-in that hands back canned status messages, then records
     that it was closed. recv/close are synchronous, like the real sync client the
@@ -46,7 +56,7 @@ class _FakeConnection:
 def _backend(statuses, result=None, meta=None):
     # Build a backend and drop a fake, already-subscribed connection onto it (so
     # __call__'s real submit is bypassed), stubbing the async download.
-    backend = AsyncRemoteBackend(MODEL_KEY, host="http://ndif.test")
+    backend = AsyncRemoteBackend(host="http://ndif.test")
     backend.connection = _FakeConnection(statuses, meta=meta)
 
     async def _download(url):
@@ -163,7 +173,7 @@ class TestBackendMeta:
     """The backend keeps the finished job's cost report, whichever way it waited."""
 
     def test_none_before_the_job_completes(self):
-        backend = AsyncRemoteBackend(MODEL_KEY, host="http://ndif.test")
+        backend = AsyncRemoteBackend(host="http://ndif.test")
         assert backend.meta is None
 
     def test_recorded_when_awaited(self):
@@ -190,7 +200,7 @@ class TestBackendMeta:
         # The blocking and non-blocking paths both reach a response through note().
         from nnsight.intervention.backends.remote import RemoteBackend
 
-        backend = RemoteBackend(MODEL_KEY, host="http://ndif.test")
+        backend = RemoteBackend(host="http://ndif.test")
         assert backend.note(
             ResponseModel(id="job", status=Status.COMPLETED, meta=META)
         )
@@ -200,7 +210,7 @@ class TestBackendMeta:
         # RUNNING carries no report; it must not clear one already recorded.
         from nnsight.intervention.backends.remote import RemoteBackend
 
-        backend = RemoteBackend(MODEL_KEY, host="http://ndif.test")
+        backend = RemoteBackend(host="http://ndif.test")
         backend.note(ResponseModel(id="job", status=Status.COMPLETED, meta=META))
         backend.note(ResponseModel(id="job", status=Status.RUNNING))
         assert backend.meta == META
@@ -211,7 +221,7 @@ class TestBackendMeta:
         # alloc_shortfall_by_gpu, which the traceback cannot tell you.
         from nnsight.intervention.backends.remote import RemoteBackend
 
-        backend = RemoteBackend(MODEL_KEY, host="http://ndif.test")
+        backend = RemoteBackend(host="http://ndif.test")
         failure = dict(META, alloc_shortfall_by_gpu={"0": 1_310_000_000})
         with pytest.raises(RemoteError, match="out of memory"):
             backend.note(
@@ -233,7 +243,7 @@ class TestBackendMeta:
     def test_new_blocking_job_does_not_expose_previous_jobs_meta(self, monkeypatch):
         from nnsight.intervention.backends.remote import RemoteBackend
 
-        backend = RemoteBackend(MODEL_KEY, host="http://ndif.test")
+        backend = RemoteBackend(_Model(), host="http://ndif.test")
         backend.meta = META
 
         def request(_request, _tracer):
@@ -248,7 +258,7 @@ class TestBackendMeta:
     ):
         from nnsight.intervention.backends.remote import RemoteBackend
 
-        backend = RemoteBackend(MODEL_KEY, host="http://ndif.test", blocking=False)
+        backend = RemoteBackend(_Model(), host="http://ndif.test", blocking=False)
         backend.meta = META
 
         def serialize(_tracer):
@@ -266,7 +276,7 @@ class TestBackendMeta:
         backend.submit(object())
 
     def test_new_async_job_does_not_expose_previous_jobs_meta(self, monkeypatch):
-        backend = AsyncRemoteBackend(MODEL_KEY, host="http://ndif.test")
+        backend = AsyncRemoteBackend(_Model(), host="http://ndif.test")
         backend.meta = META
 
         class Connection:

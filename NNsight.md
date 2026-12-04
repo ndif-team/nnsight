@@ -1702,7 +1702,8 @@ Two `CONFIG.APP` switches shape remote runs beyond `DEBUG` (see
   Mounting adds `.save` to all objects process-wide, so anything checking
   `hasattr(x, "save")` will see it.
 - `CONFIG.APP.REMOTE_LOGGING` (default `True`) shows the live status display and
-  the download progress bar. Set it `False` for silent runs.
+  the download progress bar. Set it `False` to hide both; `print` output from a
+  remote block is still shown, as plain text.
 
 To target a different deployment, set `CONFIG.API.HOST` (persistently, or via the
 `NDIF_HOST` env var), or override per call by passing the host URL as `remote=`;
@@ -1761,7 +1762,7 @@ polling thread, each `backend()` call fetches only whatever status the server
 last recorded — poll once after a long wait and you may jump straight from
 `RECEIVED` to the result, observing no intermediate states. If you stored a
 `job_id`, you can construct a poll-only backend later
-(`RemoteBackend(model.to_model_key(), blocking=False, job_id="...")`) and fetch
+(`RemoteBackend(blocking=False, job_id="...")`) and fetch
 the result without resubmitting. (`docs/remote/remote-trace.md`,
 `docs/remote/non-blocking-jobs.md`.)
 
@@ -1782,7 +1783,7 @@ from nnsight.intervention.backends.remote import AsyncRemoteBackend
 model = TransformersModel("meta-llama/Llama-3.1-70B")
 
 async def main():
-    backend = AsyncRemoteBackend(model.to_model_key())
+    backend = AsyncRemoteBackend(model)
     with model.trace("The Eiffel Tower is in the city of", backend=backend):
         logit = model.lm_head.output[0][-1].argmax(dim=-1).save()
     result = await backend                       # wait for COMPLETED, get the saves

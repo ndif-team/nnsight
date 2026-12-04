@@ -24,7 +24,7 @@ import json
 import sys
 import time
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
-from typing import Any, AsyncIterator, Optional, Union
+from typing import TYPE_CHECKING, Any, AsyncIterator, Optional, Union
 
 from ...ndif import resolve_host
 from ...schema.config import CONFIG
@@ -34,6 +34,9 @@ from ...tracing.backend import Backend
 from ...tracing.tracer import Tracer, save
 from ...tracing.util import push
 from .display import StatusDisplay
+
+if TYPE_CHECKING:
+    from ...modeling.mixins.remotable import Remotable
 
 # Reported to the server (nnsight-version / python-version headers) so it can
 # gate incompatible clients when configured. Resolved once at import; empty if
@@ -59,8 +62,10 @@ class RemoteError(Exception):
 class RemoteBackend(Backend):
     """Run a trace on a remote NDIF server, waiting for it in the calling thread.
 
-    Serializes the captured block (the model is named by ``model_key``, never
+    Serializes the captured block (the model is named by its key, never
     serialized), ships it, and returns the saved values once the job finishes.
+    Takes the ``model`` the job is for; a backend built without one can only fetch
+    an existing job by ``job_id``.
     Two waiting modes, chosen by ``blocking``:
 
     - ``blocking=True`` (default): hold one ``/subscribe`` websocket open, stream
@@ -76,18 +81,14 @@ class RemoteBackend(Backend):
 
     def __init__(
         self,
-        model_key: str,
+        model: Optional[Remotable] = None,
         host: Optional[str] = None,
         api_key: Optional[str] = None,
-        env: Optional[dict] = None,
         blocking: bool = True,
         job_id: Optional[str] = None,
         verbose: bool = False,
     ) -> None:
-        self.model_key = model_key
-        # Per-request environment (e.g. a PEFT adapter) the server applies to the
-        # model before running; travels in the request envelope. See RequestModel.env.
-        self.env = env or {}
+        self.model = model
         # Blocking: hold a websocket open until COMPLETED. Non-blocking: submit
         # without a websocket (the server saves each status to the object store),
         # then poll GET /response/{job_id}. `job_id` is set after a submit — or
@@ -127,17 +128,24 @@ class RemoteBackend(Backend):
         if not self.blocking:
             return self.submit(tracer) if self.job_id is None else self.poll(tracer)
 
-        result = self.request(
-            RequestModel(
-                model_key=self.model_key, compress=self.compress, env=self.env
-            ),
-            tracer,
-        )
+        result = self.request(self._envelope(), tracer)
 
         # Push returned values back into the caller's frame, like local execute.
         if isinstance(result, dict):
             self._push(result, tracer)
         return result
+
+    def _envelope(self) -> RequestModel:
+        # Read from the model as the job is sent, so a change made since the
+        # backend was built (an adapter switched off) is in the request.
+        if self.model is None:
+            name = type(self).__name__
+            raise ValueError(f"{name} has no model to send a job for: `{name}(model)`.")
+        return RequestModel(
+            model_key=self.model.to_model_key(),
+            compress=self.compress,
+            env=self.model._remoteable_get_env(),
+        )
 
     def _push(self, result: RESULT, tracer: Tracer) -> None:
         # Blocking path only, which runs inside the trace's __exit__ (so a trace is
@@ -331,10 +339,8 @@ class RemoteBackend(Backend):
         None — call [`poll`][nnsight.intervention.backends.remote.RemoteBackend.poll] (or the backend again) to fetch the result.
         """
         self.meta = None
+        request = self._envelope()
         blob = self._serialize(tracer)
-        request = RequestModel(
-            model_key=self.model_key, compress=self.compress, env=self.env
-        )
         response = self._post(request, blob)
         self.job_id = response.id
         self.status = response.status
@@ -411,7 +417,7 @@ class AsyncRemoteBackend(RemoteBackend):
     parent — or async-iterate it for the *raw* status updates to handle yourself,
     with the saves dict yielded as the final item:
 
-        backend = AsyncRemoteBackend(model.to_model_key())
+        backend = AsyncRemoteBackend(model)
         with model.trace(prompt, backend=backend):
             out = model.output.save()
 
@@ -444,13 +450,11 @@ class AsyncRemoteBackend(RemoteBackend):
         # Fire the request synchronously, then return without waiting: subscribe,
         # take the session id, POST the payload. Only the status stream is awaited.
         self.meta = None
+        request = self._envelope()
         blob = self._serialize(tracer)
         self.connection = websocket.create_connection(
             f"{self.ws_host}/subscribe",
             header={"ndif-api-key": self.api_key} if self.api_key else None,
-        )
-        request = RequestModel(
-            model_key=self.model_key, compress=self.compress, env=self.env
         )
         request.session_id = json.loads(self.connection.recv())["session_id"]
         self.send(request, blob)

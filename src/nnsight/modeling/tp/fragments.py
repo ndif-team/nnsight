@@ -67,7 +67,7 @@ from typing import Any, Dict
 import torch
 
 from ...intervention.fragments import Fragments
-from ...intervention.source import BODY_FORWARD, install_controller
+from ...intervention.source import BODY_FORWARD, _framework_forward, install_controller
 from ...util import apply
 
 # What each side of a module is at the interleaver's handoff, per transformers
@@ -131,14 +131,16 @@ SIDES: Dict[str, Dict[str, str]] = {
 # single-process run.
 
 # Styles refused rather than guessed at, with the reason a user is shown: these
-# do something other than slice the last dim — rescale an expert's input, or
-# split a fused kv projection — so neither the gather nor the re-split above
-# means anything for them. Read the style's ``transform_inputs_pre_forward``/
-# ``transform_output_post_forward`` before adding one; the name alone misled on
-# ``moe_tp_experts``.
+# do something other than slice the last dim — rescale an expert's input, split
+# a fused kv projection, or give several ranks the same attention heads — so
+# neither the gather nor the re-split above means anything for them. Read the
+# style's ``transform_inputs_pre_forward``/``transform_output_post_forward``
+# before adding one; the name alone misled on ``moe_tp_experts``.
 UNSUPPORTED: Dict[str, str] = {
     "moe_identity_expert": "expert-parallel (MoE)",
     "mla_kv_a_proj": "MLA split kv projection",
+    "unit_colwise": "whole attention heads, replicated across ranks",
+    "unit_rowwise": "whole attention heads, replicated across ranks",
 }
 
 # The oldest transformers this supports: the first whose model resolves its own
@@ -418,16 +420,24 @@ def _keep_tp_forward(envoy: Any, style: Any, mesh: Any) -> None:
     Installing the controller first and re-wrapping it gets that for free:
     ``install_forward`` captures whatever ``forward`` currently is, which is by
     then the controller.
+
+    Only a wrapper the controller displaces is put back. A style applied as a
+    forward pre-hook (``replicated_with_grad_allreduce`` from transformers 5.25)
+    is still in place, and a second one would all-reduce each parameter's
+    gradient twice.
     """
     module = envoy._module
     if module.__dict__.get(_TP_WRAPPED):
         return
 
+    # Read before the controller replaces the wrapper.
+    displaced = _framework_forward(module)
     # Assigns `forward` only the first time; a later call from
     # `Interleaver.instrument` finds the state already there and just registers
     # its route, so the wrapper installed below survives.
     install_controller(envoy)
-    style.install_forward(module, mesh)
+    if displaced:
+        style.install_forward(module, mesh)
     module.__dict__[_TP_WRAPPED] = True
 
 

@@ -31,7 +31,7 @@ from nnsight.intervention.backends.remote import AsyncRemoteBackend
 model = TransformersModel("meta-llama/Llama-3.1-70B")
 
 async def main():
-    backend = AsyncRemoteBackend(model.to_model_key())
+    backend = AsyncRemoteBackend(model)
 
     with model.trace("The Eiffel Tower is in the city of", backend=backend):
         logit = model.lm_head.output[0][-1].argmax(dim=-1).save()
@@ -48,7 +48,7 @@ asyncio.run(main())
 
 ```python
 async def run(prompt):
-    backend = AsyncRemoteBackend(model.to_model_key())
+    backend = AsyncRemoteBackend(model)
     with model.trace(prompt, backend=backend):
         out = model.lm_head.output[0][-1].argmax(dim=-1).save()
     result = await backend
@@ -67,7 +67,7 @@ Each backend holds its own websocket; its blocking `recv` runs through `asyncio.
 
 ```python
 async def main():
-    backend = AsyncRemoteBackend(model.to_model_key())
+    backend = AsyncRemoteBackend(model)
 
     with model.trace("Hello", backend=backend):
         out = model.lm_head.output.save()

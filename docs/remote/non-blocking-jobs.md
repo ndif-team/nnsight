@@ -56,7 +56,7 @@ If you've stored the job id, construct a poll-only backend later and fetch the r
 ```python
 from nnsight.intervention.backends.remote import RemoteBackend
 
-backend = RemoteBackend(model.to_model_key(), blocking=False, job_id="a3e1…")
+backend = RemoteBackend(blocking=False, job_id="a3e1…")
 
 result = backend()        # polls, since job_id is set; None until COMPLETED
 ```
