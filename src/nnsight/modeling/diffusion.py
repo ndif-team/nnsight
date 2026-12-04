@@ -89,6 +89,16 @@ class _PipelineModule(torch.nn.Module):
         return torch.Generator(device).manual_seed(seed)
 
 
+#: The pipeline call's keywords that hold one entry per prompt.
+_ROW_KEYWORDS = (
+    "prompt", "prompt_2", "prompt_3",
+    "negative_prompt", "negative_prompt_2", "negative_prompt_3",
+    "image", "mask_image", "control_image",
+    "prompt_embeds", "negative_prompt_embeds",
+    "pooled_prompt_embeds", "negative_pooled_prompt_embeds",
+)
+
+
 class DiffusionBatcher(Batcher):
     """Batcher for the denoiser's guidance-doubled, multi-image batch layout.
 
@@ -401,26 +411,38 @@ class DiffusionModel(HuggingFaceModel):
         return 1
 
     def _batch(self, invokes: list, fn: Any) -> tuple:
-        """Merge invokes' prompts (or ``prompt_embeds``) into one pipeline call."""
-        prompts: list = []
-        embeds: list = []
+        """Join the invokes' per-prompt keywords into one pipeline call.
+
+        Each keyword in ``_ROW_KEYWORDS`` is joined across invokes: tensors
+        concatenate on dim 0, anything else becomes one list with an entry per row
+        (a single value in an invoke of N prompts is repeated N times). Every other
+        keyword is a call argument, and a later invoke's wins. A per-prompt keyword
+        that some invokes give and others leave out raises ``ValueError``.
+        """
+        sizes = [self._batch_size(*inputs, **kwargs) for inputs, kwargs in invokes]
+        calls = [
+            {**kwargs, "prompt": inputs[0]} if inputs else kwargs
+            for inputs, kwargs in invokes
+        ]
         forward: dict = {}
-        for inputs, kwargs in invokes:
-            data = inputs[0] if inputs else kwargs.get("prompt")
-            embed = kwargs.get("prompt_embeds")
-            if embed is not None:
-                embeds.append(embed if embed.ndim == 3 else embed.unsqueeze(0))
-            elif isinstance(data, str):
-                prompts.append(data)
-            elif data is not None:
-                prompts.extend(data)
-            forward.update(
-                {k: v for k, v in kwargs.items() if k not in ("prompt", "prompt_embeds")}
-            )
-        if embeds:
-            forward["prompt_embeds"] = torch.cat(embeds, dim=0)
-        else:
-            forward["prompt"] = prompts
+        for kwargs in calls:
+            forward.update({k: v for k, v in kwargs.items() if k not in _ROW_KEYWORDS})
+        for key in _ROW_KEYWORDS:
+            values = [kwargs.get(key) for kwargs in calls]
+            if all(value is None for value in values):
+                continue
+            if any(value is None for value in values):
+                raise ValueError(
+                    f"{key!r} is given in some invokes and not in others; give it in "
+                    "every invoke or in none."
+                )
+            if isinstance(values[0], torch.Tensor):
+                forward[key] = torch.cat(values, dim=0)
+                continue
+            joined: list = []
+            for value, size in zip(values, sizes):
+                joined.extend(value if isinstance(value, (list, tuple)) else [value] * size)
+            forward[key] = joined
         return tuple(), forward
 
     # -- remote --------------------------------------------------------------

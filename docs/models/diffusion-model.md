@@ -147,6 +147,20 @@ with sd.generate(num_inference_steps=2, output_type="np") as tracer:
 
 With `num_images_per_prompt=2`, each invoke's denoiser view is `2 images x guidance = 4` rows. Edits stay isolated to their invoke — zeroing one prompt's denoiser rows leaves the other prompt's rows untouched.
 
+An invoke also takes the pipeline keywords that hold one entry per prompt: `prompt` and `negative_prompt` with their `_2` and `_3` forms, `image`, `mask_image`, `control_image`, and `prompt_embeds` and `pooled_prompt_embeds` with their `negative_` forms. They are joined across invokes in row order. A single value covers every prompt of its invoke, a list gives one entry per prompt, and tensors are concatenated on dim 0:
+
+```python
+with sd.generate(num_inference_steps=2, output_type="np") as tracer:
+    with tracer.invoke("a cat", negative_prompt="blurry"):
+        a = sd.unet.output[0].save()
+    with tracer.invoke(["a dog", "a fox"], negative_prompt="dark"):   # "dark" for both
+        b = sd.unet.output[0].save()
+```
+
+Give such a keyword in every invoke or in none; giving it in some only raises `ValueError`. Keywords on the trace call itself (`sd.trace(image=img, strength=0.6)` with the prompts in invokes) go to the pipeline as they are, for the whole batch.
+
+Narrowing knows three layouts of a denoiser tensor: one row per prompt, one row per image, and twice that under guidance. A tensor whose leading dim matches none of them is not split, so every invoke reads all of it. Flux's `img_ids` are such a tensor. InstructPix2Pix triples its denoiser batch for guidance, so there each invoke reads every prompt's rows.
+
 The *pipeline result object* cannot be read per invoke in a batched trace; read component tensors like `sd.unet.output[0]` inside each invoke.
 
 ### Iterating across denoising steps

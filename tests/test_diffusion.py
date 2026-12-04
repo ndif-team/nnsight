@@ -577,6 +577,41 @@ class TestBatching:
                 dog = sd.unet.output[0].save()
         assert bool((dog != 0).any())
 
+    @torch.no_grad()
+    def test_negative_prompt_per_invoke(self, sd):
+        # The text encoder's second call encodes the negative prompts.
+        with sd.generate(**KWARGS) as tracer:
+            with tracer.invoke("a cat", negative_prompt="blurry"):
+                for step in tracer.iter[1]:
+                    cat = sd.text_encoder.input.save()
+            with tracer.invoke(["a dog", "a fox"], negative_prompt="dark"):
+                for step in tracer.iter[1]:
+                    pair = sd.text_encoder.input.save()
+        assert torch.equal(pair[0], pair[1])
+        assert not torch.equal(cat[0], pair[0])
+
+    @torch.no_grad()
+    def test_prompt_embeds_per_invoke(self, sd):
+        dim = sd.unet.config.cross_attention_dim
+        embeds = torch.randn(2, 4, dim)
+        attn = sd.unet.mid_block.attentions[0].transformer_blocks[0].attn2
+        with sd.generate(**KWARGS) as tracer:
+            with tracer.invoke(prompt_embeds=torch.randn(1, 4, dim)):
+                pass
+            with tracer.invoke(prompt_embeds=embeds):
+                seen = attn.inputs[1]["encoder_hidden_states"].save()
+        # Under guidance an invoke's unconditional rows come before its prompts'.
+        assert torch.equal(seen[2:], embeds)
+
+    def test_prompt_in_some_invokes_only_raises(self, sd):
+        dim = sd.unet.config.cross_attention_dim
+        with pytest.raises(ValueError, match="'prompt'"):
+            with sd.generate(**KWARGS) as tracer:
+                with tracer.invoke("a cat"):
+                    pass
+                with tracer.invoke(prompt_embeds=torch.randn(1, 4, dim)):
+                    pass
+
 
 # ---------------------------------------------------------------------------
 # DiffusionModel behaviors these tests rely on:
