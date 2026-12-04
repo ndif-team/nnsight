@@ -308,11 +308,11 @@ class DiffusionModel(HuggingFaceModel):
     # -- running -------------------------------------------------------------
 
     def trace(self, *inputs: Any, fn: Any = None, **kwargs: Any):
-        """Trace the whole pipeline, defaulting to a single denoising step.
+        """Trace the whole pipeline, defaulting to one or two denoising steps.
 
-        ``num_inference_steps=1`` unless overridden — a fast one-step pass for
-        inspecting or editing activations. On a pipeline that takes ``strength``
-        the default is ``ceil(1 / strength)``, which leaves at least one step.
+        ``num_inference_steps=1`` unless overridden — a fast pass for inspecting or
+        editing activations — or ``ceil(1 / strength)`` on a pipeline that takes
+        ``strength``, which leaves one step (two on some, such as Flux and SD3).
         ``model.output`` is the pipeline's output object.
 
         Examples:
@@ -326,11 +326,10 @@ class DiffusionModel(HuggingFaceModel):
 
     def _call(self, *inputs: Any, **kwargs: Any) -> Any:
         if "num_inference_steps" not in kwargs:
-            parameters = inspect.signature(self.pipeline.__call__).parameters
-            # A pipeline that takes `strength` can keep as few as `int(steps * strength)` steps.
-            strength = kwargs.get(
-                "strength", parameters["strength"].default if "strength" in parameters else 1
-            )
+            signature = inspect.signature(self.pipeline.__call__)
+            parameter = signature.parameters.get("strength")
+            # Stable Diffusion keeps `int(steps * strength)` of the steps.
+            strength = kwargs.get("strength", parameter.default) if parameter else 1
             kwargs["num_inference_steps"] = math.ceil(1 / strength)
         return self._module(*inputs, **kwargs)
 
@@ -338,7 +337,7 @@ class DiffusionModel(HuggingFaceModel):
         """Refuse: the scheduler indexes by tensor values, which a fake tensor lacks."""
         raise NotImplementedError(
             "scan is unavailable on DiffusionModel; read shapes from "
-            "model.trace(...), which runs one denoising step by default"
+            "model.trace(...), which runs one or two denoising steps by default"
         )
 
     @traceable

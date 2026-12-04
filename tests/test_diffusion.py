@@ -18,6 +18,7 @@ import torch
 pytest.importorskip("diffusers")
 
 import numpy
+from diffusers import DDIMScheduler
 
 from nnsight.modeling.diffusion import DiffusionModel, _resolve_component_class
 
@@ -138,11 +139,13 @@ class TestTrace:
         assert len(steps) == 1
 
     @torch.no_grad()
-    @pytest.mark.parametrize("strength", [{}, {"strength": 0.3}], ids=["default", "given"])
-    def test_trace_default_leaves_a_step_whatever_the_strength(self, strength):
-        # diffusers keeps int(steps * strength) of the steps, so one step leaves none.
-        model = DiffusionModel(REPO, task="image-to-image", safety_checker=None)
-        with model.trace(PROMPT, image=_grey(), output_type="np", **strength):
+    @pytest.mark.parametrize("kwargs", [{}, {"strength": 0.3}], ids=["default", "given"])
+    def test_trace_default_leaves_a_step_whatever_the_strength(self, kwargs):
+        # PNDM's extra timestep would hide a step count that leaves none.
+        model = DiffusionModel(
+            REPO, task="image-to-image", safety_checker=None, scheduler=DDIMScheduler()
+        )
+        with model.trace(PROMPT, image=_grey(), output_type="np", **kwargs):
             out = model.output.save()
         assert out.images.shape == (1, 64, 64, 3)
 

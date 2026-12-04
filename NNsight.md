@@ -1412,7 +1412,7 @@ Full page: [docs/models/transformers-model.md](docs/models/transformers-model.md
 
 `DiffusionModel` (`modeling/diffusion.py`) wraps a `diffusers.DiffusionPipeline`. A diffusion pipeline is not itself a module — it orchestrates several (unet/transformer, vae, text_encoder, scheduler, ...) around a denoising loop — so nnsight wraps it in a `_PipelineModule` that registers each *module* component as a child and forwards a call to the pipeline's denoising loop. The result: each module component is an envoy (`model.unet` or `model.transformer`, `model.vae`, `model.text_encoder`, ...), and `model.output` / `tracer.result` is the pipeline's own image output object (read the images off its `.images`).
 
-Both `trace` and `generate` run the *whole* pipeline, interventions firing on every component the denoising loop invokes; they differ only in the default step count. `trace` defaults to `num_inference_steps=1` — a fast one-step pass for inspecting or editing activations — while `generate` uses the pipeline's own default. Use `tracer.iter` to target a particular inference step.
+Both `trace` and `generate` run the *whole* pipeline, interventions firing on every component the denoising loop invokes; they differ only in the default step count. `trace` defaults to `num_inference_steps=1` (`ceil(1 / strength)` on a pipeline that takes `strength`) — a fast pass for inspecting or editing activations — while `generate` uses the pipeline's own default. Use `tracer.iter` to target a particular inference step.
 
 ```python
 model = DiffusionModel("stabilityai/sdxl-turbo")
