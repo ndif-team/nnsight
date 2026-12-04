@@ -50,6 +50,47 @@ print(last.saves["logits"].shape)       # `logits` itself is still unbound
 - A stream closed before it finishes aborts the request and frees its worker (`async_backend.py`).
 - Errors in the block surface when you iterate the stream (a `1/0` raises `RuntimeError: ...ZeroDivisionError`).
 - `model.generate(...)` on an async engine returns a coroutine; `await` it.
+
+## Tracing from threads
+
+A trace made from another thread while the engine's loop runs on its own cannot consume a stream.
+It runs to completion instead, as on a synchronous engine: the saved names are bound after the block,
+and several invokes are allowed. Its requests join whatever the engine is batching, so threads share
+one engine:
+
+```python
+import asyncio
+import threading
+from nnsight.modeling.vllm import VLLM
+
+def main():
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+
+    async def build():                      # built on the loop it will answer on
+        return VLLM("gpt2", gpu_memory_utilization=0.1, dispatch=True, mode="async")
+
+    model = asyncio.run_coroutine_threadsafe(build(), loop).result()
+
+    def work(prompt):
+        with model.trace(prompt, temperature=0.0, max_tokens=5):
+            logits = model.logits.save()
+        print(prompt, logits.shape)
+
+    threads = [threading.Thread(target=work, args=(prompt,))
+               for prompt in ["The Eiffel Tower is in", "The capital of Japan is"]]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+if __name__ == "__main__":
+    main()
+```
+
+A value differs in its last bits with what else was in the batch. An exception raised in a waiting
+thread from outside it ends the wait and aborts that thread's requests on the engine.
+
 ## Remote / serve
 
 - `trace(..., remote=True)` runs on NDIF. The model key is the repo id (`vllm.py`).
