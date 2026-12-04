@@ -94,6 +94,24 @@ class VLLMTracer(InterleavingTracer):
 
     def execute(self, code: CodeType) -> None:
         """Build the workers, run the forward interleaved, push results back."""
+        model = self.envoy
+        if model._threaded():
+            # Other threads trace this engine too. They share the interleaver
+            # while a trace builds its workers, and nothing while the engine runs.
+            try:
+                with model.interleaver.building:
+                    try:
+                        mediators, (prompts, params, adapters), kwargs = self.prepare(code)
+                        model._attach_mediators(params, adapters, **kwargs)
+                    finally:
+                        model.interleaver.cancel()
+                outputs = model._wait(model._generate_async(prompts, params, adapters))
+                model._collect(mediators, outputs)
+                for mediator in mediators:
+                    push_result(self.info.frame, mediator.lcls.writes())
+            finally:
+                clear_shared_locals()
+            return
         try:
             mediators, args, kwargs = self.prepare(code)
             self.envoy.interleave(self.fn, *args, **kwargs)
