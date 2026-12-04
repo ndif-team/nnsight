@@ -20,27 +20,30 @@ from nnsight import DiffusionModel
 sd = DiffusionModel("stabilityai/stable-diffusion-2-1", dispatch=True)
 ```
 
+`DiffusionModel` needs diffusers 0.40 or later.
+
 ### Constructor
 
 ```python
 DiffusionModel(
-    repo_id,
+    repo_id,                # repo id, or a loaded DiffusionPipeline
     *,
     task=None,              # "image-to-image", "inpainting", ...
     revision=None,          # git branch / tag / commit
     dispatch=False,         # True = load real weights now; False = lazy meta build
     rename=None,            # dict of module-path aliases
-    **kwargs,               # forwarded to from_pretrained()
+    **kwargs,               # forwarded to from_pretrained(), except device=
 )
 ```
 
 | Parameter | Description |
 |-----------|-------------|
-| `repo_id` | HuggingFace repo id (e.g. `"stabilityai/stable-diffusion-2-1"`, `"black-forest-labs/FLUX.1-schnell"`). |
+| `repo_id` | HuggingFace repo id (e.g. `"stabilityai/stable-diffusion-2-1"`, `"black-forest-labs/FLUX.1-schnell"`), a local path, or a loaded `DiffusionPipeline`, whose `name_or_path` becomes `model.repo_id`. A loaded pipeline is moved by `device=` and switched to the class of `task=`; `dtype=` is not applied to it. |
 | `task` | What to load the weights for: `"text-to-image"`, `"image-to-image"`, `"inpainting"` or `"text-to-audio"`. Default `None` loads the class the repo's `model_index.json` declares. See [A different task from the same weights](#a-different-task-from-the-same-weights). |
 | `dispatch` | `True` loads real weights via `from_pretrained` during `__init__`. `False` (default) builds a meta pipeline: each `nn.Module` component from its config on the `meta` device, light components (schedulers, tokenizers) loaded normally (`_build_component`). |
 | `rename` | Module-path aliases, e.g. `{"unet": "denoiser"}`. |
-| `torch_dtype`, `safety_checker=None`, `variant`, ... | Forwarded to `from_pretrained` for real loading. |
+| `dtype`, `device` | See [Precision and placement](#precision-and-placement). |
+| `device_map`, `variant`, `safety_checker=None`, ... | Forwarded to `from_pretrained`. The lazy build reads every config with `cache_dir`, `token`, `local_files_only` and `force_download`, and a kwarg naming a component is used there too: `unet=my_unet` in place of building it, `None` to leave it out (`text_encoder_3=None`). |
 
 ### A different task from the same weights
 
@@ -62,18 +65,13 @@ Each task loads through diffusers' `AutoPipelineFor*` class for it, which picks 
 
 ### Precision and placement
 
-Precision goes by **`torch_dtype=`**, diffusers' spelling, since the keyword is forwarded to `DiffusionPipeline.from_pretrained` untouched. `dtype=`, which is what `TransformersModel` takes, is accepted and ignored:
+`dtype=` is a `torch.dtype` or its name (`"bfloat16"`, `"torch.float16"`). `torch_dtype=` is the same keyword.
+
+`device=` (`"cuda"`, `"cuda:1"`, `0`) moves the loaded pipeline to one device. With neither `device=` nor `device_map=`, the pipeline loads on CPU. `device_map=` goes to diffusers unchanged. The lazy build does not apply the dtype.
 
 ```python
-DiffusionModel(REPO, torch_dtype=torch.float16, dispatch=True).unet.dtype   # torch.float16
-DiffusionModel(REPO, dtype=torch.float16, dispatch=True).unet.dtype         # torch.float32
-```
-
-Placement follows diffusers too, and is the reverse of `TransformersModel`: `device_map="cuda"` puts the pipeline on the GPU, and `device=` is accepted and ignored. With neither, the pipeline loads on CPU.
-
-```python
-DiffusionModel(REPO, device_map="cuda", dispatch=True).unet.device   # cuda:0
-DiffusionModel(REPO, device="cuda", dispatch=True).unet.device       # cpu
+model = DiffusionModel(REPO, dtype="bfloat16", device="cuda", dispatch=True)
+model.unet.dtype, model.unet.device   # torch.bfloat16, cuda:0
 ```
 
 ## Canonical pattern

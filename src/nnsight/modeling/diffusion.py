@@ -73,6 +73,8 @@ class _PipelineModule(torch.nn.Module):
         # `loaded` is what `DiffusionModel._remoteable_set_env` switches back to.
         self.pipeline = pipeline
         self.loaded = pipeline
+        # Where `HuggingFaceModel` reads the repo id of a module it is handed.
+        self.name_or_path = pipeline.name_or_path
         for name, component in pipeline.components.items():
             if isinstance(component, torch.nn.Module):
                 self.add_module(name, component)
@@ -202,20 +204,22 @@ class DiffusionModel(HuggingFaceModel):
     tokenizer, ...) load normally, and a meta pipeline of the same shape is
     assembled from them.
 
-    Requires the optional ``diffusers`` package.
+    Requires the optional ``diffusers`` package, 0.40 or later.
 
     Args:
-        repo_id: A ``diffusers`` pipeline repo id (or local path) to load.
+        repo_id: A ``diffusers`` pipeline repo id (or local path) to load, or a
+            loaded ``DiffusionPipeline`` to wrap.
         *args: Forwarded to the mixin chain.
         task: What to load the weights for: ``"text-to-image"``,
             ``"image-to-image"``, ``"inpainting"`` or ``"text-to-audio"``, each
             loaded through diffusers' ``AutoPipelineFor*`` class for it. ``None``
             loads the class the repo's ``model_index.json`` declares.
         **kwargs: Forwarded to the mixin chain and, on dispatch, to
-            ``from_pretrained``. ``rename=`` exposes components
-            under different envoy names (e.g. ``{"unet": "denoiser"}``);
-            ``dispatch=True`` loads real weights immediately instead of building
-            lazily on the meta device.
+            ``from_pretrained``. ``device=`` moves the loaded pipeline to one
+            device; ``dtype=`` (or ``torch_dtype=``) also takes a dtype name.
+            ``rename=`` exposes components under different envoy names (e.g.
+            ``{"unet": "denoiser"}``); ``dispatch=True`` loads real weights
+            immediately instead of building lazily on the meta device.
 
     Examples:
         >>> from nnsight.modeling.diffusion import DiffusionModel
@@ -231,12 +235,23 @@ class DiffusionModel(HuggingFaceModel):
     def __init__(
         self, repo_id: Any, *args: Any, task: str | None = None, **kwargs: Any
     ) -> None:
+        import diffusers
+        from packaging.version import Version
+
+        if Version(diffusers.__version__) < Version("0.40.0"):
+            raise RuntimeError(
+                f"DiffusionModel needs diffusers >= 0.40.0, but {diffusers.__version__} "
+                "is installed."
+            )
         if task is not None and task not in _TASKS:
             raise ValueError(
                 f"DiffusionModel has no task {task!r}; the tasks are {list(_TASKS)}."
             )
         self.pipeline = None
         self.task = task
+        # The mixins wrap an `nn.Module` and load anything else as a repo id.
+        if isinstance(repo_id, diffusers.DiffusionPipeline):
+            repo_id = _PipelineModule(repo_id)
         super().__init__(repo_id, *args, **kwargs)
 
     def _pipeline_class(self, task: str | None) -> type:
@@ -249,26 +264,38 @@ class DiffusionModel(HuggingFaceModel):
 
     # -- loading -------------------------------------------------------------
 
-    def _meta_pipeline(self, repo_id: str) -> "DiffusionPipeline":
+    def _meta_pipeline(self, repo_id: str, **kwargs: Any) -> "DiffusionPipeline":
         # Build the pipeline component-by-component so no weights are loaded:
         # module components come from their config on meta (see MetaDevice),
         # everything else (schedulers, tokenizers, processors) loads normally.
         import diffusers
 
-        config = diffusers.DiffusionPipeline.load_config(
-            repo_id, revision=self.revision
-        )
+        # Only the Hub kwargs: a tokenizer keeps any kwarg it does not know as
+        # an init kwarg.
+        fetch = {
+            k: v
+            for k, v in kwargs.items()
+            if k in ("cache_dir", "token", "local_files_only", "force_download", "proxies")
+        }
+        fetch["revision"] = self.revision
+        config = diffusers.DiffusionPipeline.load_config(repo_id, **fetch)
         # The declared class whatever the task: an Auto class cannot be
         # constructed, and every task's class takes the same components.
         pipeline_cls = getattr(diffusers, config["_class_name"])
 
         expected = set(inspect.signature(pipeline_cls.__init__).parameters) - {"self"}
 
-        components: dict[str, Any] = {}
+        # Every constructor argument, as `from_pretrained` passes them on.
+        components: dict[str, Any] = {k: v for k, v in kwargs.items() if k in expected}
         for name, spec in config.items():
             # Each component is recorded as [library_name, class_name]; scalars
             # like `_class_name` or `requires_safety_checker` aren't components.
-            if name.startswith("_") or not isinstance(spec, list) or name not in expected:
+            if (
+                name in components
+                or name.startswith("_")
+                or not isinstance(spec, list)
+                or name not in expected
+            ):
                 continue
             library, class_name = spec
             klass = _resolve_component_class(library, class_name)
@@ -277,24 +304,22 @@ class DiffusionModel(HuggingFaceModel):
                 # would for a disabled one (e.g. a safety checker).
                 components[name] = None
                 continue
-            components[name] = self._build_component(klass, repo_id, name)
+            components[name] = self._build_component(klass, repo_id, name, fetch)
 
         return pipeline_cls(**components)
 
-    def _build_component(self, klass: type, repo_id: str, name: str) -> Any:
+    def _build_component(self, klass: type, repo_id: str, name: str, fetch: dict) -> Any:
         import transformers
 
         # Module components carry the weights, so build them empty from config.
         if isinstance(klass, type) and issubclass(klass, torch.nn.Module):
             if hasattr(klass, "from_config") and hasattr(klass, "load_config"):
                 # diffusers ModelMixin / ConfigMixin.
-                sub_config = klass.load_config(
-                    repo_id, subfolder=name, revision=self.revision
-                )
+                sub_config = klass.load_config(repo_id, subfolder=name, **fetch)
                 return klass.from_config(sub_config)
             # transformers PreTrainedModel.
             sub_config = transformers.AutoConfig.from_pretrained(
-                repo_id, subfolder=name, revision=self.revision
+                repo_id, subfolder=name, **fetch
             )
             return klass._from_config(sub_config)
 
@@ -302,17 +327,38 @@ class DiffusionModel(HuggingFaceModel):
         # fully, on a real device: their constructors may move buffers around,
         # which a meta tensor can't do.
         with MetaDevice.real():
-            return klass.from_pretrained(repo_id, subfolder=name, revision=self.revision)
+            return klass.from_pretrained(repo_id, subfolder=name, **fetch)
 
     def _load_meta(self, repo_id: str, *args: Any, **kwargs: Any) -> torch.nn.Module:
-        self.pipeline = self._meta_pipeline(repo_id)
+        self.pipeline = self._meta_pipeline(repo_id, **kwargs)
         return _PipelineModule(self.pipeline)
 
-    def _load(self, repo_id: str, *args: Any, **kwargs: Any) -> torch.nn.Module:
+    def _load(
+        self, repo_id: str, *args: Any, device: Any = None, **kwargs: Any
+    ) -> torch.nn.Module:
+        from .quantization import _torch_dtype
+
+        # diffusers reads a dtype name as float32.
+        for key in ("dtype", "torch_dtype"):
+            if isinstance(kwargs.get(key), str):
+                kwargs[key] = _torch_dtype(kwargs[key])
         self.pipeline = self._pipeline_class(self.task).from_pretrained(
             repo_id, revision=self.revision, **kwargs
         )
+        # diffusers' `from_pretrained` takes no `device`.
+        if device is not None:
+            self.pipeline.to(device)
         return _PipelineModule(self.pipeline)
+
+    def _wrap(
+        self, module: _PipelineModule, *args: Any, device: Any = None, **kwargs: Any
+    ) -> torch.nn.Module:
+        if self.task is not None:
+            module.pipeline = self._pipeline_class(self.task).from_pipe(module.loaded)
+        self.pipeline = module.pipeline
+        if device is not None:
+            self.pipeline.to(device)
+        return module
 
     # -- running -------------------------------------------------------------
 

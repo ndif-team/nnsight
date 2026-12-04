@@ -50,7 +50,7 @@ dependencies = [
 dev = [
     "pytest",
     "pillow",
-    "diffusers",
+    "diffusers>=0.40",
     "accelerate",
     # Task-shape tests: TAPAS table-question-answering builds a DataFrame;
     # the tiny any-to-any checkpoint's vision tower is a timm model.
