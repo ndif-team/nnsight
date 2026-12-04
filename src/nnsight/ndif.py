@@ -168,7 +168,7 @@ class NdifStatus:
         Status.REDEPLOYING: "NDIF Service: Redeploying 🟡",
         Status.DOWN: (
             "NDIF Service: Down 🔴\nVisit our community support at "
-            "https://discuss.ndif.us/ or try again later."
+            "https://discord.gg/6uFJmCSwW7 or try again later."
         ),
     }
 

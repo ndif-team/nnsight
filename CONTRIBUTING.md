@@ -152,7 +152,6 @@ and PyTorch versions, a minimal reproduction, and the full traceback.
 ## Community
 
 - Documentation: [nnsight.net](https://nnsight.net)
-- Forum: [discuss.ndif.us](https://discuss.ndif.us)
 - Discord: [discord.gg/6uFJmCSwW7](https://discord.gg/6uFJmCSwW7)
 
 ## License
