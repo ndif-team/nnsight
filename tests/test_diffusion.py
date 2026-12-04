@@ -592,6 +592,64 @@ class TestBatching:
                 dog = sd.unet.output[0].save()
         assert bool((dog != 0).any())
 
+    @torch.no_grad()
+    def test_each_invoke_encodes_its_own_negative_prompt(self, sd):
+        # The text encoder's second call encodes the negative prompts.
+        with sd.generate(**KWARGS) as tracer:
+            with tracer.invoke("a cat", negative_prompt="blurry"):
+                for step in tracer.iter[1]:
+                    cat = sd.text_encoder.input.save()
+            with tracer.invoke(["a dog", "a fox"], negative_prompt="dark"):
+                for step in tracer.iter[1]:
+                    pair = sd.text_encoder.input.save()
+        assert torch.equal(pair[0], pair[1])
+        assert not torch.equal(cat[0], pair[0])
+
+    @torch.no_grad()
+    def test_prompt_embeds_reach_their_own_rows(self, sd):
+        dim = sd.unet.config.cross_attention_dim
+        embeds = torch.randn(2, 4, dim)
+        attn = sd.unet.mid_block.attentions[0].transformer_blocks[0].attn2
+        with sd.generate(**KWARGS) as tracer:
+            with tracer.invoke(prompt_embeds=torch.randn(1, 4, dim)):
+                pass
+            with tracer.invoke(prompt_embeds=embeds):
+                seen = attn.inputs[1]["encoder_hidden_states"].save()
+        # Under guidance an invoke's unconditional rows come before its prompts'.
+        assert torch.equal(seen[2:], embeds)
+
+    def test_prompt_in_some_invokes_only_raises(self, sd):
+        dim = sd.unet.config.cross_attention_dim
+        with pytest.raises(ValueError, match="'prompt'"):
+            with sd.generate(**KWARGS) as tracer:
+                with tracer.invoke("a cat"):
+                    pass
+                with tracer.invoke(prompt_embeds=torch.randn(1, 4, dim)):
+                    pass
+
+    def test_a_list_without_one_entry_per_prompt_raises(self, sd):
+        with pytest.raises(ValueError, match="'negative_prompt'"):
+            with sd.generate(**KWARGS) as tracer:
+                with tracer.invoke("a cat", negative_prompt=["n1", "n2"]):
+                    pass
+                with tracer.invoke(["a dog", "a fox"], negative_prompt=["z"]):
+                    pass
+
+    @torch.no_grad()
+    def test_assigning_a_tensor_in_no_batch_layout_replaces_it(self, sd):
+        # The position embedding is [1, seq, dim] whatever the batch size.
+        embeddings = sd.text_encoder.embeddings
+        with sd.generate(**KWARGS) as tracer:
+            with tracer.invoke("a cat"):
+                tokens = embeddings.token_embedding.output.save()
+                embeddings.position_embedding.output = torch.zeros_like(
+                    embeddings.position_embedding.output
+                )
+                summed = embeddings.output.save()
+            with tracer.invoke("a dog"):
+                pass
+        assert torch.equal(summed, tokens)
+
 
 # ---------------------------------------------------------------------------
 # DiffusionModel behaviors these tests rely on:
