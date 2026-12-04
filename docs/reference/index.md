@@ -16,4 +16,4 @@ Lookup pages: the exact name, signature, setting or term.
 | [config.md](./config.md) | Every `CONFIG.API.*` / `CONFIG.APP.*` setting and environment variable: default, load order, how to persist. |
 | [glossary.md](./glossary.md) | One-line definitions of nnsight terms (Envoy, Mediator, Interleaver, controller, occurrence, …), each linked to its home page. |
 | [migrating-to-0.8.md](./migrating-to-0.8.md) | Porting pre-0.8 code: removed names and their errors, deprecations and their warnings, behavior changes. |
-| [external-resources.md](./external-resources.md) | Docs site and tutorials, GitHub, Discord, forum, paper, NDIF login/status, related projects. |
+| [external-resources.md](./external-resources.md) | Docs site and tutorials, GitHub, Discord, paper, NDIF login/status, related projects. |
