@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import importlib
 import inspect
 from typing import TYPE_CHECKING, Any, Optional
@@ -493,8 +494,10 @@ class DiffusionModel(HuggingFaceModel):
         """Switch the pipeline to the request's task.
 
         The Auto class's ``from_pipe`` shares the loaded pipeline's components, so
-        nothing is reloaded and the envoy tree stays valid. ``None`` restores the
-        loaded pipeline itself: ``DiffusionPipeline.from_pipe`` would cast every
+        nothing is reloaded and the envoy tree stays valid. The scheduler is copied
+        instead: a run changes it (``add_noise`` moves its tensors to the device),
+        and one task's run must not change the next request's. ``None`` restores
+        the loaded pipeline itself: ``DiffusionPipeline.from_pipe`` would cast every
         component to float32.
 
         Raises:
@@ -505,7 +508,9 @@ class DiffusionModel(HuggingFaceModel):
             return
         pipeline = self._module.loaded
         if task is not None:
-            pipeline = self._pipeline_class(task).from_pipe(pipeline)
+            pipeline = self._pipeline_class(task).from_pipe(
+                pipeline, scheduler=copy.deepcopy(pipeline.scheduler)
+            )
         self.task = task
         self.pipeline = self._module.pipeline = pipeline
 
