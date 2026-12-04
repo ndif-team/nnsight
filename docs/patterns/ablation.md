@@ -136,11 +136,11 @@ with model.trace(prompt):
 
 ### Percentile-band ablation
 
-Zero each neuron's firings that fall inside the central band of its own
+Mean-ablate each neuron's firings that fall inside the central band of its own
 distribution and keep only its tails — for a 3/97 band, everything between the
 neuron's 3rd and 97th percentiles. Both tails are kept, since a gated-MLP neuron
 fires in either sign. Pass 1 collects every token's neuron activations over a reference
-corpus; pass 2 writes the band to zero. See Goodfire (2026),
+corpus; pass 2 writes each neuron's reference mean into the band. See Goodfire (2026),
 ["Neurons as an Interpretable Basis"](https://www.goodfire.com/research/neurons-as-an-interpretable-basis).
 
 ```python
@@ -163,16 +163,17 @@ for text in corpus:
 
 acts = torch.cat(acts).float()                                           # [tokens, 3072]
 low, high = torch.quantile(acts, acts.new_tensor([0.03, 0.97]), dim=0)   # each [3072]
+mean = acts.mean(dim=0)                                                  # [3072]
 
-# Pass 2: zero the in-band firings, keep the tails.
+# Pass 2: write each neuron's mean into its in-band firings, keep the tails.
 with model.trace(prompt):
     act = model.transformer.h[LAYER].mlp.act.output
     in_band = (act >= low) & (act <= high)
-    model.transformer.h[LAYER].mlp.act.output = act.masked_fill(in_band, 0)
-    zeroed = in_band.float().mean().save()
+    model.transformer.h[LAYER].mlp.act.output = torch.where(in_band, mean.to(act.dtype), act)
+    ablated = in_band.float().mean().save()
     logits = model.lm_head.output[:, -1, :].save()
 
-# band-ablated P(Paris) = 0.053, with 89% of the prompt's firings zeroed (baseline 0.070)
+# band-ablated P(Paris) = 0.056, with 89% of the prompt's firings mean-ablated (baseline 0.070)
 ```
 
 The quantiles are only as good as the reference set: these 53 tokens leave about
