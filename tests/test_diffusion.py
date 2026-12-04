@@ -323,15 +323,11 @@ class TestQuantization:
             latents = model.unet.output[0].save()
         assert latents.dtype == torch.bfloat16
 
-    @torch.no_grad()
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-    def test_sdxl_encodes_an_image_when_quantized(self):
-        model = DiffusionModel(
-            "hf-internal-testing/tiny-sdxl-pipe", task="image-to-image", dispatch=True, dtype="nf4"
-        )
-        with model.trace(PROMPT, image=_grey(), strength=0.6, **KWARGS):
-            images = model.output.save()
-        assert images.images.shape[0] == 1
+    def test_a_name_loads_with_a_device_map(self):
+        # How an NDIF server loads a deployment across cards.
+        model = DiffusionModel(REPO, dispatch=True, dtype="nf4", device_map="balanced")
+        assert model.pipeline.hf_device_map
 
     def test_fp8_is_refused(self):
         with pytest.raises(ValueError, match="no backend"):

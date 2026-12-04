@@ -166,10 +166,9 @@ A `TransformersModel` needs no GPU: bitsandbytes quantizes and runs `nf4` and
 without one. What the quantizers reject is the `meta` device.
 
 That refusal is why `dispatch=False` is still fine: the **meta build ignores the
-quantization** and, on a `TransformersModel`, builds the architecture at the
-compute dtype, which is what makes the lazy path work and what lets a client model
-a checkpoint a server holds quantized. The weights are only quantized when they
-are actually loaded.
+quantization**, which is what makes the lazy path work and what lets a client model
+a checkpoint a server holds quantized; a `TransformersModel` builds it at the
+compute dtype. The weights are only quantized when they are actually loaded.
 
 ## Names that are not formats
 
@@ -196,8 +195,8 @@ passing both raises, since they are two answers to how the weights are held.
 
 ## DiffusionModel
 
-`DiffusionModel` takes every name but `fp8`, which raises `ValueError`: diffusers
-has no backend for it.
+`DiffusionModel` takes every name but `fp8`, which raises `ValueError`: `fp8` names
+transformers' own FP8 quantizer, and diffusers has no backend for it.
 
 ```python
 from nnsight import DiffusionModel

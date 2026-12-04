@@ -343,17 +343,16 @@ class DiffusionModel(HuggingFaceModel):
         if fmt is not None:
             # diffusers' `from_pretrained` refuses any config but a pipeline-level one.
             config = kwargs["quantization_config"]
-            components = diffusers.DiffusionPipeline.load_config(
-                repo_id, revision=self.revision, **kwargs
-            )
             kwargs["quantization_config"] = diffusers.PipelineQuantizationConfig(
                 quant_backend="bitsandbytes_4bit" if config.load_in_4bit else "bitsandbytes_8bit",
                 quant_kwargs=config.to_dict(),
-                # What diffusers loads, but the VAE: pipelines cast it to float32
-                # (`force_upcast`), which a quantized model refuses.
+                # Not the VAE: pipelines cast it to float32 (`force_upcast`), which a
+                # quantized model refuses. The other conditions keep diffusers from warning.
                 components_to_quantize=[
                     name
-                    for name, spec in components.items()
+                    for name, spec in diffusers.DiffusionPipeline.load_config(
+                        repo_id, revision=self.revision, **kwargs
+                    ).items()
                     if isinstance(spec, list) and spec[0] and name not in kwargs and name != "vae"
                 ],
             )
@@ -365,7 +364,7 @@ class DiffusionModel(HuggingFaceModel):
         self.pipeline = self._pipeline_class(self.task).from_pretrained(
             repo_id, revision=self.revision, **kwargs
         )
-        if fmt is not None and device is None:
+        if fmt is not None and device is None and kwargs.get("device_map") is None:
             # Where bitsandbytes put the quantized components; the VAE loaded on CPU.
             device = torch.cuda.current_device()
         # diffusers' `from_pretrained` takes no `device`.
