@@ -136,7 +136,7 @@ If the runtime should run on NDIF, extend `Remotable` and implement:
 
 `__getstate__` on `Envoy` (`envoy.py`) already tags the interleaver and modules;
 runtimes with a live engine handle null it out (`VLLM.__getstate__` nulls
-`vllm_entrypoint`; `DiffusionModel.__getstate__` pops `pipeline`). See
+`vllm_entrypoint`). See
 [serialization.md](./serialization.md).
 
 ### Custom backend / tracer
