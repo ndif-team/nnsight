@@ -18,9 +18,9 @@ import torch
 pytest.importorskip("diffusers")
 
 import numpy
-from diffusers import DDIMScheduler
+from diffusers import DDIMScheduler, StableDiffusionPipeline
 
-from nnsight.modeling.diffusion import DiffusionModel, _resolve_component_class
+from nnsight.modeling.diffusion import DiffusionModel
 
 REPO = "hf-internal-testing/tiny-stable-diffusion-torch"
 PROMPT = "a photo of a cat"
@@ -89,7 +89,11 @@ class TestBuild:
         model.dispatch()
         assert model.dispatched is True
         assert next(model.unet.parameters()).device.type != "meta"
-        assert model.pipeline is model._module.pipeline
+
+    def test_the_pipeline_cannot_be_assigned(self, sd):
+        # An assigned copy would hide the pipeline that runs.
+        with pytest.raises(AttributeError):
+            sd.pipeline = sd.pipeline
 
 
 class TestGeneration:
@@ -109,6 +113,22 @@ class TestGeneration:
     @torch.no_grad()
     def test_eager_generate_without_block(self, sd):
         out = sd.generate(PROMPT, **KWARGS)
+        assert out.images.shape == (1, 128, 128, 3)
+
+    @torch.no_grad()
+    def test_positional_inputs_after_the_prompt_reach_the_pipeline(self, sd):
+        # StableDiffusionPipeline.__call__(prompt, height, width, ...)
+        out = sd.generate(PROMPT, 64, 64, **KWARGS)
+        assert out.images.shape == (1, 64, 64, 3)
+
+    @torch.no_grad()
+    def test_a_pipeline_that_hides_its_parameters_takes_the_prompt_first(self):
+        class Hidden(StableDiffusionPipeline):
+            def __call__(self, *args, **kwargs):
+                return super().__call__(*args, **kwargs)
+
+        model = DiffusionModel(Hidden.from_pretrained(REPO, safety_checker=None))
+        out = model.generate(PROMPT, **KWARGS)
         assert out.images.shape == (1, 128, 128, 3)
 
     @torch.no_grad()
@@ -213,11 +233,6 @@ class TestTask:
         assert set(model.pipeline.components) == components
         assert isinstance(denoised, torch.Tensor)
 
-    def test_text_to_audio_has_no_pipeline_for_this_architecture(self):
-        model = DiffusionModel(REPO, task="text-to-audio")
-        with pytest.raises(ValueError, match="can't find a pipeline"):
-            model.dispatch()
-
     def test_an_unknown_task_raises(self):
         with pytest.raises(ValueError, match="image-to-image"):
             DiffusionModel(REPO, task="img2img")
@@ -229,13 +244,12 @@ class TestTask:
         client = DiffusionModel(REPO, task="inpainting")
         server._remoteable_set_env(client._remoteable_get_env())
         assert type(server.pipeline).__name__ == "StableDiffusionInpaintPipeline"
-        assert server._module.pipeline is server.pipeline
         for name, component in loaded.components.items():
             shared = server.pipeline.components[name] is component
             assert shared == (name != "scheduler")
 
         server._remoteable_set_env({"task": None})
-        assert server.pipeline is loaded and server._module.pipeline is loaded
+        assert server.pipeline is loaded
 
 
 class TestTheTaskInputsReachTheModel:
@@ -325,7 +339,6 @@ class TestLoadKwargs:
         pipeline = diffusers.DiffusionPipeline.from_pretrained(REPO)
         model = DiffusionModel(pipeline, task="image-to-image")
         assert type(model.pipeline).__name__ == "StableDiffusionImg2ImgPipeline"
-        assert model._module.pipeline is model.pipeline
         assert model._module.loaded is pipeline
 
     def test_diffusers_below_the_floor_is_refused(self, monkeypatch):
@@ -414,6 +427,16 @@ class TestBatching:
             with tracer.invoke("a dog"):
                 b = sd.unet.output[0].save()
         assert a.shape[0] == 4 and b.shape[0] == 4
+
+    @torch.no_grad()
+    def test_num_images_per_prompt_given_in_the_invokes_scales_rows(self, sd):
+        with sd.generate(**KWARGS) as tracer:
+            with tracer.invoke("a cat", num_images_per_prompt=2):
+                # An assignment is written back, which a read alone would not cover.
+                sd.unet.output = (torch.zeros_like(sd.unet.output[0]),)
+            with tracer.invoke("a dog", num_images_per_prompt=2):
+                b = sd.unet.output[0].save()
+        assert b.shape[0] == 4
 
     @torch.no_grad()
     def test_batched_edit_is_isolated(self, sd):
@@ -561,8 +584,8 @@ class TestRemoteSimulation:
 
     def test_pipeline_is_a_persistent_object(self, sd):
         sd.dispatch()
-        state = sd.__getstate__()
-        assert state["pipeline"]._persistent_id == "Pipeline"
+        sd.__getstate__()
+        assert sd.pipeline._persistent_id == "Pipeline"
         assert sd._remoteable_persistent_objects()["Pipeline"] is sd.pipeline
 
     @torch.no_grad()
@@ -580,52 +603,6 @@ class TestCheckpointSize:
         elements = sum(t.nelement() for t in (*module.parameters(), *module.buffers()))
         info = DiffusionModel.describe_checkpoint(model.to_model_key(), "float32")
         assert info.size_bytes == 4 * elements
-
-
-class TestComponentResolution:
-    """The meta build resolves component classes across libraries and framework
-    variants (regression for pipeline-subpackage and Flax/TF handling)."""
-
-    def test_diffusers_and_transformers_libraries(self):
-        import diffusers
-        import transformers
-
-        assert (
-            _resolve_component_class("diffusers", "UNet2DConditionModel")
-            is diffusers.UNet2DConditionModel
-        )
-        assert (
-            _resolve_component_class("transformers", "CLIPTextModel")
-            is transformers.CLIPTextModel
-        )
-
-    def test_pipeline_subpackage_library(self):
-        # A component recorded as e.g. ["stable_diffusion", "..."] — the library is a
-        # diffusers pipeline subpackage, not a top-level importable module.
-        from diffusers.pipelines.stable_diffusion import StableDiffusionSafetyChecker
-
-        assert (
-            _resolve_component_class("stable_diffusion", "StableDiffusionSafetyChecker")
-            is StableDiffusionSafetyChecker
-        )
-
-    def test_flax_and_tf_names_resolve_to_pytorch(self):
-        import diffusers
-        import transformers
-
-        assert (
-            _resolve_component_class("diffusers", "FlaxUNet2DConditionModel")
-            is diffusers.UNet2DConditionModel
-        )
-        assert (
-            _resolve_component_class("transformers", "TFCLIPTextModel")
-            is transformers.CLIPTextModel
-        )
-
-    def test_unresolvable_returns_none(self):
-        assert _resolve_component_class(None, None) is None
-        assert _resolve_component_class("diffusers", "NoSuchClass") is None
-        assert _resolve_component_class("no_such_subpackage", "Whatever") is None
 
 
 class TestArchitectures:

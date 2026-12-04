@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import copy
-import importlib
 import inspect
 import math
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
-from ..intervention.batching import Batcher, BatchGroup
+from ..intervention.batching import Batcher
 from ..intervention.envoy import traceable
 from .huggingface import HuggingFaceModel
 from .mixins.meta import MetaDevice
@@ -21,39 +20,7 @@ _TASKS = {
     "text-to-image": "AutoPipelineForText2Image",
     "image-to-image": "AutoPipelineForImage2Image",
     "inpainting": "AutoPipelineForInpainting",
-    "text-to-audio": "AutoPipelineForText2Audio",
 }
-
-
-def _resolve_component_class(library: Optional[str], class_name: Optional[str]) -> Optional[type]:
-    """Resolve a pipeline component's class from its ``[library, class_name]`` spec.
-
-    ``model_index.json`` records each component this way. The library is usually
-    ``"diffusers"`` or ``"transformers"``, but can also be a diffusers pipeline
-    subpackage (e.g. ``"stable_diffusion"`` -> ``diffusers.pipelines.stable_diffusion``
-    for a safety checker). A Flax/TF class name resolves to its PyTorch equivalent,
-    since the meta build is always PyTorch. Returns ``None`` when the spec names no
-    class (a disabled component) or the class can't be found.
-    """
-    import diffusers
-    import transformers
-
-    if class_name is None:
-        return None
-    # Flax/TF variants share the PyTorch class's name without the prefix.
-    for prefix in ("Flax", "TF"):
-        if class_name.startswith(prefix):
-            class_name = class_name[len(prefix):]
-            break
-    if library == "diffusers":
-        return getattr(diffusers, class_name, None)
-    if library == "transformers":
-        return getattr(transformers, class_name, None)
-    try:
-        module = importlib.import_module(f"diffusers.pipelines.{library}")
-    except (ImportError, RuntimeError):
-        return None
-    return getattr(module, class_name, None)
 
 
 class _PipelineModule(torch.nn.Module):
@@ -125,53 +92,42 @@ class DiffusionBatcher(Batcher):
     ``model.unet`` reads (and writes) exactly its invoke's rows across both halves.
     """
 
-    def __init__(self, envoy: Any, kwargs: Optional[dict] = None) -> None:
-        super().__init__(envoy, kwargs)
-        self.num_images: int = self.kwargs.get("num_images_per_prompt", 1)
-        # Plain group start -> [start, size] in the image-expanded (pre-guidance)
-        # batch. Filled as invokes are added; the sum of sizes is `image_total`.
-        self.image_groups: dict[int, list] = {}
-        self.image_total = 0
-
-    def add(self, *inputs: Any, **kwargs: Any) -> BatchGroup:
-        group = super().add(*inputs, **kwargs)
-        if group is not None:
-            _, size = group
-            image_size = size * self.num_images
-            self.image_groups[group[0]] = [self.image_total, image_size]
-            self.image_total += image_size
-        return group
+    def assemble(self, fn: Any) -> tuple:
+        args, kwargs = super().assemble(fn)
+        # What the pipeline receives, whether the trace call or an invoke gave it.
+        self.images = kwargs.get("num_images_per_prompt", 1)
+        return args, kwargs
 
     def _narrow_tensor(self, tensor: torch.Tensor, group: list) -> torch.Tensor:
+        images = self.images
+        start, size = group
         rows = tensor.shape[0]
         if rows == self.total:  # a plain (un-expanded) activation
-            start, size = group
             return tensor.narrow(0, start, size)
-        if rows == self.image_total:  # repeated num_images_per_prompt times
-            start, size = self.image_groups[group[0]]
+        start, size, total = start * images, size * images, self.total * images
+        if rows == total:  # repeated num_images_per_prompt times
             return tensor.narrow(0, start, size)
-        if rows == self.image_total * 2:  # + classifier-free guidance (uncond|cond)
-            start, size = self.image_groups[group[0]]
+        if rows == total * 2:  # + classifier-free guidance (uncond|cond)
             uncond = tensor.narrow(0, start, size)
-            cond = tensor.narrow(0, start + self.image_total, size)
+            cond = tensor.narrow(0, start + total, size)
             return torch.cat([uncond, cond], dim=0)
         return tensor
 
     def _widen_tensor(
         self, full: torch.Tensor, group: list, edited: torch.Tensor
     ) -> torch.Tensor:
+        images = self.images
+        start, size = group
         rows = full.shape[0]
         if rows == self.total:
-            start, size = group
             return self._splice(full, start, size, edited)
-        if rows == self.image_total:
-            start, size = self.image_groups[group[0]]
+        start, size, total = start * images, size * images, self.total * images
+        if rows == total:
             return self._splice(full, start, size, edited)
-        if rows == self.image_total * 2:  # edited holds both halves, uncond then cond
-            start, size = self.image_groups[group[0]]
+        if rows == total * 2:  # edited holds both halves, uncond then cond
             uncond, cond = edited.chunk(2, dim=0)
             full = self._splice(full, start, size, uncond)
-            return self._splice(full, start + self.image_total, size, cond)
+            return self._splice(full, start + total, size, cond)
         return edited
 
     @staticmethod
@@ -212,9 +168,9 @@ class DiffusionModel(HuggingFaceModel):
             loaded ``DiffusionPipeline`` to wrap.
         *args: Forwarded to the mixin chain.
         task: What to load the weights for: ``"text-to-image"``,
-            ``"image-to-image"``, ``"inpainting"`` or ``"text-to-audio"``, each
-            loaded through diffusers' ``AutoPipelineFor*`` class for it. ``None``
-            loads the class the repo's ``model_index.json`` declares.
+            ``"image-to-image"`` or ``"inpainting"``, each loaded through
+            diffusers' ``AutoPipelineFor*`` class for it. ``None`` loads the
+            class the repo's ``model_index.json`` declares.
         **kwargs: Forwarded to the mixin chain and, on dispatch, to
             ``from_pretrained``. ``device=`` moves the loaded pipeline to one
             device; ``dtype=`` (or ``torch_dtype=``) also takes a dtype name or a
@@ -232,7 +188,10 @@ class DiffusionModel(HuggingFaceModel):
         >>> images.images[0]  # a PIL image
     """
 
-    pipeline: Optional["DiffusionPipeline"]
+    @property
+    def pipeline(self) -> "DiffusionPipeline":
+        """The pipeline that runs: the loaded one, or the current task's."""
+        return self._module.pipeline
 
     def __init__(
         self, repo_id: Any, *args: Any, task: str | None = None, **kwargs: Any
@@ -249,7 +208,6 @@ class DiffusionModel(HuggingFaceModel):
             raise ValueError(
                 f"DiffusionModel has no task {task!r}; the tasks are {list(_TASKS)}."
             )
-        self.pipeline = None
         self.task = task
         # The mixins wrap an `nn.Module` and load anything else as a repo id.
         if isinstance(repo_id, diffusers.DiffusionPipeline):
@@ -271,6 +229,7 @@ class DiffusionModel(HuggingFaceModel):
         # module components come from their config on meta (see MetaDevice),
         # everything else (schedulers, tokenizers, processors) loads normally.
         import diffusers
+        from diffusers.pipelines.pipeline_loading_utils import simple_get_class_obj
 
         # Only the Hub kwargs: a tokenizer keeps any kwarg it does not know as
         # an init kwarg.
@@ -285,34 +244,23 @@ class DiffusionModel(HuggingFaceModel):
         # constructed, and every task's class takes the same components.
         pipeline_cls = getattr(diffusers, config["_class_name"])
 
-        expected = set(inspect.signature(pipeline_cls.__init__).parameters) - {"self"}
-
-        # Every constructor argument, as `from_pretrained` passes them on.
-        components: dict[str, Any] = {k: v for k, v in kwargs.items() if k in expected}
-        for name, spec in config.items():
-            # Each component is recorded as [library_name, class_name]; scalars
-            # like `_class_name` or `requires_safety_checker` aren't components.
-            if (
-                name in components
-                or name.startswith("_")
-                or not isinstance(spec, list)
-                or name not in expected
-            ):
+        # Every constructor argument, from the config or as passed: the split
+        # `from_pretrained` makes.
+        components, _, _ = pipeline_cls.extract_init_dict(config, **kwargs)
+        for name, spec in components.items():
+            # A component is recorded as [library_name, class_name], both null
+            # for a disabled one (e.g. a safety checker). A passed one is used as
+            # given, even a list (MultiControlNet's `controlnet=[a, b]`).
+            if name in kwargs or not isinstance(spec, list):
                 continue
             library, class_name = spec
-            klass = _resolve_component_class(library, class_name)
-            if klass is None:
-                # Unresolvable (or null) component — leave it out, as diffusers
-                # would for a disabled one (e.g. a safety checker).
-                components[name] = None
-                continue
-            components[name] = self._build_component(klass, repo_id, name, fetch)
+            components[name] = library and self._build_component(
+                simple_get_class_obj(library, class_name), repo_id, name, fetch
+            )
 
         return pipeline_cls(**components)
 
     def _build_component(self, klass: type, repo_id: str, name: str, fetch: dict) -> Any:
-        import transformers
-
         # Module components carry the weights, so build them empty from config.
         if isinstance(klass, type) and issubclass(klass, torch.nn.Module):
             if hasattr(klass, "from_config") and hasattr(klass, "load_config"):
@@ -320,9 +268,7 @@ class DiffusionModel(HuggingFaceModel):
                 sub_config = klass.load_config(repo_id, subfolder=name, **fetch)
                 return klass.from_config(sub_config)
             # transformers PreTrainedModel.
-            sub_config = transformers.AutoConfig.from_pretrained(
-                repo_id, subfolder=name, **fetch
-            )
+            sub_config = klass.config_class.from_pretrained(repo_id, subfolder=name, **fetch)
             return klass._from_config(sub_config)
 
         # Everything else is light (schedulers, tokenizers, processors) — load it
@@ -332,8 +278,7 @@ class DiffusionModel(HuggingFaceModel):
             return klass.from_pretrained(repo_id, subfolder=name, **fetch)
 
     def _load_meta(self, repo_id: str, *args: Any, **kwargs: Any) -> torch.nn.Module:
-        self.pipeline = self._meta_pipeline(repo_id, **kwargs)
-        return _PipelineModule(self.pipeline)
+        return _PipelineModule(self._meta_pipeline(repo_id, **kwargs))
 
     def _load(
         self, repo_id: str, *args: Any, device: Any = None, **kwargs: Any
@@ -367,7 +312,7 @@ class DiffusionModel(HuggingFaceModel):
         for key in ("dtype", "torch_dtype"):
             if isinstance(kwargs.get(key), str):
                 kwargs[key] = _torch_dtype(kwargs[key])
-        self.pipeline = self._pipeline_class(self.task).from_pretrained(
+        pipeline = self._pipeline_class(self.task).from_pretrained(
             repo_id, revision=self.revision, **kwargs
         )
         if fmt is not None and device is None and kwargs.get("device_map") is None:
@@ -375,17 +320,16 @@ class DiffusionModel(HuggingFaceModel):
             device = torch.cuda.current_device()
         # diffusers' `from_pretrained` takes no `device`.
         if device is not None:
-            self.pipeline.to(device)
-        return _PipelineModule(self.pipeline)
+            pipeline.to(device)
+        return _PipelineModule(pipeline)
 
     def _wrap(
         self, module: _PipelineModule, *args: Any, device: Any = None, **kwargs: Any
     ) -> torch.nn.Module:
         if self.task is not None:
             module.pipeline = self._pipeline_class(self.task).from_pipe(module.loaded)
-        self.pipeline = module.pipeline
         if device is not None:
-            self.pipeline.to(device)
+            module.pipeline.to(device)
         return module
 
     # -- running -------------------------------------------------------------
@@ -468,11 +412,7 @@ class DiffusionModel(HuggingFaceModel):
         value = inputs[0] if inputs else kwargs.get("prompt", kwargs.get("prompt_embeds"))
         if value is None:
             return 0
-        if isinstance(value, str):
-            return 1
-        if isinstance(value, torch.Tensor):
-            return 1 if value.ndim == 0 else value.shape[0]
-        if isinstance(value, (list, tuple)):
+        if isinstance(value, (list, tuple, torch.Tensor)):
             return len(value)
         return 1
 
@@ -487,10 +427,13 @@ class DiffusionModel(HuggingFaceModel):
         prompt (MultiControlNet's ``image=[canny, depth]``).
         """
         sizes = [self._batch_size(*inputs, **kwargs) for inputs, kwargs in invokes]
-        calls = [
-            {**kwargs, "prompt": inputs[0]} if inputs else kwargs
-            for inputs, kwargs in invokes
-        ]
+        # A `__call__` that hides its parameters behind `*args` still takes the prompt first.
+        names = [
+            name
+            for name, parameter in inspect.signature(self.pipeline.__call__).parameters.items()
+            if parameter.kind is parameter.POSITIONAL_OR_KEYWORD
+        ] or ["prompt"]
+        calls = [{**kwargs, **dict(zip(names, inputs))} for inputs, kwargs in invokes]
         forward = {k: v for kwargs in calls for k, v in kwargs.items() if k not in _ROW_KEYWORDS}
         for key in _ROW_KEYWORDS:
             values = [kwargs.get(key) for kwargs in calls]
@@ -545,20 +488,18 @@ class DiffusionModel(HuggingFaceModel):
                 pipeline, scheduler=copy.deepcopy(pipeline.scheduler)
             )
         self.task = task
-        self.pipeline = self._module.pipeline = pipeline
+        self._module.pipeline = pipeline
 
     def _remoteable_persistent_objects(self) -> dict:
         objects = super()._remoteable_persistent_objects()
         # The pipeline (and its light components) resolve to the server's live one;
         # its module components are already tagged by Envoy.__getstate__.
-        if self.pipeline is not None:
-            objects["Pipeline"] = self.pipeline
+        objects["Pipeline"] = self._module.pipeline
         return objects
 
     def __getstate__(self) -> dict:
         state = super().__getstate__()
         # Reference the pipeline by persistent id instead of serializing it; the
         # server resolves it to its live object (see _remoteable_persistent_objects).
-        if self.pipeline is not None:
-            self.pipeline._persistent_id = "Pipeline"
+        self._module.pipeline._persistent_id = "Pipeline"
         return state
