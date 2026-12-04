@@ -223,7 +223,7 @@ Renaming components (`rename={"unet": "denoiser"}`) works as on any wrapper; see
 
 | Attribute | Description | Source |
 |-----------|-------------|--------|
-| `model.pipeline` | The raw `diffusers.DiffusionPipeline`. Use it for non-traced operations (scheduler swaps, `save_pretrained`, ...). | `_PipelineModule` |
+| `model.pipeline` | The raw `diffusers.DiffusionPipeline`. Use it for non-traced operations (scheduler swaps, `save_pretrained`, ...). | `DiffusionModel.pipeline` |
 | `model.unet` / `model.transformer` | The denoiser envoy (attribute name depends on the pipeline). | `_PipelineModule.__init__` |
 | `model.vae`, `model.text_encoder` (and `_2` for SDXL/Flux) | Other `nn.Module` components, as envoys. | same |
 | `model.output` | The pipeline's return object (e.g. `.images`) inside a trace. | — |

@@ -182,6 +182,11 @@ class DiffusionModel(HuggingFaceModel):
         >>> images.images[0]  # a PIL image
     """
 
+    @property
+    def pipeline(self) -> "DiffusionPipeline":
+        """The pipeline that runs: the loaded one, or the current task's."""
+        return self._module.pipeline
+
     def __init__(
         self, repo_id: Any, *args: Any, task: str | None = None, **kwargs: Any
     ) -> None:
@@ -238,7 +243,8 @@ class DiffusionModel(HuggingFaceModel):
         components, _, _ = pipeline_cls.extract_init_dict(config, **kwargs)
         for name, spec in components.items():
             # A component is recorded as [library_name, class_name], both null
-            # for a disabled one (e.g. a safety checker).
+            # for a disabled one (e.g. a safety checker). A passed one is used as
+            # given, even a list (MultiControlNet's `controlnet=[a, b]`).
             if name in kwargs or not isinstance(spec, list):
                 continue
             library, class_name = spec
