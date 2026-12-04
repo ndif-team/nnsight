@@ -92,24 +92,15 @@ correctly without it. Clone only when you will also modify the source tensor.
 
 ### Find named tokens and align shifted prompts
 
-For a fast tokenizer, use character offsets from the same encoding you pass to
-the model. A substring can cross token boundaries or start inside a token.
-Select every token that overlaps the character span, excluding special tokens
-and empty offsets. Occurrences are counted from zero, from left to right,
-without overlap.
+Use a fast tokenizer to find tokens that overlap a named substring. Pass the
+same encoding's token IDs to the model. Occurrences are zero-indexed and
+non-overlapping.
 
 ```python
 def positions_for(tokenizer, prompt, substring, occurrence=0):
-    if not tokenizer.is_fast:
-        raise ValueError("positions_for requires a fast tokenizer with offsets")
-    if not substring or occurrence < 0:
-        raise ValueError("provide a nonempty substring and a nonnegative occurrence")
-
     end = 0
     for _ in range(occurrence + 1):
-        start = prompt.find(substring, end)
-        if start == -1:
-            raise ValueError(f"occurrence {occurrence} of {substring!r} is missing")
+        start = prompt.index(substring, end)
         end = start + len(substring)
 
     encoding = tokenizer(
@@ -122,8 +113,6 @@ def positions_for(tokenizer, prompt, substring, occurrence=0):
         )
         if not special and left < right and left < end and start < right
     ]
-    if not positions:
-        raise ValueError(f"no tokens overlap occurrence {occurrence} of {substring!r}")
     return encoding.input_ids, positions
 
 
@@ -151,15 +140,8 @@ def align_prompt_ids(clean_ids, corrupt_ids):
     return pairs, (prefix, clean_end), (prefix, corrupt_end)
 ```
 
-Prefix and suffix alignment pairs unchanged token IDs after a replacement,
-insertion, or deletion. The skipped ranges describe the remaining middle,
-including any shared tokens inside it. To patch the changed subjects
-themselves, use their separately resolved positions and an explicit pairing.
-
-This example swaps one aligned token in the suffix after a changed subject.
-The traces each take one unpadded sequence, so the token indices also index
-the activation tensors. In a padded batch, use each row's attention mask to
-translate prompt-relative indices to tensor positions.
+The alignment skips the changed middle. Here we patch the aligned `" is"`
+token after the subjects. Separate traces keep both sequences unpadded.
 
 ```python
 from nnsight import save
@@ -173,19 +155,28 @@ corrupt_ids, corrupt_subject = positions_for(
 pairs, clean_skipped, corrupt_skipped = align_prompt_ids(clean_ids, corrupt_ids)
 print("skipped token ranges", clean_skipped, corrupt_skipped)
 
-suffix_pairs = [
+source, dest = next(
     (source, dest)
     for source, dest in pairs
     if source > clean_subject[-1] and dest > corrupt_subject[-1]
-]
-if not suffix_pairs:
-    raise ValueError("the prompts have no aligned tokens after the subjects")
-source, dest = suffix_pairs[0]
-with model.trace(clean_ids):
-    donor = save(model.transformer.h[LAYER].output[:, source, :].detach())
+)
+layer = 9
+berlin = model.tokenizer.encode(" Berlin", add_special_tokens=False)[0]
+
 with model.trace(corrupt_ids):
-    model.transformer.h[LAYER].output[:, dest, :] = donor
-    patched_logits = save(model.lm_head.output[:, -1, :])
+    baseline = save(model.lm_head.output[0, -1, :])
+with model.trace(clean_ids):
+    donor = save(model.transformer.h[layer].output[:, source, :].detach())
+with model.trace(corrupt_ids):
+    model.transformer.h[layer].output[:, dest, :] = donor
+    patched = save(model.lm_head.output[0, -1, :])
+
+print(f"P(Berlin): {baseline.softmax(-1)[berlin]:.4f} → {patched.softmax(-1)[berlin]:.4f}")
+```
+
+```text
+skipped token ranges (3, 4) (3, 6)
+P(Berlin): 0.0007 → 0.0544
 ```
 
 ### Sweep over layers
