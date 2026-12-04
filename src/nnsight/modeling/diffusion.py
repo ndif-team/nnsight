@@ -158,7 +158,7 @@ class DiffusionBatcher(Batcher):
             uncond, cond = edited.chunk(2, dim=0)
             full = self._splice(full, start, size, uncond)
             return self._splice(full, start + self.image_total, size, cond)
-        return full
+        return edited
 
     @staticmethod
     def _splice(

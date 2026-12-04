@@ -620,6 +620,21 @@ class TestBatching:
                 with tracer.invoke(["a dog", "a fox"], negative_prompt=["z"]):
                     pass
 
+    @torch.no_grad()
+    def test_assigning_a_tensor_in_no_batch_layout_replaces_it(self, sd):
+        # The position embedding is [1, seq, dim] whatever the batch size.
+        embeddings = sd.text_encoder.embeddings
+        with sd.generate(**KWARGS) as tracer:
+            with tracer.invoke("a cat"):
+                tokens = embeddings.token_embedding.output.save()
+                embeddings.position_embedding.output = torch.zeros_like(
+                    embeddings.position_embedding.output
+                )
+                summed = embeddings.output.save()
+            with tracer.invoke("a dog"):
+                pass
+        assert torch.equal(summed, tokens)
+
 
 # ---------------------------------------------------------------------------
 # DiffusionModel behaviors these tests rely on:
