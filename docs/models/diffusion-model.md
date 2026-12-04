@@ -81,9 +81,9 @@ DiffusionModel(REPO, device="cuda", dispatch=True).unet.device       # cpu
 
 `.trace()` and `.generate()` both run the **whole pipeline**, and `model.output` (like `tracer.result`) is the pipeline's return object (with `.images`).
 
-!!! warning "A traced run denoises once by default"
+!!! warning "`.trace()` denoises once by default"
 
-    `.trace()` and `with model.generate(...):` both default to `num_inference_steps=1` — a fast probe pass. Only a bare `model.generate(...)` call, outside a trace, uses the pipeline's own default. A single step gives a noise blob rather than an image, with nothing printed to say so.
+    `.trace()` defaults to `num_inference_steps=1` — a fast probe pass. `.generate()` uses the pipeline's own default. A single step gives a noise blob rather than an image, with nothing printed to say so.
 
     **Pass `num_inference_steps=N` whenever the image itself matters.**
 
@@ -224,6 +224,7 @@ Only `torch.nn.Module` components are envoys — the **scheduler is not**. Swap 
 ## Limitations
 
 - **Writes inside the denoising loop are ordered.** Reading a later component and then writing an earlier one raises `OutOfOrderError` rather than parking the write until the next step, whether or not the access sits inside a `tracer.iter` loop.
+- **No `.scan()`.** The scheduler indexes by the timestep's value, which a fake tensor lacks, so `model.scan(...)` raises `NotImplementedError`. Read shapes from a `.trace()`.
 - **Op-level `.source` raises `SourceNotAvailable`** only when a forward has no Python source to instrument (a builtin or C function); see [source.md](../usage/source.md).
 - **Remote:** diffusion models are not deployed on NDIF.
 
