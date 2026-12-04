@@ -58,7 +58,7 @@ with model.trace("a photo of a cat", image=source, strength=0.5,
     result = model.output.save()
 ```
 
-Each task loads through diffusers' `AutoPipelineFor*` class for it (`Text2Image`, `Image2Image`, `Inpainting`, `Text2Audio`), which picks the pipeline class for the architecture. Any other name raises `ValueError`.
+Each task loads through diffusers' `AutoPipelineFor*` class for it, which picks the pipeline class for the architecture. Any other name raises `ValueError`.
 
 ### Precision and placement
 

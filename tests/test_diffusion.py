@@ -175,6 +175,22 @@ class TestTask:
         model = DiffusionModel(REPO, task=task, dispatch=True, safety_checker=None)
         assert type(model.pipeline).__name__ == loaded
 
+    @torch.no_grad()
+    @pytest.mark.parametrize("repo,denoiser", ARCHITECTURES, ids=["flux", "sd3", "sdxl"])
+    def test_image_to_image_keeps_the_declared_components(self, repo, denoiser):
+        model = DiffusionModel(repo, task="image-to-image")
+        components = set(model.pipeline.components)
+        with model.trace(PROMPT, image=_grey(), strength=0.6, **KWARGS):
+            denoised = getattr(model, denoiser).output[0].save()
+        assert type(model.pipeline).__name__.endswith("Img2ImgPipeline")
+        assert set(model.pipeline.components) == components
+        assert isinstance(denoised, torch.Tensor)
+
+    def test_text_to_audio_has_no_pipeline_for_this_architecture(self):
+        model = DiffusionModel(REPO, task="text-to-audio")
+        with pytest.raises(ValueError, match="can't find a pipeline"):
+            model.dispatch()
+
     def test_an_unknown_task_raises(self):
         with pytest.raises(ValueError, match="image-to-image"):
             DiffusionModel(REPO, task="img2img")
@@ -190,7 +206,7 @@ class TestTask:
         for name, component in loaded.components.items():
             assert server.pipeline.components[name] is component
 
-        server._remoteable_set_env(DiffusionModel(REPO)._remoteable_get_env())
+        server._remoteable_set_env({"task": None})
         assert server.pipeline is loaded and server._module.pipeline is loaded
 
 
@@ -208,8 +224,7 @@ class TestTheTaskInputsReachTheModel:
 
     @torch.no_grad()
     def test_image_to_image_depends_on_the_image(self):
-        model = DiffusionModel(REPO, task="image-to-image", dispatch=True,
-                               safety_checker=None)
+        model = DiffusionModel(REPO, task="image-to-image", safety_checker=None)
 
         results = []
         for colour in ((0, 0, 0), (255, 255, 255)):
@@ -222,8 +237,7 @@ class TestTheTaskInputsReachTheModel:
 
     @torch.no_grad()
     def test_inpainting_depends_on_the_mask(self):
-        model = DiffusionModel(REPO, task="inpainting", dispatch=True,
-                               safety_checker=None)
+        model = DiffusionModel(REPO, task="inpainting", safety_checker=None)
 
         results = []
         for box in ((0, 0, 32, 32), (32, 32, 64, 64)):
@@ -390,12 +404,10 @@ class TestRemoteSimulation:
 class TestCheckpointSize:
     def test_the_size_counts_every_component(self):
         # The Hub's parameter count for this repo is its transformer's alone.
-        from nnsight.modeling.mixins.remotable import Remotable
-
         model = DiffusionModel("hf-internal-testing/tiny-flux-pipe")
         module = model._module
         elements = sum(t.nelement() for t in (*module.parameters(), *module.buffers()))
-        info = Remotable.describe_checkpoint(model.to_model_key(), "float32")
+        info = DiffusionModel.describe_checkpoint(model.to_model_key(), "float32")
         assert info.size_bytes == 4 * elements
 
 

@@ -14,8 +14,7 @@ from .mixins.meta import MetaDevice
 if TYPE_CHECKING:
     from diffusers import DiffusionPipeline
 
-#: Each ``task=`` and the diffusers Auto class that picks its pipeline class per
-#: architecture.
+#: The diffusers Auto class each ``task=`` loads through.
 _TASKS = {
     "text-to-image": "AutoPipelineForText2Image",
     "image-to-image": "AutoPipelineForImage2Image",
@@ -70,8 +69,7 @@ class _PipelineModule(torch.nn.Module):
     def __init__(self, pipeline: "DiffusionPipeline") -> None:
         super().__init__()
         # Not Modules, so these are plain attributes — never registered children.
-        # `loaded` stays the pipeline built here when `pipeline` is switched to
-        # another task's (see `DiffusionModel._remoteable_set_env`).
+        # `loaded` is what `DiffusionModel._remoteable_set_env` switches back to.
         self.pipeline = pipeline
         self.loaded = pipeline
         for name, component in pipeline.components.items():
@@ -229,13 +227,15 @@ class DiffusionModel(HuggingFaceModel):
         self, repo_id: Any, *args: Any, task: str | None = None, **kwargs: Any
     ) -> None:
         if task is not None and task not in _TASKS:
-            raise ValueError(f"Unknown task {task!r}; the tasks are {list(_TASKS)}.")
+            raise ValueError(
+                f"DiffusionModel has no task {task!r}; the tasks are {list(_TASKS)}."
+            )
         self.pipeline = None
         self.task = task
         super().__init__(repo_id, *args, **kwargs)
 
     def _pipeline_class(self, task: str | None) -> type:
-        """The diffusers class to load ``task`` through: its Auto class, or ``DiffusionPipeline``."""
+        """The diffusers class to load ``task`` through."""
         import diffusers
 
         if task is None:
@@ -413,25 +413,19 @@ class DiffusionModel(HuggingFaceModel):
         return None
 
     def _remoteable_get_env(self) -> dict:
-        """The per-request environment this model wants applied server-side: its task.
-
-        The task is not in the model key, so one deployment serves every task;
-        each request names its own, ``None`` included, for `_remoteable_set_env`.
-        """
+        """Send the task with each request; the model key holds none, so one deployment serves every task."""
         return {"task": self.task}
 
     def _remoteable_set_env(self, env: dict | None) -> None:
-        """Apply a per-request environment on the server side.
+        """Switch the pipeline to the request's task.
 
-        The server's model is built from its key, which holds no task. A request
-        for a task gets that task's pipeline, built from the loaded one with the
-        Auto class's ``from_pipe``: it holds the same component objects, so
-        nothing is reloaded and the envoy tree stays valid. A request for no task
-        gets the loaded pipeline back; the declared class's own ``from_pipe``
-        would cast every component to float32.
+        The Auto class's ``from_pipe`` shares the loaded pipeline's components, so
+        nothing is reloaded and the envoy tree stays valid. ``None`` restores the
+        loaded pipeline itself: ``DiffusionPipeline.from_pipe`` would cast every
+        component to float32.
 
         Raises:
-            ValueError: diffusers', for a task the architecture has no pipeline for.
+            ValueError: for a task the architecture has no pipeline for.
         """
         task = (env or {}).get("task")
         if task == self.task:
