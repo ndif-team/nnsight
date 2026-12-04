@@ -20,7 +20,11 @@ pytest.importorskip("diffusers")
 import numpy
 from diffusers import DDIMScheduler
 
-from nnsight.modeling.diffusion import DiffusionModel, _resolve_component_class
+from nnsight.modeling.diffusion import (
+    DiffusionBatcher,
+    DiffusionModel,
+    _resolve_component_class,
+)
 
 REPO = "hf-internal-testing/tiny-stable-diffusion-torch"
 PROMPT = "a photo of a cat"
@@ -390,6 +394,23 @@ class TestSeed:
         assert not np.allclose(out.images[0], out.images[1])
         again = sd.generate(PROMPT, seed=7, num_images_per_prompt=2, **KWARGS)
         assert np.allclose(out.images, again.images)
+
+
+class TestDiffusionBatcher:
+    def test_zero_dim_tensor_is_served_whole_to_each_invoke(self) -> None:
+        batcher = DiffusionBatcher(nnsight.NNsight(torch.nn.Identity()))
+        first = batcher.add("a cat")
+        second = batcher.add("a dog")
+        scalar = torch.tensor(3.0)
+        assert batcher.narrow((scalar,), first)[0] is scalar
+        assert batcher.narrow((scalar,), second)[0] is scalar
+
+    def test_zero_dim_tensor_assignment_replaces_it(self) -> None:
+        batcher = DiffusionBatcher(nnsight.NNsight(torch.nn.Identity()))
+        group = batcher.add("a cat")
+        batcher.add("a dog")
+        edited = torch.tensor(7.0)
+        assert batcher.widen((torch.tensor(3.0),), group, (edited,))[0] is edited
 
 
 class TestBatching:

@@ -12,12 +12,16 @@ import sys
 import textwrap
 import weakref
 from collections import OrderedDict, namedtuple
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+from types import ModuleType
 
 import pytest
 import torch
 import torch.nn as nn
 
 import nnsight
+from nnsight import modeling
 from nnsight.intervention.envoy import Envoy
 from nnsight.modeling.transformers import TransformersModel
 
@@ -959,6 +963,16 @@ class TestCppBacktraceGuard:
             )
 
 
+def _load_vllm_batching() -> ModuleType:
+    # Importing the package would also import the optional vLLM engine.
+    path = Path(modeling.__file__).with_name("vllm") / "batching.py"
+    spec = spec_from_file_location("nnsight.modeling.vllm.batching", path)
+    assert spec is not None and spec.loader is not None
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class TestVLLMBatcherTokenAxis:
     """``VLLMBatcher`` narrows and widens on whichever axis carries tokens.
 
@@ -976,11 +990,19 @@ class TestVLLMBatcherTokenAxis:
 
     @staticmethod
     def _batcher(total=8):
-        from nnsight.modeling.vllm.batching import VLLMBatcher
-
-        batcher = VLLMBatcher(None)
+        batcher = _load_vllm_batching().VLLMBatcher(None)
         batcher.total = total
         return batcher
+
+    def test_zero_dim_tensor_is_served_whole_for_one_request(self) -> None:
+        batcher = self._batcher(total=1)
+        scalar = torch.tensor(3.0)
+        torch.testing.assert_close(batcher.narrow(scalar, [0, 1]), scalar)
+
+    def test_zero_dim_tensor_assignment_replaces_it_for_one_request(self) -> None:
+        batcher = self._batcher(total=1)
+        edited = torch.tensor(7.0)
+        assert batcher.widen(torch.tensor(3.0), [0, 1], edited) is edited
 
     def test_native_slab_narrows_on_dim_0(self):
         batcher = self._batcher()
@@ -1041,13 +1063,12 @@ class TestVLLMBatcherCloneReads:
 
     @staticmethod
     def _batcher(monkeypatch, value, total=8):
-        from nnsight.modeling.vllm.batching import CLONE_READS, VLLMBatcher
-
+        batching = _load_vllm_batching()
         if value is None:
-            monkeypatch.delenv(CLONE_READS, raising=False)
+            monkeypatch.delenv(batching.CLONE_READS, raising=False)
         else:
-            monkeypatch.setenv(CLONE_READS, value)
-        batcher = VLLMBatcher(None)
+            monkeypatch.setenv(batching.CLONE_READS, value)
+        batcher = batching.VLLMBatcher(None)
         batcher.total = total
         return batcher
 
@@ -1134,6 +1155,22 @@ class _FlatMLP(nn.Module):
         return self.fc2(torch.relu(flat.reshape(x.shape[0], 8)))
 
 
+class _ScalarReduce(nn.Module):
+    def forward(self, x):
+        return x.pow(2).mean()
+
+
+class _ScalarShift(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.scalar = _ScalarReduce()
+        self.fc = nn.Linear(8, 8)
+
+    def forward(self, x):
+        scalar = self.scalar(x)
+        return self.fc(x) + scalar
+
+
 class TestUnbatchedTensorWrites:
     """A tensor whose leading dim is not the batch is served whole to every invoke, so an
     invoke's assignment to it is the whole tensor and lands, as an in-place edit does."""
@@ -1157,6 +1194,37 @@ class TestUnbatchedTensorWrites:
         assert not torch.equal(edited_a, clean_a)
         assert not torch.equal(edited_b, clean_b)  # the whole tensor: the other invoke's rows too
         assert torch.equal(edited_a, envoy._module.fc2.bias.expand(2, 8))
+
+    @torch.no_grad()
+    def test_zero_dim_output_is_served_whole_to_each_invoke(self):
+        torch.manual_seed(0)
+        envoy = _BatchEnvoy(_ScalarShift())
+        a_in, b_in = torch.randn(2, 8), torch.randn(3, 8)
+        with envoy.trace() as tracer:
+            with tracer.invoke(a_in):
+                a = envoy.scalar.output.save()
+            with tracer.invoke(b_in):
+                b = envoy.scalar.output.save()
+        expected = torch.cat([a_in, b_in]).pow(2).mean()
+        assert a.ndim == 0
+        assert b.ndim == 0
+        assert torch.allclose(a, expected)
+        assert torch.allclose(b, expected)
+
+    @torch.no_grad()
+    def test_zero_dim_output_assignment_replaces_it(self):
+        torch.manual_seed(0)
+        envoy = _BatchEnvoy(_ScalarShift())
+        a_in, b_in = torch.randn(2, 8), torch.randn(3, 8)
+        replacement = torch.tensor(10.0)
+        with envoy.trace() as tracer:
+            with tracer.invoke(a_in):
+                envoy.scalar.output = replacement
+                a = envoy.output.save()
+            with tracer.invoke(b_in):
+                b = envoy.output.save()
+        assert torch.allclose(a, envoy._module.fc(a_in) + replacement)
+        assert torch.allclose(b, envoy._module.fc(b_in) + replacement)
 
 
 class TestSanitizeOncePerPipeline:
