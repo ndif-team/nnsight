@@ -2186,7 +2186,7 @@ and hands it to `interleave(batcher=...)`, so setting the attribute is all the
 wiring required.
 
 `DiffusionBatcher` (`src/nnsight/modeling/diffusion.py`) is the worked example.
-It reads `num_images_per_prompt` off the trace's forward kwargs and scales each
+It reads `num_images_per_prompt` off the assembled call and scales each
 invoke's plain group by it into an *image-expanded* group in the repeated batch.
 Its `_narrow_tensor` then picks the case by the tensor's leading dim at run
 time — an un-expanded activation (`rows == total`) narrows on the plain group;

@@ -411,6 +411,15 @@ class TestBatching:
         assert a.shape[0] == 4 and b.shape[0] == 4
 
     @torch.no_grad()
+    def test_num_images_per_prompt_given_in_the_invokes_scales_rows(self, sd):
+        with sd.generate(**KWARGS) as tracer:
+            with tracer.invoke("a cat", num_images_per_prompt=2):
+                a = sd.unet.output[0].save()
+            with tracer.invoke("a dog", num_images_per_prompt=2):
+                b = sd.unet.output[0].save()
+        assert a.shape[0] == 4 and b.shape[0] == 4
+
+    @torch.no_grad()
     def test_batched_edit_is_isolated(self, sd):
         # Zeroing one invoke's denoiser rows must not touch the other's.
         with sd.generate(**KWARGS) as tracer:
