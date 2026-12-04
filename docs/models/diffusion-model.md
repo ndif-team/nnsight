@@ -26,32 +26,31 @@ sd = DiffusionModel("stabilityai/stable-diffusion-2-1", dispatch=True)
 DiffusionModel(
     repo_id,
     *,
-    automodel=None,         # diffusers class to load through (class or name)
+    task=None,              # "image-to-image", "inpainting", ...
     revision=None,          # git branch / tag / commit
     dispatch=False,         # True = load real weights now; False = lazy meta build
     rename=None,            # dict of module-path aliases
-    **kwargs,               # forwarded to DiffusionPipeline.from_pretrained()
+    **kwargs,               # forwarded to from_pretrained()
 )
 ```
 
 | Parameter | Description |
 |-----------|-------------|
 | `repo_id` | HuggingFace repo id (e.g. `"stabilityai/stable-diffusion-2-1"`, `"black-forest-labs/FLUX.1-schnell"`). |
-| `automodel` | The diffusers class to load through, as a class or a name in `diffusers`. Default `None` means `DiffusionPipeline`, which builds whatever class the repo's `model_index.json` declares. See [A different task from the same weights](#a-different-task-from-the-same-weights). |
-| `dispatch` | `True` loads real weights via `DiffusionPipeline.from_pretrained` during `__init__`. `False` (default) builds a meta pipeline: each `nn.Module` component from its config on the `meta` device, light components (schedulers, tokenizers) loaded normally (`_build_component`). |
+| `task` | What to load the weights for: `"text-to-image"`, `"image-to-image"`, `"inpainting"` or `"text-to-audio"`. Default `None` loads the class the repo's `model_index.json` declares. See [A different task from the same weights](#a-different-task-from-the-same-weights). |
+| `dispatch` | `True` loads real weights via `from_pretrained` during `__init__`. `False` (default) builds a meta pipeline: each `nn.Module` component from its config on the `meta` device, light components (schedulers, tokenizers) loaded normally (`_build_component`). |
 | `rename` | Module-path aliases, e.g. `{"unet": "denoiser"}`. |
 | `torch_dtype`, `safety_checker=None`, `variant`, ... | Forwarded to `from_pretrained` for real loading. |
 
 ### A different task from the same weights
 
-Every Stable Diffusion repo declares the text-to-image pipeline, so `image=` has nowhere to go even though the weights serve image-to-image. Name the class to load through with `automodel=`:
+Every Stable Diffusion repo declares the text-to-image pipeline, so `image=` has nowhere to go even though the weights serve image-to-image. Name the task with `task=`:
 
 ```python
-from diffusers import AutoPipelineForImage2Image
 from nnsight import DiffusionModel
 
 model = DiffusionModel("stable-diffusion-v1-5/stable-diffusion-v1-5",
-                       automodel=AutoPipelineForImage2Image)
+                       task="image-to-image")
 
 with model.trace("a photo of a cat", image=source, strength=0.5,
                  num_inference_steps=20):
@@ -59,7 +58,7 @@ with model.trace("a photo of a cat", image=source, strength=0.5,
     result = model.output.save()
 ```
 
-The `AutoPipelineFor*` classes (`Text2Image`, `Image2Image`, `Inpainting`, `Text2Audio`) pick the right class per architecture; a concrete class or its name works too (`automodel="StableDiffusionImg2ImgPipeline"`).
+Each task loads through diffusers' `AutoPipelineFor*` class for it, which picks the pipeline class for the architecture. Any other name raises `ValueError`.
 
 ### Precision and placement
 
