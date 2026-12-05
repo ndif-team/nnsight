@@ -637,6 +637,36 @@ class TestNesting:
         assert ran == ["deep"]
         assert isinstance(info.code, types.CodeType)
 
+    def test_saved_assignment_updates_declared_global(self, monkeypatch):
+        import torch
+
+        model = nnsight.NNsight(torch.nn.Identity())
+        value = torch.ones(1, 2)
+        nonlocal_output = None
+        monkeypatch.setitem(globals(), "_saved_output", None)
+        monkeypatch.setitem(globals(), "_unsaved_output", None)
+        monkeypatch.setitem(globals(), "_shadowed_output", None)
+
+        def capture():
+            global _saved_output, _unsaved_output
+            nonlocal nonlocal_output
+
+            with model.trace(value):
+                _saved_output = nnsight.save(model.output)
+                _unsaved_output = model.output + 1
+                _shadowed_output = nnsight.save(model.output + 2)
+                nonlocal_output = nnsight.save(model.output + 3)
+            return _saved_output, _shadowed_output
+
+        saved, shadowed = capture()
+
+        torch.testing.assert_close(saved, value)
+        torch.testing.assert_close(globals()["_saved_output"], value)
+        torch.testing.assert_close(shadowed, value + 2)
+        torch.testing.assert_close(nonlocal_output, value + 3)
+        assert globals()["_unsaved_output"] is None
+        assert globals()["_shadowed_output"] is None
+
     def test_info_captures_frame(self):
         sentinel = object()
         backend = _RecordingBackend()
