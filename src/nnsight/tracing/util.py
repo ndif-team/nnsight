@@ -22,6 +22,7 @@ inline:
 from __future__ import annotations
 
 import ctypes
+import dis
 import os
 import sys
 import types
@@ -183,11 +184,15 @@ def clean_traceback(traceback: TracebackType | None) -> TracebackType | None:
 
 
 def push(frame: FrameType, variables: dict[str, Any]) -> None:
-    """Write ``variables`` back into a live ``frame``'s locals.
+    """Write ``variables`` back into the live ``frame`` that declared them.
 
     The traced block runs in a scratch namespace, not the original frame, so its
     results have to be copied back for assignments to be visible after the
     ``with`` statement.
+
+    Assignments declared global in the enclosing function belong to the module
+    namespace. The original code's ``STORE_GLOBAL`` instructions identify those
+    assignments even though the captured block runs in its own scope.
 
     On Python < 3.13, ``frame.f_locals`` is a snapshot and updating it doesn't
     reach the interpreter's fast-locals array, so we call the C-API
@@ -206,6 +211,22 @@ def push(frame: FrameType, variables: dict[str, Any]) -> None:
         variables: Names and values to set on that frame.
     """
     target = frame.f_locals
+    if isinstance(frame, FrameType) and target is not frame.f_globals:
+        candidates = variables.keys() & frame.f_code.co_names
+        if candidates:
+            global_names = {
+                instruction.argval
+                for instruction in dis.get_instructions(frame.f_code)
+                if instruction.opname == "STORE_GLOBAL" and instruction.argval in candidates
+            }
+            if global_names:
+                local_variables = {}
+                for name, value in variables.items():
+                    if name in global_names:
+                        frame.f_globals[name] = value
+                    else:
+                        local_variables[name] = value
+                variables = local_variables
     target.update(variables)
     # A block's own frame (an invoke body running under exec) has a Scope for its
     # locals, and dict.update bypasses Scope.__setitem__: mark what a nested trace
