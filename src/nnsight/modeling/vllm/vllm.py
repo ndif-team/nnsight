@@ -25,7 +25,7 @@ import keyword
 import os
 import re
 import secrets
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
@@ -290,6 +290,59 @@ class VLLM(Remotable):
         with mock.patch.object(torch.Tensor, "tolist", tolist):
             yield
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _meta_weights() -> Iterator[None]:
+        """Skip the loader's weight post-processing while it builds the meta tree.
+
+        After loading, vLLM's loader converts weights to their kernels' formats
+        (``process_weights_after_loading``) and, for online quantization such as
+        ``quantization="fp8"``, first quantizes the layers it deferred
+        (``finalize_layerwise_processing``). Both read values, which a meta tensor
+        does not have: compressed-tensors FP8 requantization calls
+        ``Tensor.item()``, and re-tying an ``lm_head`` the checkpoint ships for a
+        config with tied embeddings copies both weights to the CPU to compare
+        them. The steps rewrite, add or delete parameters and buffers and never
+        change the module tree, and the engine's worker runs them on the real
+        weights.
+
+        Each patched step no-ops only for a meta build and calls through
+        otherwise. ``finalize_layerwise_processing`` takes no device and runs
+        outside ``with target_device:``, so a model with at least one parameter
+        and every parameter on meta counts as a meta build; a real online load
+        materializes at least its embeddings before this step.
+        """
+        from unittest import mock  # lazy: only needed while building a meta tree
+
+        from vllm.model_executor.model_loader import (  # lazy: vLLM is optional
+            base_loader,
+        )
+
+        process = base_loader.process_weights_after_loading
+        finalize = base_loader.finalize_layerwise_processing
+
+        def process_unless_meta(
+            model: torch.nn.Module,
+            model_config: Any,
+            target_device: torch.device | str,
+        ) -> None:
+            if torch.device(target_device).type != "meta":
+                process(model, model_config, target_device)
+
+        def finalize_unless_meta(
+            model: torch.nn.Module, model_config: Any
+        ) -> None:
+            params = list(model.parameters())
+            if not params or not all(param.is_meta for param in params):
+                finalize(model, model_config)
+
+        with mock.patch.object(
+            base_loader, "process_weights_after_loading", process_unless_meta
+        ), mock.patch.object(
+            base_loader, "finalize_layerwise_processing", finalize_unless_meta
+        ):
+            yield
+
     def _load_meta(self, repo_id: str, **kwargs: Any) -> "Module":
         from vllm.config import set_current_vllm_config
         from vllm.engine.arg_utils import EngineArgs
@@ -316,7 +369,7 @@ class VLLM(Remotable):
                 # DummyModelLoader still fills its dummy weights; the tree is only
                 # needed for its structure, so skip the fill entirely.
                 loader.load_weights = lambda *args, **kwargs: None
-                with self._meta_values():
+                with self._meta_values(), self._meta_weights():
                     model = loader.load_model(vllm_config, vllm_config.model_config)
 
         # Rotary embeddings are cached globally by config, so a meta-built entry
