@@ -1,15 +1,17 @@
 """The wire between pipeline stages.
 
-A value a block reads on one stage reaches the others on the transfers vLLM
-already makes every step. Forward, it rides the tensor dictionary each stage
-hands the next (`pack` puts a step's entries into that dictionary, `unpack`
-takes them out before vLLM sees it). Backward, from the last stage to the
-earlier ones, it rides the broadcast the last stage makes right after sampling,
-where vLLM returns the sampled tokens the same way. Either way an entry exists
-for one step and arrives with that step, so nothing is waited for: a value that
-is not in the step's payload was not served, and the block is told so at once.
+A value a block reads on one stage reaches the others in two directions,
+sequenced with the engine's steps. Forward, it rides the tensor dictionary vLLM
+already hands from each stage to the next (`pack` puts a step's entries into
+that dictionary, `unpack` takes them out before vLLM sees it). Backward, from
+the last stage to the earlier ones, it travels point to point over `Link` right
+after the last stage samples, and only to the stages that named themselves
+under `WAITERS` in the step's forward dictionary: a stage with a worker parked
+on a later stage's value of the step. A waiting stage blocks in `recv_backward`
+until that message arrives; once a step's payload is delivered, any value not
+in it was not served in that step, and the block is told so at once.
 
-Parameter and state reads are the one traffic a step cannot carry: a block
+Parameter and state reads are the other traffic a step cannot carry: a block
 asks for them in the middle of a forward and needs the answer to go on. `Link`
 answers those from the owner's modules by a thread that never touches the
 forward, request and reply over a gloo group, one message each way.
@@ -41,9 +43,11 @@ VALUE = "value"  # a block's read, served on the owner
 ERROR = "error"  # the owner's block failed, or never served this value
 REQUEST = "request"  # a parameter or state read, answered from the module
 REPLY = "reply"
+BACKWARD = "backward"  # the last stage's entries for a step, to a stage waiting on them
 STOP = "stop"
 
 META = "nnsight.meta"  # the key a step's entries ride under in a tensor dictionary
+WAITERS = "nnsight.waiters"  # the stages that wait for the step's backward entries
 _TENSOR = "nnsight.t"  # prefix of the keys their tensors ride under
 
 
@@ -111,6 +115,19 @@ def _cuda_device(value: Any) -> Optional[torch.device]:
 def to_host(value: Any) -> Any:
     """``value`` with every tensor copied to the host, on the calling thread's stream."""
     return tree_map(lambda t: t.detach().to("cpu", copy=True) if isinstance(t, torch.Tensor) else t, value)
+
+
+def _sendable(entry: tuple) -> tuple:
+    """Return ``entry`` with its tensors on the host, or an ``ERROR`` for its
+    worker naming why when its payload cannot be copied there or pickled."""
+    _, stage, req, ordinal, provider, _ = entry
+    try:
+        entry = to_host(entry)
+        encode({"entries": [entry]})
+        return entry
+    except Exception as exception:
+        message = f"stage {stage} could not send {provider!r}: {type(exception).__name__}: {exception}"
+        return (ERROR, stage, req, ordinal, provider, message)
 
 
 # ------------------------------------------------------ parameter and state replies
@@ -239,7 +256,14 @@ class Kept:
 
 
 class Link:
-    """This rank's end of the request-and-reply wire to every other stage.
+    """This rank's end of the gloo wire to every other stage.
+
+    It carries two kinds of traffic: parameter and state requests with their
+    replies (`request`), and the last stage's backward entries for a step,
+    sent only to the stages that named themselves under `WAITERS` in the
+    step's forward (`send_backward`, `recv_backward`). A send thread and a
+    receive thread per peer move both; a backward message carries its step
+    count, which the receiver checks.
 
     Args:
         group: The gloo process group the stages share; ranks are group ranks.
@@ -273,6 +297,7 @@ class Link:
         # Parameters and module states fetched from their owners (see Kept).
         self.kept = Kept()
         self._out: dict[int, queue.Queue] = {peer: queue.Queue() for peer in self.peers}
+        self._backward: dict[int, queue.Queue] = {peer: queue.Queue() for peer in self.peers}
         self._threads = []
         for peer in self.peers:
             for target in (self._send_loop, self._recv_loop):
@@ -289,11 +314,12 @@ class Link:
             pass
 
     def _send_next(self, peer: int) -> bool:
-        envelope = self._out[peer].get()
-        header, blob = encode(envelope)
+        # An envelope, or one `send_backward` already encoded.
+        item = self._out[peer].get()
+        header, blob = item if isinstance(item, tuple) else encode(item)
         dist.send(header, group=self.group, group_dst=peer, tag=_TAG)
         dist.send(blob, group=self.group, group_dst=peer, tag=_TAG)
-        return envelope["kind"] == STOP
+        return isinstance(item, dict) and item["kind"] == STOP
 
     def _recv_loop(self, peer: int) -> None:
         while not self._recv_next(peer):
@@ -313,6 +339,8 @@ class Link:
             self._answer(peer, envelope)
         elif kind == REPLY:
             self._file_reply(envelope["id"], envelope["ok"], envelope["value"])
+        elif kind == BACKWARD:
+            self._backward[peer].put((envelope["step"], envelope["entries"]))
         return False
 
     def _file_reply(self, request_id: int, ok: bool, value: Any) -> None:
@@ -371,6 +399,38 @@ class Link:
         if not ok:
             raise RemoteError(f"stage {peer} could not answer {provider!r}: {value}")
         return value
+
+    def send_backward(self, peers: Iterable[int], entries: list[tuple], step: int) -> None:
+        """Send step ``step``'s backward ``entries`` to each of ``peers``.
+
+        The tensors are copied to the host and the message encoded here, once
+        for all peers, so a failure is met in the step that sent it rather than
+        on the send thread. An entry whose payload cannot be copied or pickled
+        goes as an ``ERROR`` for its worker instead, so every peer still gets
+        the step's message and only that worker's read fails.
+        """
+        try:
+            encoded = encode({"kind": BACKWARD, "step": step, "entries": to_host(entries)})
+        except Exception:
+            encoded = encode({"kind": BACKWARD, "step": step, "entries": [_sendable(entry) for entry in entries]})
+        for peer in peers:
+            self._out[peer].put(encoded)
+
+    def recv_backward(self, peer: int, device: torch.device, step: int) -> list[tuple]:
+        """Return step ``step``'s backward entries from ``peer``, with tensors on ``device``.
+
+        Waits with no deadline, as a collective would: the last stage may take
+        any time to sample, and a wait given up on would leave its message to
+        be taken as the next step's. Raises when the next message is another
+        step's, which means the stages disagree on which steps exchanged.
+        """
+        sent, entries = self._backward[peer].get()
+        if sent != step:
+            raise RuntimeError(
+                f"stage {self.rank} waited for step {step}'s backward entries from stage {peer} "
+                f"and received step {sent}'s: the stages disagree on which steps exchange"
+            )
+        return tree_map(lambda t: t.to(device) if isinstance(t, torch.Tensor) else t, entries)
 
     def drop(self, req: str) -> None:
         """Forget what was kept for a finished request."""

@@ -201,6 +201,10 @@ class Requests:
         # registration id -> whether the block loops over the steps, learned
         # from its first run. Their `state` counts each request's steps.
         self.vectorized: dict[str, bool] = {}
+        # The vectorized edits whose `looped` a run has settled: one that ended
+        # without an error, or looped before it raised. A stage before the
+        # last needs the later stages' values for an edit's run only until then.
+        self.learned: set[str] = set()
         self.groups: list = []
         self.serial = 0
         self.device = device
@@ -241,6 +245,7 @@ class Requests:
         self.close([group for group in self.groups if group.registration == registration_id])
         self.state.pop(registration_id, None)
         self.vectorized.pop(registration_id, None)
+        self.learned.discard(registration_id)
         for request in self.requests.values():
             if registration_id in request.groups:
                 request.groups.remove(registration_id)
@@ -575,6 +580,10 @@ class Requests:
             reports = self.reports is None or self.reports(group)
             if isinstance(group, VectorMediator):
                 self.vectorized[group.registration] |= group.looped
+                # A run that raised before looping says nothing of whether the
+                # block loops, and another stage's copy may have got further.
+                if error is None or group.looped:
+                    self.learned.add(group.registration)
                 if error is None and reports:
                     self.deliver(group)
             elif error is None and _saved(group):
@@ -777,11 +786,18 @@ class NNsightGPUModelRunner(GPUModelRunner):
             release=interleaver.finished if self.nnsight_pp else None,
             enrol=interleaver.enrol if self.nnsight_pp else None,
             device=self.device,
-            serve=interleaver.serve if self.nnsight_pp else None,
+            serve=self._serve_groups if self.nnsight_pp else None,
             reports=self._reports_saves if self.nnsight_pp else None,
         )
         self._pipeline_scheduled: list = []
         self._pipeline_sent: dict = {}
+        # Whether this stage named itself a waiter in the step's forward (a stage
+        # before the last), and the stages that did (the last stage).
+        self._pipeline_waiting = False
+        self._pipeline_waiters: list[int] = []
+        # The real steps this rank has run. Every stage runs the same steps, so
+        # the counts agree, and a backward message carries it to be checked.
+        self._pipeline_step = 0
         # The map that resolves a serialized request's persistent ids (the interleaver,
         # every module and envoy, the tokenizer) to this worker's objects. The tree changes
         # only in `nnsight_attach`, so build it once here rather than walk it every
@@ -897,12 +913,17 @@ class NNsightGPUModelRunner(GPUModelRunner):
         return not self.nnsight_pp or get_pp_group().is_last_rank or self.nnsight_model.interleaver.workers[mediator].reports
 
     def _parked_on_later_stage(self, mediator: Any) -> bool:
-        """Whether a finished request's worker is parked on a later stage's
-        value. On a stage before the last that is the ordinary end of a block
-        which read a later stage's value in the request's last round: there
-        is no step left here to take it at, and the last stage's copy of the
-        block, which reached that line, is the one the request's values and
-        errors are collected from. Such a worker is wound up quietly."""
+        """Return whether the worker is parked on a later stage's value.
+
+        Only a stage before the last has such workers. While its request runs,
+        one parked on a value of a step this stage has run makes the stage
+        wait for that step's backward exchange (`_stage_needs_backward`). In
+        a finished request it is the ordinary end of a block which read a
+        later stage's value in the request's last round: there is no step left
+        here to take it at, and the last stage's copy of the block, which
+        reached that line, is the one the request's values and errors are
+        collected from, so it is wound up quietly.
+        """
         if not self.nnsight_pp or get_pp_group().is_last_rank:
             return False
         pending = mediator.pending
@@ -915,12 +936,55 @@ class NNsightGPUModelRunner(GPUModelRunner):
             return interleaver.module_map.is_shared(pending.provider)
         return owner > interleaver.local_rank
 
+    def _group_needs_backward(self, group: Any) -> bool:
+        """Return whether a group worker on this stage is handed the later stages' values for its step.
+
+        A vectorized edit's worker runs one step of a block written for one
+        request, so nothing it does carries to the next step but its saves,
+        which the last stage reports. A stage before the last needs the later
+        stages' values for it only until a run has settled whether the block
+        loops (`Requests.learned`); after that its parked copy is unwound
+        quietly. A ``batched=True`` worker keeps ``tracer.batch.state`` across
+        steps, so it is always handed them.
+        """
+        if not self.nnsight_pp or get_pp_group().is_last_rank:
+            return True
+        return not (isinstance(group, VectorMediator) and group.registration in self.nnsight_requests.learned)
+
+    def _serve_groups(self, groups: list) -> None:
+        """Hand the group workers about to be closed what arrived for them (see `_group_needs_backward`)."""
+        self.nnsight_model.interleaver.serve([group for group in groups if self._group_needs_backward(group)])
+
+    def _stage_needs_backward(self, request_ids: Any) -> bool:
+        """Return whether a worker on this stage waits on a later stage's value of a step this stage has run.
+
+        Checked on a stage before the last once its forward of a step is over:
+        such a worker is resumed at the start of a later step, so the later
+        stages' values for this step have to be here by then. A worker parked
+        on a step still ahead waits for that step's exchange instead
+        (`PPInterleaver.needs_backward`).
+        """
+        interleaver = self.nnsight_model.interleaver
+        requests = self.nnsight_requests.requests
+        for rid in request_ids:
+            if rid not in requests:
+                continue
+            for mediator in requests[rid].workers():
+                if mediator.alive and self._parked_on_later_stage(mediator) and interleaver.needs_backward(mediator):
+                    return True
+        return any(
+            group.alive and self._parked_on_later_stage(group) and self._group_needs_backward(group)
+            for group in self.nnsight_requests.groups
+        )
+
     def _pipeline_workers(self, request_ids: Any) -> list:
         """The workers of the named requests that this engine carries, and the
-        last step's group workers, whose later-stage values arrive before this
-        step closes them."""
+        last step's group workers whose later-stage values arrive before this
+        step closes them (see `_group_needs_backward`)."""
         requests = self.nnsight_requests.requests
-        return [mediator for rid in request_ids if rid in requests for mediator in requests[rid].workers()] + list(self.nnsight_requests.groups)
+        return [mediator for rid in request_ids if rid in requests for mediator in requests[rid].workers()] + [
+            group for group in self.nnsight_requests.groups if self._group_needs_backward(group)
+        ]
 
     def _pipeline_announce_failures(self) -> None:
         """Tell the other stages about workers that failed here, once each, so
@@ -994,12 +1058,27 @@ class NNsightGPUModelRunner(GPUModelRunner):
         # A dummy run schedules made-up requests, and exchanges nothing.
         pipeline = self.nnsight_pp and not kwargs.get("dummy_run", False)
         scheduled = scheduler_output.num_scheduled_tokens
+        # Set again below: a stage before the last waits only once its forward
+        # of the step is over.
+        self._pipeline_waiting = False
+        self._pipeline_waiters = []
+        if self.nnsight_pp and scheduler_output.total_num_scheduled_tokens == 0:
+            # No forward runs and vLLM calls no `sample_tokens` for the step:
+            # nothing is served, closed or exchanged.
+            return super().execute_model(scheduler_output, *args, **kwargs)
+        waiters: list[int] = []
         if pipeline:
-            from ..pp_transport import unpack
+            from ..pp_transport import WAITERS, unpack
 
+            self._pipeline_step += 1
             # The earlier stages' values for this step came with its activations.
             intermediate_tensors = args[0] if args else kwargs.get("intermediate_tensors")
             if intermediate_tensors is not None:
+                waiters = list(intermediate_tensors.tensors.pop(WAITERS, []))
+                if get_pp_group().is_last_rank:
+                    # Recorded before the forward: a step that raises here still
+                    # answers the stages waiting on it (see `sample_tokens`).
+                    self._pipeline_waiters = waiters
                 interleaver.receive(unpack(intermediate_tensors.tensors), forward=True)
             # A request running this step has had its previous step's values
             # from the later stages arrive (see `_pipeline_exchange_after_sampling`);
@@ -1023,14 +1102,23 @@ class NNsightGPUModelRunner(GPUModelRunner):
                     self._close_step()
                     from vllm.sequence import IntermediateTensors
 
-                    from ..pp_transport import pack
+                    from ..pp_transport import WAITERS, pack
 
                     if isinstance(output, IntermediateTensors):
+                        waiting = self._stage_needs_backward(scheduled)
+                        if waiting:
+                            waiters.append(get_pp_group().rank_in_group)
                         # vLLM sends the dictionary without waiting, and waits for
                         # the send at the top of this stage's next step: the
                         # tensors added here are kept until then.
                         self._pipeline_sent = pack(interleaver.flush_forward())
-                        output.tensors.update(self._pipeline_sent)
+                        if waiters:
+                            self._pipeline_sent[WAITERS] = waiters
+                        # A new dictionary: under piecewise CUDA graphs the one
+                        # returned may be reused by the next replay, which would
+                        # then send this step's keys again.
+                        output = IntermediateTensors({**output.tensors, **self._pipeline_sent})
+                        self._pipeline_waiting = waiting
         return output
 
     def _close_step(self) -> None:
@@ -1043,39 +1131,65 @@ class NNsightGPUModelRunner(GPUModelRunner):
         self._pipeline_scheduled = []
 
     def sample_tokens(self, *args: Any, **kwargs: Any) -> Any:
-        output = super().sample_tokens(*args, **kwargs)
-        if self.nnsight_pp:
-            self._pipeline_exchange_after_sampling()
-            # Sampling closes the step on the stage that samples: every block
-            # that was going to finish this step has, whether it read
-            # activations, logits, or samples.
-            if get_pp_group().is_last_rank:
-                self._close_step()
-        return output
+        if not self.nnsight_pp:
+            return super().sample_tokens(*args, **kwargs)
+        try:
+            output = super().sample_tokens(*args, **kwargs)
+            # None: the step's `execute_model` raised, and there is no step to close.
+            if output is not None:
+                self._pipeline_exchange_after_sampling()
+                # Sampling closes the step on the stage that samples: every block
+                # that was going to finish this step has, whether it read
+                # activations, logits, or samples.
+                if get_pp_group().is_last_rank:
+                    self._close_step()
+            return output
+        finally:
+            self._pipeline_release_waiters()
 
     def _pipeline_exchange_after_sampling(self) -> None:
-        """Carry the last stage's values for this step back to the earlier ones.
+        """Carry the last stage's values for this step back to the earlier stages waiting on them.
 
         vLLM calls ``sample_tokens`` on every stage for every step that ran a
-        forward, in step order. The last stage broadcasts what it served this
-        step and a mark per request that the step is done; an earlier stage
-        receives it here, so it holds the step's values before its next
-        forward, which is when a worker parked on one of them is resumed.
+        forward, in step order. The last stage sends what it served this step
+        and a mark per request that the step is done to each stage that named
+        itself under ``WAITERS`` in the step's forward (see
+        `_stage_needs_backward`); such a stage receives it here, so it holds the
+        step's values before its next forward, which is when a worker parked on
+        one of them is resumed. The message carries the step's count, which the
+        receiver checks against its own.
 
-        The earlier stage waits here until the last stage has sampled. vLLM's
-        own token broadcast does not make it wait (it runs on a side stream and
-        is read ``pp_size`` steps later), so with several steps in flight this
-        wait is what keeps them from overlapping.
+        A waiting stage waits here until the last stage has sampled. vLLM's own
+        token broadcast does not make it wait (it runs on a side stream and is
+        read ``pp_size`` steps later), so this wait is what orders the step
+        before its next one. A step no stage waits on sends nothing, and the
+        steps vLLM keeps in flight overlap as they do without nnsight.
         """
-        from ..pp_transport import pack, unpack
-
         pp = get_pp_group()
         interleaver = self.nnsight_model.interleaver
-        last = pp.world_size - 1
         if pp.is_last_rank:
-            pp.broadcast_tensor_dict(pack(interleaver.flush_backward(self._pipeline_scheduled)), src=last)
-        else:
-            interleaver.receive(unpack(pp.broadcast_tensor_dict(None, src=last)), forward=False)
+            entries = interleaver.flush_backward(self._pipeline_scheduled)
+            if self._pipeline_waiters:
+                interleaver.link.send_backward(self._pipeline_waiters, entries, self._pipeline_step)
+                self._pipeline_waiters = []
+        elif self._pipeline_waiting:
+            interleaver.receive(
+                interleaver.link.recv_backward(pp.world_size - 1, self.device, self._pipeline_step), forward=False
+            )
+
+    def _pipeline_release_waiters(self) -> None:
+        """End the step's exchange, whether or not it ran.
+
+        On the last stage, a waiting stage that was sent nothing (the step's
+        forward or sampling raised, or the send did) is sent the step's
+        message with no entries, so it does not wait forever.
+        """
+        try:
+            if self._pipeline_waiters:
+                self.nnsight_model.interleaver.link.send_backward(self._pipeline_waiters, [], self._pipeline_step)
+        finally:
+            self._pipeline_waiting = False
+            self._pipeline_waiters = []
 
     def sample(self, *args: Any, **kwargs: Any) -> Any:
         model = self.nnsight_model
