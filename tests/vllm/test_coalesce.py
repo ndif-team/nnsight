@@ -54,7 +54,7 @@ def test_sharded_requests_of_one_trace_match_each_traced_alone(vllm_qwen_tp, bod
 def test_the_predicate_decides_by_class_and_call_form():
     from types import SimpleNamespace
 
-    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.model_executor.layers.layernorm import GemmaRMSNorm, LayerNorm as VLLMLayerNorm, RMSNorm
 
     from nnsight.intervention.interleaver import Call
     from nnsight.modeling.vllm.coalesce import tokenwise
@@ -74,15 +74,107 @@ def test_the_predicate_decides_by_class_and_call_form():
 
     for module in (torch.nn.Linear(8, 4), Projection(8, 4), torch.nn.LayerNorm(8), torch.nn.Embedding(5, 8)):
         assert eligible(call(module, rows))
+    class SoftCapNorm(GemmaRMSNorm):
+        pass
+
+    class FinalLayerNorm(VLLMLayerNorm):
+        pass
+
     # Only its class is read; building one needs an engine's config.
-    norm = RMSNorm.__new__(RMSNorm)
-    assert eligible(call(norm, rows))
-    # With a residual it adds and normalizes in place.
-    assert not eligible(call(norm, rows, rows))
-    assert not eligible(call(norm, rows, residual=rows))
+    for cls in (RMSNorm, GemmaRMSNorm, SoftCapNorm):
+        norm = cls.__new__(cls)
+        assert eligible(call(norm, rows))
+        assert eligible(call(norm, x=rows))
+        # With a residual, RMSNorm adds and normalizes in place, and
+        # GemmaRMSNorm does on XPU; the count of arguments decides, not values.
+        assert not eligible(call(norm, rows, rows))
+        assert not eligible(call(norm, rows, residual=rows))
+        assert not eligible(call(norm, rows, None))
+        assert not eligible(call(norm, rows, residual=None))
+    for cls in (VLLMLayerNorm, FinalLayerNorm):
+        assert eligible(call(cls.__new__(cls), rows))
+        assert eligible(call(cls.__new__(cls), x=rows))
     # Modules that mix rows, and containers, whatever they hold.
     for module in (Pool(), torch.nn.MultiheadAttention(8, 2), torch.nn.Sequential(torch.nn.Linear(8, 8))):
         assert not eligible(call(module, rows))
+
+
+@torch.no_grad()
+def test_vllm_norms_run_once_for_every_caller_and_match_each_run_alone():
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import GemmaRMSNorm, LayerNorm as VLLMLayerNorm
+
+    from nnsight import NNsight
+    from nnsight.intervention.coalesce import Coalescer
+    from nnsight.intervention.interleaver import Call
+    from nnsight.modeling.vllm.coalesce import tokenwise
+
+    width = 16
+    with set_current_vllm_config(VllmConfig()):
+        model = NNsight(torch.nn.ModuleDict(dict(soft_norm=GemmaRMSNorm(width), center_norm=VLLMLayerNorm(width))))
+    torch.manual_seed(0)
+    for parameter in model._module.parameters():
+        parameter.normal_()
+    # Ragged row counts, a one-row caller among them.
+    inputs = [torch.randn(rows, width) for rows in (1, 4, 2, 7)]
+    coalescer = Coalescer(tokenwise())
+
+    def run(envoy, calls):
+        seen = []
+        hook = envoy._module.register_forward_pre_hook(lambda module, args: seen.append(args[0].shape[0]))
+        outcomes = coalescer.run([(index, Call(envoy, *call)) for index, call in enumerate(calls)])
+        hook.remove()
+        assert all(outcome.error is None for _, outcome in outcomes)
+        return seen, [outcome.value for _, outcome in outcomes]
+
+    for envoy in (model.soft_norm, model.center_norm):
+        seen, shared = run(envoy, [((rows,), {}) for rows in inputs])
+        assert seen == [sum(len(rows) for rows in inputs)]
+        for rows, value in zip(inputs, shared):
+            assert torch.allclose(value, envoy._module(rows), atol=1e-6)
+
+    # With a residual: one call per caller, each on its own rows.
+    seen, fused = run(model.soft_norm, [((rows, torch.ones_like(rows)), {}) for rows in inputs])
+    assert seen == [len(rows) for rows in inputs]
+    for rows, (normed, summed) in zip(inputs, fused):
+        assert torch.allclose(summed, rows + 1.0, atol=1e-6)
+        assert torch.allclose(normed, model.soft_norm._module(rows + 1.0), atol=1e-5)
+
+
+def _final_norm_of_a_middle_layer(gpt2):
+    """vLLM's LayerNorm (gpt2's ``ln_f``) on layer 5's last row."""
+    return gpt2.transformer.ln_f(gpt2.transformer.h[5].output[-1:, :].clone())
+
+
+def test_vllm_layernorm_calls_of_several_requests_match_each_traced_alone(vllm_gpt2):
+    _match(vllm_gpt2, _final_norm_of_a_middle_layer)
+
+
+@torch.no_grad()
+def test_vllm_layernorm_calls_of_several_requests_run_as_one(vllm_gpt2):
+    once = dict(SAMPLING, max_tokens=1)
+    with vllm_gpt2.trace(PROMPTS[0], **once):
+        module = vllm_gpt2.transformer.ln_f._module
+        module.seen = []
+        module.watch = module.register_forward_pre_hook(
+            lambda module, args: module.seen.append(args[0].shape[0])
+        )
+
+    with vllm_gpt2.trace(**once) as tracer:
+        for prompt in PROMPTS:
+            with tracer.invoke(prompt):
+                _final_norm_of_a_middle_layer(vllm_gpt2)
+
+    with vllm_gpt2.trace(PROMPTS[0], **once):
+        module = vllm_gpt2.transformer.ln_f._module
+        seen = list(module.seen).save()
+        module.watch.remove()
+        del module.seen, module.watch
+
+    # The forward's own call has every prompt token, more rows than there are
+    # prompts; a block's call has one row per request in it.
+    block = [rows for rows in seen if rows <= len(PROMPTS)]
+    assert sum(block) == len(PROMPTS) and len(block) < len(PROMPTS)
 
 
 @torch.no_grad()

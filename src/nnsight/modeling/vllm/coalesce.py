@@ -50,14 +50,18 @@ def tokenwise() -> Callable[[Call], bool]:
 
     A call of a module of one of these classes is, matched against the module's
     MRO so their subclasses (``QKVParallelLinear``, ``ParallelLMHead``) are
-    covered. vLLM's ``RMSNorm`` is only when called with the hidden state alone:
-    given a residual as well it adds and normalizes in place, and the caller of
-    a shared call would not find the result in its own tensors. A module of any
-    other class (attention, a pooler, a whole decoder layer) is never shared.
-    Built on demand so the module stays importable without vLLM.
+    covered. vLLM's ``RMSNorm`` and ``GemmaRMSNorm`` are only when called with
+    the hidden state alone. Given a residual as well, ``RMSNorm`` adds and
+    normalizes in place, and ``GemmaRMSNorm`` does on some backends (XPU; on
+    CUDA it returns new tensors), so the caller of a shared call would not find
+    the result in its own tensors. The predicate answers from the class and the
+    number of arguments only, so the residual form runs for each request alone
+    on every backend. A module of any other class (attention, a pooler, a whole
+    decoder layer) is never shared. Built on demand so the module stays
+    importable without vLLM.
     """
     from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
-    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.model_executor.layers.layernorm import GemmaRMSNorm, LayerNorm as VLLMLayerNorm, RMSNorm
     from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
     from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -67,6 +71,7 @@ def tokenwise() -> Callable[[Call], bool]:
         torch.nn.LayerNorm,
         torch.nn.RMSNorm,
         torch.nn.Embedding,
+        VLLMLayerNorm,
         ColumnParallelLinear,
         RowParallelLinear,
         VocabParallelEmbedding,
@@ -76,7 +81,7 @@ def tokenwise() -> Callable[[Call], bool]:
 
     def eligible(call: Call) -> bool:
         module = call.envoy._module
-        if isinstance(module, RMSNorm):
+        if isinstance(module, (RMSNorm, GemmaRMSNorm)):
             return len(call.args) + len(call.kwargs) == 1
         return isinstance(module, always)
 
