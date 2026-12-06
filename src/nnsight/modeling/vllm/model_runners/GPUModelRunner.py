@@ -49,7 +49,7 @@ from ..store import EXPORTS
 from ..fragments import VLLMFragments
 from ..interleaver import VLLMInterleaver
 from ..kernel import register_kernels
-from ..wire import pack, raw
+from ..wire import has_device_tensor, pack, raw
 from ..vllm import VLLM
 
 if TYPE_CHECKING:
@@ -1245,13 +1245,10 @@ class NNsightGPUModelRunner(GPUModelRunner):
             entry["saves"], entry["registered"] = primary["saves"], primary["registered"]
 
         # Saves may still be device work in flight; they are about to be copied out.
-        # With none, the wait would only stall the engine loop behind the step
-        # async scheduling already has in flight.
-        if any(
-            sequence["saves"] or sequence["registered"]
-            for entry in collected.values()
-            for sequence in entry["sequences"].values()
-        ):
+        # With none on a device or in pinned memory (nothing saved, or only
+        # pageable host values), the wait would only stall the engine loop
+        # behind the step async scheduling already has in flight.
+        if has_device_tensor(collected):
             torch.cuda.synchronize()
 
         # Tensors leave as byte strings, each owning only its own elements, which

@@ -1,4 +1,5 @@
-"""The wire form of saved values: pack/unpack for the RPC hop, frame/unframe for serve."""
+"""The wire form of saved values: pack/unpack for the RPC hop, frame/unframe for
+serve, and whether copying them out must wait on the device."""
 
 import collections
 import pickle
@@ -6,7 +7,7 @@ import pickle
 import pytest
 import torch
 
-from nnsight.modeling.vllm.wire import Slot, frame, pack, raw, unframe, unpack
+from nnsight.modeling.vllm.wire import Slot, frame, has_device_tensor, pack, raw, unframe, unpack
 
 Point = collections.namedtuple("Point", "x y")
 
@@ -118,3 +119,151 @@ class TestFrame:
         out = unframe(bytearray(frame(*pack([torch.zeros(3), torch.zeros(5)]))), device="cpu")
         out[0][0] = 1.0
         assert out[0][0] == 1.0 and out[1].sum() == 0
+
+
+class _OnDevice(torch.Tensor):
+    @property
+    def device(self):
+        return torch.device("cuda")
+
+
+class _Pinned(torch.Tensor):
+    def is_pinned(self, device=None):
+        return True
+
+
+class _Rows(list):
+    pass
+
+
+class _Table(dict):
+    pass
+
+
+class _Probed:
+    def __getattr__(self, name):
+        raise AssertionError(f"probed {name}")
+
+
+class TestHasDeviceTensor:
+    def device_tensor(self):
+        return torch.zeros(2).as_subclass(_OnDevice)
+
+    def test_host_values_need_no_sync(self):
+        cyclic = {"label": "residual", "flag": True}
+        cyclic["self"] = cyclic
+        tagged = torch.ones(3)
+        tagged.origin = ("decoder_blocks.3", torch.zeros(1))
+        rows = _Rows([torch.zeros(1)])
+        rows.note = {"scale": torch.ones(1)}
+        proxy = _Probed()
+        proxy.held = torch.zeros(2)
+        assert not has_device_tensor(
+            {"req": {"error": None, "sequences": {0: {"saves": {"x": torch.zeros(4)}, "registered": {}}}}}
+        )
+        assert not has_device_tensor({"req": {"error": None, "sequences": {}}})
+        for value in (
+            cyclic,
+            False,
+            torch.device("cuda"),
+            torch.float16,
+            {1, 2.5, "a"},
+            frozenset({torch.zeros(1)}),
+            Point(torch.zeros(1), torch.ones(2)),
+            Box(torch.zeros(2)),
+            tagged,
+            rows,
+            proxy,
+        ):
+            assert not has_device_tensor(value), value
+
+    def test_a_device_tensor_anywhere_needs_a_sync(self):
+        on_device = self.device_tensor()
+        tagged = torch.ones(3)
+        tagged.origin = on_device
+        rows = _Rows([torch.zeros(1)])
+        rows.note = on_device
+        table = _Table(scale=torch.ones(1))
+        table.cached = [on_device]
+        for value in (
+            {"req": {"sequences": {0: {"saves": {"x": on_device}}}}},
+            {on_device: "key"},
+            {on_device},
+            frozenset({torch.zeros(1), on_device}),
+            Point(torch.zeros(1), on_device),
+            Box([torch.zeros(1), on_device]),
+            tagged,
+            rows,
+            table,
+        ):
+            assert has_device_tensor(value), value
+
+    def test_a_pinned_host_tensor_needs_a_sync(self):
+        pinned = torch.zeros(2).pin_memory() if torch.cuda.is_available() else torch.zeros(2).as_subclass(_Pinned)
+        assert has_device_tensor({"saved": [pinned]})
+
+    def test_an_object_it_cannot_look_inside_counts_as_holding_one(self):
+        class Slotted:
+            __slots__ = ("value",)
+
+            def __init__(self):
+                self.value = torch.zeros(1)
+
+        class SlottedWithDict:
+            __slots__ = ("value", "__dict__")
+
+            def __init__(self):
+                self.value = torch.zeros(1)
+
+        class TwoSlots:
+            __slots__ = ("scale", "bias")
+
+        class SlottedWithWeakref:
+            __slots__ = ("value", "__weakref__")
+
+        class SlottedRows(list):
+            __slots__ = ("value",)
+
+        class Failure(Exception):
+            pass
+
+        for value in (
+            Slotted(),
+            SlottedWithDict(),
+            TwoSlots(),
+            SlottedWithWeakref(),
+            SlottedRows(),
+            Failure(),
+            torch.Generator(),
+        ):
+            assert has_device_tensor([value]), value
+
+    def test_a_scalar_subclass_counts_as_holding_a_device_tensor(self):
+        class Label(str):
+            pass
+
+        class Position(int):
+            pass
+
+        label, position = Label("decoder_blocks.3"), Position(7)
+        assert has_device_tensor({label: "key"})
+        assert has_device_tensor([position])
+        label.cached = self.device_tensor()
+        position.cached = self.device_tensor()
+        assert has_device_tensor({label: "key"})
+        assert has_device_tensor([position])
+
+    def test_a_tuple_subclass_with_an_attribute_dict_is_looked_inside(self):
+        class Pair(tuple):
+            pass
+
+        pair = Pair((torch.zeros(1), torch.ones(1)))
+        pair.note = "host"
+        assert not has_device_tensor(pair)
+        pair.note = self.device_tensor()
+        assert has_device_tensor(pair)
+
+    def test_a_proxy_is_never_probed(self):
+        proxy = _Probed()
+        proxy.held = self.device_tensor()
+        assert has_device_tensor({"envoy": proxy})

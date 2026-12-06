@@ -77,6 +77,59 @@ class Slot:
         self.nbytes = nbytes
 
 
+# What one inline slot (field, attribute dict or weakref list) adds to a layout.
+_SLOT_SIZE = type("_OneSlot", (), {"__slots__": ("_",)}).__basicsize__ - object.__basicsize__
+# Type flags for an attribute dict (3.11+) and a weakref list (3.12+) kept
+# outside the instance; such a type has a nonzero offset but no inline slot.
+_MANAGED_DICT, _MANAGED_WEAKREF = 1 << 4, 1 << 3
+_SCALARS = (str, bytes, int, float, complex, bool, torch.dtype, torch.device)
+# Builtin bases whose contents are walked, most specific first.
+_LAYOUTS = (torch.Tensor, dict, list, tuple, set, frozenset, object)
+
+
+def has_device_tensor(value: Any) -> bool:
+    """Whether copying ``value`` out could read a tensor that is not on the host.
+
+    A pinned host tensor counts, since it may be the target of a non-blocking
+    copy still in flight. Looks through containers (dict keys too) and the
+    attribute dict of any object, tensor or container. An object whose layout
+    holds more than its builtin base, an attribute dict and a weakref list
+    (``__slots__``, an extension type's fields) counts as holding one, so a
+    tensor it cannot see is still waited for. Attribute lookup uses
+    ``object.__getattribute__``, so a proxy's ``__getattr__`` never runs.
+    """
+    stack, seen = [value], set()
+    while stack:
+        item = stack.pop()
+        # Exact types: a subclass of one of these can carry an attribute dict.
+        if item is None or type(item) in _SCALARS:
+            continue
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, torch.Tensor):
+            if item.device.type != "cpu" or item.is_pinned():
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple, set, frozenset)):
+            stack.extend(item)
+        kind = type(item)
+        base = next(layout for layout in _LAYOUTS if isinstance(item, layout))
+        # A negative offset alone does not mean the slot is outside the instance:
+        # on 3.10/3.11 a tuple or int subclass keeps its dict after the items.
+        added_dict = kind.__dictoffset__ and not kind.__flags__ & _MANAGED_DICT and not base.__dictoffset__
+        added_weakref = (
+            kind.__weakrefoffset__ and not kind.__flags__ & _MANAGED_WEAKREF and not base.__weakrefoffset__
+        )
+        if kind.__basicsize__ != base.__basicsize__ + (bool(added_dict) + bool(added_weakref)) * _SLOT_SIZE:
+            return True
+        if kind.__dictoffset__:
+            stack.extend(object.__getattribute__(item, "__dict__").values())
+    return False
+
+
 def pack(value: Any) -> tuple[bytes, list[torch.Tensor]]:
     """Split ``value`` into its pickled structure and its tensors as CPU buffers.
 
