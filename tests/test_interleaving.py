@@ -597,6 +597,93 @@ class TestIteration:
         for j, got in enumerate(captured):
             assert torch.allclose(got, ref[j + 2])
 
+    def test_iter_slice_step(self, loop, loop_envoy, x):
+        ref = loop(x)
+        with loop_envoy.trace(x) as tracer:
+            captured = nnsight.save([])
+            for step in tracer.iter[0:5:2]:
+                captured.append((step, loop_envoy.block.output))
+        assert [step for step, _ in captured] == [0, 2, 4]
+        for step, got in captured:
+            assert torch.allclose(got, ref[step])
+
+    def test_iter_slice_step_omitted_start(self, loop, loop_envoy, x):
+        ref = loop(x)
+        with loop_envoy.trace(x) as tracer:
+            captured = nnsight.save([])
+            for step in tracer.iter[:5:2]:
+                captured.append((step, loop_envoy.block.output))
+        assert [step for step, _ in captured] == [0, 2, 4]
+        for step, got in captured:
+            assert torch.allclose(got, ref[step])
+
+    def test_iter_slice_step_omitted_stop(self, loop, loop_envoy, x):
+        ref = loop(x)
+
+        def capture():
+            with loop_envoy.trace(x) as tracer:
+                captured = nnsight.save([])
+                for step in tracer.iter[1::2]:
+                    captured.append((step, loop_envoy.block.output))
+            return captured
+
+        with pytest.warns(UserWarning, match="never reached"):
+            captured = capture()
+        assert [step for step, _ in captured] == [1, 3]
+        for step, got in captured:
+            assert torch.allclose(got, ref[step])
+
+    def test_iter_offset_slice_step(self, loop, loop_envoy, x):
+        loop.steps = 6
+        ref = loop(x)
+        with loop_envoy.trace(x) as tracer:
+            captured = nnsight.save([])
+            for step in tracer.iter[1:6:2]:
+                captured.append((step, loop_envoy.block.output))
+        assert [step for step, _ in captured] == [1, 3, 5]
+        for step, got in captured:
+            assert torch.allclose(got, ref[step])
+
+    def test_open_iter_slice_step(self, loop, loop_envoy, x):
+        ref = loop(x)
+
+        def capture():
+            with loop_envoy.trace(x) as tracer:
+                captured = nnsight.save([])
+                for step in tracer.iter[::2]:
+                    captured.append((step, loop_envoy.block.output))
+            return captured
+
+        with pytest.warns(UserWarning, match="never reached"):
+            captured = capture()
+        assert [step for step, _ in captured] == [0, 2, 4]
+        for step, got in captured:
+            assert torch.allclose(got, ref[step])
+
+    def test_iter_slice_step_validation(self, loop, loop_envoy, x):
+        with pytest.raises(ValueError, match="step cannot be zero"), loop_envoy.trace(x) as tracer:
+            for _ in tracer.iter[::0]:
+                _ = loop_envoy.block.output
+        with pytest.raises(ValueError, match="step cannot be negative"), loop_envoy.trace(x) as tracer:
+            for _ in tracer.iter[4:0:-2]:
+                _ = loop_envoy.block.output
+
+    def test_deprecated_iter_block_slice_step(self, loop, loop_envoy, x):
+        ref = loop(x)
+
+        def capture():
+            with loop_envoy.trace(x) as tracer:
+                captured = nnsight.save([])
+                with tracer.iter[0:5:2]:
+                    captured.append(loop_envoy.block.output)
+            return captured
+
+        with pytest.warns(nnsight.NNsightDeprecationWarning):
+            captured = capture()
+        assert len(captured) == 3
+        for step, got in zip((0, 2, 4), captured):
+            assert torch.allclose(got, ref[step])
+
     def test_plain_read_binds_to_first_occurrence(self, loop, loop_envoy, x):
         ref = loop(x)
         with loop_envoy.trace(x):
