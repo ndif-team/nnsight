@@ -34,6 +34,16 @@ its rate only with several in flight. The host ring sits on the GPU's NUMA
 node and the threads that fill and empty it run there, so neither the
 transfer into it nor the write out of it crosses the link between sockets.
 Under tensor parallelism the ranks take turns writing (`put`).
+
+By default a region is written as soon as its bytes are in the ring. With a
+write-back watermark (``NNSIGHT_VLLM_EXPORT_WB_THRESHOLD``, a fraction of the
+ring) the writers hold copied regions until they fill that fraction and then
+write until none are left, while later exports fill the rest of the ring: no
+write runs while the ring fills below the watermark, and each write covers every
+copied region of its file it can, which follow each other in the file wherever
+they sit in the ring (one ``os.pwritev``). A caller that finds no room in the
+ring, and `flush`, have the writers write whatever is held, so the watermark
+never holds a caller.
 """
 
 from __future__ import annotations
@@ -44,6 +54,7 @@ import math
 import os
 import threading
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Optional, TextIO
 
 import torch
@@ -67,6 +78,10 @@ EXPORT_SHARDS = "NNSIGHT_VLLM_EXPORT_SHARDS"
 #: Names one engine's writes under tensor parallelism. Set by ``VLLM(...)``
 #: when the engine starts; the ranks agree on it because they inherit it.
 EXPORT_RUN = "NNSIGHT_VLLM_EXPORT_RUN"
+#: Fraction of the export buffer, in ``[0, 1)``, that copied regions fill
+#: before the writers write them (`Store`'s ``watermark``). Default 0: each
+#: region is written once it is copied.
+EXPORT_WB_THRESHOLD = "NNSIGHT_VLLM_EXPORT_WB_THRESHOLD"
 
 # Direct I/O needs the memory address, the length and the file offset of every
 # write to be multiples of the device's block size.
@@ -74,6 +89,16 @@ _BLOCK = 4096
 # Writer threads one engine's tensor-parallel ranks share by default: enough
 # writes in flight for an array of NVMe devices.
 _WRITERS = 8
+def _iov_max() -> int:
+    try:
+        limit = os.sysconf("SC_IOV_MAX")
+    except (AttributeError, OSError, ValueError):
+        return 1024
+    return min(limit, 1024) if limit > 0 else 1024
+
+
+# Separate stretches of the ring one write may take (``os.pwritev``'s limit).
+_IOV_MAX = _iov_max()
 
 
 def _open(path: str) -> int:
@@ -82,6 +107,20 @@ def _open(path: str) -> int:
     except OSError:
         # A filesystem without direct I/O (tmpfs): through the page cache.
         return os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
+
+
+def _write_all(file: int, views: list[memoryview], offset: int) -> None:
+    """Write ``views`` end to end into ``file`` at ``offset``, again from where a short write stopped."""
+    while views:
+        if len(views) == 1 or not hasattr(os, "pwritev"):
+            written = os.pwrite(file, views[0], offset)
+        else:
+            written = os.pwritev(file, views, offset)
+        offset += written
+        while views and written >= len(views[0]):
+            written -= len(views.pop(0))
+        if written:
+            views[0] = views[0][written:]
 
 
 def _cpus(listed: str) -> set[int]:
@@ -134,14 +173,30 @@ class Store:
     2. A drain thread copies each staged tensor to its region on a stream of
        its own, so the forward's stream never carries the transfer.
     3. A writer thread per file writes that file's regions in the order they
-       were reserved, with direct I/O where the filesystem has it: the bytes
-       go from pinned memory to the device without a pass through the page
-       cache. The files are written in parallel.
+       were reserved, every copied one at once (one ``os.pwritev`` of the
+       stretches of the ring they sit in), with direct I/O where the
+       filesystem has it: the bytes go from pinned memory to the device
+       without a pass through the page cache. The files are written in
+       parallel.
+
+    With ``watermark`` above 0 the writers wait until the copied regions not
+    yet written fill that fraction of the ring, then write until none are
+    left; a caller waiting for room in the ring and `flush` have them write
+    sooner.
     """
 
-    def __init__(self, directory: str, capacity: int = 4 << 30, staging: int = 2 << 30, shards: int = 1) -> None:
+    def __init__(
+        self,
+        directory: str,
+        capacity: int = 4 << 30,
+        staging: int = 2 << 30,
+        shards: int = 1,
+        watermark: float = 0.0,
+    ) -> None:
         if shards < 1:
             raise ValueError(f"the export store needs at least one file ({EXPORT_SHARDS}), got {shards!r}")
+        if isinstance(watermark, bool) or not 0.0 <= watermark < 1.0:  # also refuses NaN
+            raise ValueError(f"the write-back watermark ({EXPORT_WB_THRESHOLD}) must be in [0, 1), got {watermark!r}")
         os.makedirs(directory, exist_ok=True)
         self.paths = [os.path.join(directory, f"{os.getpid()}.{shard}.bin") for shard in range(shards)]
         self.files: list[int] = []
@@ -190,6 +245,14 @@ class Store:
         # Tensors copied on the device and waiting for the drain: (entry, tensor, event).
         self.staged: deque[tuple] = deque()
         self.staging, self.staged_bytes = staging, 0
+        # The write-back watermark: ring bytes copied and not yet written
+        # (`buffered`), the count at which the writers start (`threshold`, 0
+        # to write each region at once), whether they write until `buffered`
+        # is 0 (`flushing`), and the callers waiting on the writers for room
+        # in the ring or for `flush`, who have them write whatever is held.
+        self.threshold = int(self.capacity * watermark)
+        self.buffered, self.flushing = 0, False
+        self.reserve_waiters, self.flush_waiters = 0, 0
         self.changed = threading.Condition()
         self.error: Optional[BaseException] = None
         threading.Thread(target=self._guard, args=(self._drain,), daemon=True, name="nnsight-export_drain").start()
@@ -266,8 +329,18 @@ class Store:
             else:
                 copy = packed.contiguous().reshape(-1).view(torch.uint8)
             with self.changed:
-                found: list = []
-                self._wait(lambda: found.append(self._reserve(room)) or found[-1] is not None)
+                # A failed store would never write the region.
+                if self.error is not None:
+                    raise RuntimeError("the export store failed") from self.error
+                found = [self._reserve(room)]
+                if found[-1] is None:
+                    # The writers may be holding the ring's regions under the watermark.
+                    self.reserve_waiters += 1
+                    self.changed.notify_all()
+                    try:
+                        self._wait(lambda: found.append(self._reserve(room)) or found[-1] is not None)
+                    finally:
+                        self.reserve_waiters -= 1
                 start = found[-1]
                 # The ring is reused, and a region is written whole: without this
                 # the bytes after the tensors would be an earlier request's.
@@ -281,11 +354,13 @@ class Store:
                     record = {"file": self.paths[shard], "offset": offset, "shape": list(shape)}
                     records.append({**record, "dtype": str(packed.dtype), **tags, **named})
                     offset += math.prod(shape) * item
-                entry = [start, room, self.offsets[shard], not staged, records, False]
+                entry = [start, room, self.offsets[shard], False, records, False]
                 self.pending.append(entry)
                 self.queues[shard].append(entry)
                 if staged:
                     self.staged.append((entry, copy, done))
+                else:
+                    self._copied(entry)
                 self.head = start + room
                 self.next_shard = (shard + 1) % len(self.paths)
                 self.offsets[shard] += room
@@ -310,50 +385,83 @@ class Store:
                 self.error = error
                 self.changed.notify_all()
 
+    def _copied(self, entry: list) -> None:
+        """Mark ``entry``'s region copied into the ring, holding `changed`; start the writers at the watermark."""
+        entry[3] = True
+        self.buffered += entry[1]
+        if self.threshold and self.buffered >= self.threshold:
+            self.flushing = True
+        self.changed.notify_all()
+
     def _drain(self) -> None:
         _bind(self.cpus)
         while True:
             with self.changed:
                 while not self.staged:
                     self.changed.wait()
-                entry, copy, done = self.staged.popleft()
-            # The transfer waits for the device copy and runs on this stream,
-            # so nothing is queued on the forward's.
+                batch = list(self.staged)
+                self.staged.clear()
+            # Every transfer waits for its device copy and runs on this stream,
+            # so nothing is queued on the forward's. They are all queued before
+            # the first is waited on, so the link carries them back to back.
+            copying: deque[tuple] = deque()
             with torch.cuda.stream(self.stream):
-                done.wait(self.stream)
-                self._region(entry, copy).copy_(copy, non_blocking=True)
-            self.stream.synchronize()
-            size = copy.numel() * copy.element_size()
-            del copy
-            with self.changed:
-                entry[3] = True
-                self.staged_bytes -= size
-                self.changed.notify_all()
+                for entry, copy, done in batch:
+                    done.wait(self.stream)
+                    self._region(entry, copy).copy_(copy, non_blocking=True)
+                    landed = torch.cuda.Event()
+                    landed.record(self.stream)
+                    copying.append((entry, copy, landed))
+            del batch, copy
+            # `copying` holds each device copy until its transfer has run, so
+            # the allocator cannot hand its memory out under the transfer.
+            while copying:
+                entry, copy, landed = copying.popleft()
+                landed.synchronize()
+                size = copy.numel() * copy.element_size()
+                del copy
+                with self.changed:
+                    self.staged_bytes -= size
+                    self._copied(entry)
 
     def _write(self, shard: int) -> None:
         _bind(self.cpus)
         queue, file, index = self.queues[shard], self.files[shard], self.indices[shard]
         while True:
             with self.changed:
-                while not (queue and queue[0][3]):
+                while not (
+                    queue
+                    and queue[0][3]
+                    and (not self.threshold or self.flushing or self.reserve_waiters or self.flush_waiters)
+                ):
                     self.changed.wait()
-                # Every copied region of this file that follows the first one in
-                # the ring goes in one write; in the file they follow each other.
-                start, room, offset = queue[0][:3]
-                count, end = 1, start + room
-                while count < len(queue) and queue[count][3] and queue[count][0] == end:
-                    end += queue[count][1]
+                # Every copied region at the head of this file's queue goes in one
+                # write: in the file they follow each other. In the ring they are
+                # apart when several files take turns and where the ring wraps, so
+                # each stretch of the ring they fill is one buffer of the write.
+                spans: list[list[int]] = []
+                count, offset = 0, queue[0][2]
+                while count < len(queue) and queue[count][3]:
+                    start, room = queue[count][:2]
+                    if spans and spans[-1][1] == start:
+                        spans[-1][1] += room
+                    elif len(spans) < _IOV_MAX:
+                        spans.append([start, start + room])
+                    else:
+                        break
                     count += 1
-            data = self.bytes[start:end]
-            while data:
-                written = os.pwrite(file, data, offset)
-                data, offset = data[written:], offset + written
+            _write_all(file, [self.bytes[start:end] for start, end in spans], offset)
             with self.changed:
                 for _ in range(count):
                     entry = queue.popleft()
                     entry[5] = True
+                    self.buffered -= entry[1]
                     for record in entry[4]:
                         index.write(json.dumps(record) + "\n")
+                # `buffered` counts the regions other writers are still writing,
+                # so the writers stop only once every one of them is done.
+                if not self.buffered:
+                    self.flushing = False
                 # The ring frees space from its oldest region on (`_reserve`), so a
                 # region written ahead of an older one of another file waits for it.
                 while self.pending and self.pending[0][5]:
@@ -363,12 +471,27 @@ class Store:
     def flush(self) -> None:
         """Return once every tensor handed to `put` is in its file."""
         with self.changed:
-            self._wait(lambda: not self.pending)
+            # Below the watermark the writers hold what is copied.
+            self.flush_waiters += 1
+            self.changed.notify_all()
+            try:
+                self._wait(lambda: not self.pending)
+            finally:
+                self.flush_waiters -= 1
             for index in self.indices:
                 index.flush()
-        for file, index in zip(self.files, self.indices):
+
+        def sync(file: int, index: TextIO) -> None:
             os.fsync(file)
             os.fsync(index.fileno())
+
+        if len(self.files) == 1:
+            sync(self.files[0], self.indices[0])
+            return
+        # The files sync at once rather than one after another; `map` raises the
+        # first failure once every sync has returned.
+        with ThreadPoolExecutor(len(self.files)) as pool:
+            list(pool.map(sync, self.files, self.indices))
 
 
 _store: Store | None = None
@@ -403,6 +526,7 @@ def _ensure_store(ranks: int) -> Store:
             int(os.environ.get(EXPORT_BUFFER, 1 << max(30, ((4 << 30) // ranks).bit_length() - 1))),
             int(os.environ.get(EXPORT_STAGING, max(1 << 30, (2 << 30) // ranks))),
             int(os.environ.get(EXPORT_SHARDS, max(1, _WRITERS // ranks))),
+            float(os.environ.get(EXPORT_WB_THRESHOLD, 0.0)),
         )
     return _store
 
