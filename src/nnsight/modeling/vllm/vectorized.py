@@ -19,15 +19,26 @@ The calls a block may make, and how each runs once for the group:
 
 * On `Requests` alone, any call ``torch.vmap`` has a rule for.
 * On `Tokens`, a call that treats each row alone, run on the flat rows as it
-  is: one PyTorch tags ``pointwise``; a dtype or device conversion; a
-  reduction over dimensions other than the tokens'; ``x @ constant``;
-  ``softmax`` along another dimension; ``torch.cat`` along another dimension;
-  a view that keeps each row in place (``unsqueeze(-1)``).
+  is: one PyTorch tags ``pointwise``, and ``max``/``min`` of two tensors; a
+  dtype or device conversion; a reduction over dimensions other than the
+  tokens'; ``x @ constant``;
+  ``softmax``, ``topk``, ``sort``, ``argsort``, ``median``, ``normalize``
+  and ``cosine_similarity`` along another dimension; ``zeros_like`` and its
+  kin; ``torch.cat`` and ``torch.stack`` along another dimension; a
+  ``torch.einsum`` whose token letter leads every per-token operand and the
+  output; a view that keeps each row in place (``unsqueeze(-1)``,
+  ``flatten(1)``, ``unflatten(-1, (H, D))``).
+* ``x.reshape(x.shape[0], H, D)`` or ``x.view(-1, H, D)``: a first entry of
+  the request's own token count (``x.shape[0]``, marked as one until changed
+  in place) or ``-1`` keeps the token axis when the rest holds exactly one
+  row's elements.
 * ``x[0]``, ``x[-1]``, ``x[:1]``, ``x[-1:]`` on `Tokens`: the first or last
   token of each request, a `Requests`. Every request has one, so the result
   has the same shape for all. No other position is accepted.
-* ``sum``/``mean``/``amax``/``amin`` over the tokens: one segment reduction,
-  a `Requests`.
+* ``sum``/``mean``/``amax``/``amin``/``max``/``min``/``std``/``var``/``median``
+  over the tokens (dim 0, or every dim): one segment reduction, a
+  `Requests` (``max``/``min``/``median`` along dim 0 give values and
+  within-request indices).
 * A call of a module declared token-wise (see ``coalesce.tokenwise``).
 
 What the form leaves out, because it has no one answer for the group:
@@ -96,10 +107,35 @@ _OPERATORS = {
 }
 # Calls that change how each element is stored and nothing else.
 _CONVERSIONS = {"to", "type", "float", "double", "half", "bfloat16", "int", "long", "bool", "cpu", "cuda", "clone", "detach", "contiguous"}
-# Reductions over the token axis that have a segment form.
-_SEGMENT = {"sum", "mean", "amax", "amin"}
-# Calls over one dimension that treat each row alone when that dimension is not the tokens'.
-_ALONG = {"softmax", "log_softmax"}
+# Reductions over the token axis that have a segment form, with their positional
+# arguments after the input, and the keyword-only arguments each also takes.
+_SEGMENT = {
+    "sum": (("dim", "keepdim"), {"dtype"}),
+    "mean": (("dim", "keepdim"), {"dtype"}),
+    "amax": (("dim", "keepdim"), set()),
+    "amin": (("dim", "keepdim"), set()),
+    "max": (("dim", "keepdim"), set()),
+    "min": (("dim", "keepdim"), set()),
+    "median": (("dim", "keepdim"), set()),
+    "std": (("dim", "unbiased", "keepdim"), {"correction"}),
+    "var": (("dim", "unbiased", "keepdim"), {"correction"}),
+}
+# Calls over one dimension that treat each row alone when that dimension is not
+# the tokens': the dimension's keyword, its position, and its default.
+_ALONG = {
+    "softmax": ("dim", 1, None),
+    "log_softmax": ("dim", 1, None),
+    "median": ("dim", 1, None),
+    "topk": ("dim", 2, -1),
+    "sort": ("dim", 1, -1),
+    "argsort": ("dim", 1, -1),
+    "normalize": ("dim", 2, 1),
+    "cosine_similarity": ("dim", 2, 1),
+    "flatten": ("start_dim", 1, 0),
+    "unflatten": ("dim", 1, None),
+}
+# New tensors in the shape of their input, which each row has alone.
+_LIKE = {"zeros_like", "ones_like", "full_like", "empty_like"}
 
 
 @functools.cache  # one entry: the predicate is the same for every call
@@ -212,6 +248,10 @@ class Value:
         self._read: Callable[[], torch.Tensor] | None = None
         self._write: Callable[[torch.Tensor], None] | None = None
         self.origin: tuple | None = None  # ``(rows, index)`` of a selection, for `Tokens.__setitem__`
+        # Set on each request's number of tokens (``x.shape[0]``), which a reshape
+        # keeps as the token axis: the tensor's ``_version`` when made, so a count
+        # changed in place since (``n += 1``, or through a view of it) is not one.
+        self._counts_version: int | None = None
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(requests={self.batch.size})"
@@ -294,8 +334,12 @@ class Tokens(Value):
     @property
     def shape(self) -> tuple:
         """One request's shape. Its first entry, the request's number of tokens, is a value per request."""
-        lengths = torch.tensor([length for _, length in self.batch.spans], device=self.physical.device)
-        return (Requests(lengths, self.batch), *self.physical.shape[1:])
+        # A normal tensor even under the engine's inference mode: an inference tensor has no version counter.
+        with torch.inference_mode(False):
+            counts = torch.tensor([length for _, length in self.batch.spans], device=self.physical.device)
+        lengths = Requests(counts, self.batch)
+        lengths._counts_version = lengths.physical._version
+        return (lengths, *self.physical.shape[1:])
 
     def size(self, dim: int | None = None) -> Any:
         return self.shape if dim is None else self.shape[dim]
@@ -314,7 +358,8 @@ class Tokens(Value):
                 "A position among a request's tokens other than the first or the last (`x[0]`, `x[-1]`, `x[:1]`, `x[-1:]`): "
                 "requests have different numbers of tokens, so any other is a different number of rows, or none, for some"
             )
-        rows = self.batch.ends if last else self.batch.ends - torch.tensor([length - 1 for _, length in self.batch.spans], device=self.batch.ends.device)
+        ends = self.batch.ends.to(self.physical.device)
+        rows = ends if last else ends - torch.tensor([length - 1 for _, length in self.batch.spans], device=ends.device)
         return rows[:, None] if keep else rows
 
     def __getitem__(self, index: Any) -> Value:
@@ -394,7 +439,7 @@ def _rows(value: Any, rank: int, batch: Any) -> Any:
         own = value.physical.dim() - 1
         if own > rank or (own == rank and value.physical.shape[1] != 1):
             raise _refused(f"Combining a request's tokens with a per-request value of shape {tuple(value.shape)}, which has a token axis of its own")
-        rows = value.physical.index_select(0, batch.token_to_req)
+        rows = value.physical.index_select(0, batch.token_to_req.to(value.physical.device))
         if own == rank:
             return rows.squeeze(1)
         return rows.view(len(rows), *[1] * (rank - 1 - own), *rows.shape[1:])
@@ -428,7 +473,7 @@ def apply(func: Callable, args: tuple, kwargs: dict) -> Any:
     """``func(*args, **kwargs)`` once, for every request, by the rule for that call (see the module docstring)."""
     name = getattr(func, "__name__", "")
     name = _OPERATORS.get(name, name)
-    if "out" in kwargs:  # a tensor of the block's own that would hold every request's result
+    if kwargs.get("out") is not None:  # a tensor of the block's own that would hold every request's result
         raise _refused(f"`{name}` with out=")
     found = _values((args, kwargs))
     batch = found[0].batch
@@ -438,32 +483,45 @@ def apply(func: Callable, args: tuple, kwargs: dict) -> Any:
     rank = args[0].physical.dim() if alone else None
     # A name with a reducing overload too (``max``) is taken as the reduction.
     pointwise = name in _tagged(torch.Tag.pointwise) and name not in _tagged(torch.Tag.reduction)
+    # ``max``/``min`` of two tensors is elementwise (``torch.maximum``).
+    pointwise = pointwise or (name in ("max", "min") and ((len(args) > 1 and isinstance(args[1], (Value, torch.Tensor))) or "other" in kwargs))
     if (
         pointwise
         or name in _CONVERSIONS
+        or (name in _LIKE and alone)
         # A product with a vector or matrix constant on the right contracts each row's last dimension.
         or (name in ("matmul", "linear") and alone and rank > 1 and len(args) > 1 and isinstance(args[1], torch.Tensor) and args[1].dim() <= 2)
-        # Normalizing along a dimension other than the tokens' treats each row alone.
-        or (name in _ALONG and alone and kwargs.get("dim", args[1] if len(args) > 1 else None) not in (None, 0, -rank))
+        or (name in _ALONG and _along(name, args, kwargs, found))
         # A reduction that gives one entry for each row did not reduce over the rows.
         or (name in _tagged(torch.Tag.reduction) and alone and _keeps_tokens(func, args, kwargs))
     ):
-        return _flat(func, name, args, kwargs, batch, check=pointwise)
-    if name in _tagged(torch.Tag.reduction) and alone:
-        reduced = _segment(name, args, kwargs, batch)
+        return _flat(func, name, args, kwargs, batch, check=pointwise or name in _ALONG)
+    if name in _SEGMENT and alone:
+        reduced = _segment(func, name, args, kwargs, batch)
         if reduced is not None:
             return reduced
+    if name == "einsum" and args:
+        product = _einsum(args, batch)
+        if product is not None:
+            return product
+    if name in ("reshape", "view") and len(args) > 1 and isinstance(args[0], Tokens) and not kwargs:
+        shape = _token_shape(args[1] if len(args) == 2 and isinstance(args[1], (tuple, list)) else args[1:], args[0].physical, found, batch)
+        if shape is not None:
+            return Tokens(func(args[0].physical, shape), batch)
     if (
-        name in ("cat", "concat", "concatenate")
+        name in ("cat", "concat", "concatenate", "stack")
         and args
         and isinstance(args[0], (list, tuple))
+        and args[0]
         and all(isinstance(value, Tokens) for value in args[0])
         and len(found) == len(args[0])
     ):
         dim = kwargs.get("dim", args[1] if len(args) > 1 else 0)
         ranks = {value.physical.dim() for value in found}
-        if len(ranks) == 1 and dim not in (0, -ranks.pop()):  # side by side along another dimension
-            return Tokens(torch.cat([value.physical for value in args[0]], dim=dim), batch)
+        # Side by side along another dimension; a stack's result has one more
+        # dimension, so its dims are counted against that.
+        if len(ranks) == 1 and _off_tokens(dim, ranks.pop() + (name == "stack")):
+            return Tokens(func([value.physical for value in args[0]], dim=dim), batch)
     if alone and not _inplace(name) and _keeps_tokens(func, args, kwargs):
         # Maybe a view of the rows that leaves the token axis alone
         # (``unsqueeze(-1)``). Whether it is one is read off the result.
@@ -472,6 +530,95 @@ def apply(func: Callable, args: tuple, kwargs: dict) -> Any:
         if _row_view(out, rows):
             return Tokens(out, batch)
     raise _refused(f"`{name}` on a request's tokens with these arguments")
+
+
+def _off_tokens(dim: Any, rank: int) -> bool:
+    """Whether ``dim`` is an int that does not name the token axis (dim 0) of a ``rank``-dimensional value.
+
+    An int out of range names no axis: the call then raises PyTorch's own
+    `IndexError`, the same as on one request's rows, which have the same rank.
+    """
+    return type(dim) is int and not (-rank <= dim < rank and dim % rank == 0)
+
+
+def _along(name: str, args: tuple, kwargs: dict, found: list) -> bool:
+    """Whether a call of `_ALONG` works along a dimension other than the tokens', with Python values for its other arguments.
+
+    ``cosine_similarity`` takes two operands, each a `Value` or a constant;
+    `_flat` lines them up (`_rows`), so the rank both broadcast to is the
+    largest `Tokens` rank.
+    """
+    keyword, position, default = _ALONG[name]
+    operands = 2 if name == "cosine_similarity" else 1
+    if len(found) != sum(isinstance(value, Value) for value in args[:operands]) or not _plain(args[operands:]) or not _plain(list(kwargs.values())):
+        return False
+    rank = max(value.physical.dim() for value in found if isinstance(value, Tokens))
+    return _off_tokens(kwargs.get(keyword, args[position] if len(args) > position else default), rank)
+
+
+def _token_shape(shape: Any, rows: torch.Tensor, found: list, batch: Any) -> tuple | None:
+    """The flat rows' shape for a reshape or view of one request's tokens to ``shape``, or ``None`` when it does not keep each token a row.
+
+    ``shape`` keeps the token axis when its first entry is the request's own
+    number of tokens (``x.shape[0]``) or ``-1``, and the rest hold each row's
+    elements exactly. A ``-1`` first with another ``-1``, or with a rest that
+    holds more or fewer elements than a row, would fold tokens into rows or
+    rows into tokens (``x.reshape(-1, 2 * D)``), so it is not one. A count
+    is this step's, unchanged since `Tokens.shape` made it.
+    """
+    first, rest = shape[0] if shape else None, tuple(shape[1:])
+    counted = (
+        isinstance(first, Requests)
+        and first._counts_version is not None
+        and first.batch is batch
+        and first.physical._version == first._counts_version
+    )
+    if not (counted or (type(first) is int and first == -1)) or len(found) != 1 + counted:
+        return None
+    if not all(type(size) is int and size >= -1 for size in rest) or rest.count(-1) > counted:
+        return None
+    row, known = math.prod(rows.shape[1:]), math.prod(size for size in rest if size != -1)
+    # A row of no elements leaves a ``-1`` with any value, which PyTorch refuses
+    # for one request and would take for the flat rows.
+    if row == 0 or not (known > 0 and row % known == 0 if -1 in rest else row == known):
+        return None
+    return (len(rows), *rest)
+
+
+def _einsum(args: tuple, batch: Any) -> Tokens | None:
+    """``torch.einsum`` of a request's tokens as one call on the flat rows, or ``None`` when it is not one row's alone.
+
+    It is when one letter is first in every `Tokens` operand's subscripts and
+    in the output's, once each, and no other operand has it: every output row
+    is then computed from the same row of each `Tokens`. A `Requests` operand
+    is repeated to each request's rows and takes the letter in front. An
+    output without ``->`` is PyTorch's: the letters that appear once, sorted.
+    """
+    equation, operands = args[0], args[1:]
+    if not isinstance(equation, str) or "." in equation:
+        return None
+    inputs, arrow, output = "".join(equation.split()).partition("->")
+    inputs = inputs.split(",")
+    if not arrow:
+        output = "".join(sorted(letter for letter in set("".join(inputs)) if "".join(inputs).count(letter) == 1))
+    letters = {subscripts[:1] for subscripts, operand in zip(inputs, operands) if isinstance(operand, Tokens)}
+    if len(inputs) != len(operands) or len(letters) != 1:
+        return None
+    token = letters.pop()
+    if not token or output[:1] != token or output.count(token) != 1:
+        return None
+    lowered = []
+    for index, (subscripts, operand) in enumerate(zip(inputs, operands)):
+        if isinstance(operand, Tokens) and subscripts.count(token) == 1 and len(subscripts) == operand.physical.dim():
+            lowered.append(operand.physical)
+        elif isinstance(operand, Requests) and token not in subscripts and len(subscripts) == operand.ndim:
+            inputs[index] = token + subscripts
+            lowered.append(operand.physical.index_select(0, batch.token_to_req.to(operand.physical.device)))
+        elif isinstance(operand, torch.Tensor) and token not in subscripts:
+            lowered.append(operand)
+        else:
+            return None
+    return Tokens(torch.einsum(f"{','.join(inputs)}->{output}", *lowered), batch)
 
 
 def _row_view(out: Any, rows: torch.Tensor) -> bool:
@@ -612,34 +759,116 @@ def _keeps_tokens(func: Callable, args: tuple, kwargs: dict) -> bool:
     return _KEEPS[key]
 
 
-def _segment(name: str, args: tuple, kwargs: dict, batch: Any) -> Requests | None:
-    """``sum``/``mean``/``amax``/``amin`` over each request's tokens as one reduction, or ``None`` when this call is not one."""
+def _segment(func: Callable, name: str, args: tuple, kwargs: dict, batch: Any) -> Any:
+    """A reduction of `_SEGMENT` over each request's tokens (dim 0, or all dims) as one reduction, or ``None`` when this call is not one.
+
+    ``sum``, ``mean``, ``var`` and ``std`` accumulate each request's rows with
+    ``index_add_``; ``var`` subtracts the request's mean before squaring, so
+    it does not lose the digits a large mean shares with every row.
+    ``amax``/``amin`` and ``max``/``min`` take ``index_reduce_``, which keeps
+    a NaN as PyTorch's do; ``max``/``min`` along dim 0 then take each
+    request's first position holding that value (or a NaN), PyTorch's
+    choice. ``median`` runs on each request's rows in turn, as it would
+    alone: its choice among ties is PyTorch's own.
+    """
     rows = args[0].physical
-    dim = kwargs.get("dim", args[1] if len(args) > 1 else None)
-    if name not in _SEGMENT or len(args) > 2 or set(kwargs) - {"dim"} or dim not in (None, 0, -rows.dim()):
+    positional, keywords = _SEGMENT[name]
+    given = dict(zip(positional, args[1:]))
+    if len(args) - 1 > len(positional) or set(given) & set(kwargs) or set(kwargs) - set(positional) - keywords:
         return None
-    lengths = torch.tensor([length for _, length in batch.spans], device=rows.device)
-    # A half-precision reduction is accumulated in float32 and rounded once.
+    given.update(kwargs)
+    if torch.complex32 in (rows.dtype, given.get("dtype")):  # no float32 form keeps its imaginary part
+        return None
+    dim, keepdim = given.get("dim"), given.get("keepdim", False)
+    if not (dim is None or (type(dim) is int and dim in (0, -rows.dim()))) or type(keepdim) is not bool:
+        return None
+    lengths = [length for _, length in batch.spans]
+    if name == "median":
+        parts = [func(part, *args[1:], **kwargs) for part in rows.split(lengths)]
+        if isinstance(parts[0], torch.Tensor):
+            return Requests(torch.stack(parts), batch)
+        return type(parts[0])(Requests(torch.stack(field), batch) for field in zip(*parts))
+    # PyTorch takes these ``keepdim`` only with a dim, and ``max``/``min`` an int dim only.
+    if name in ("sum", "mean", "max", "min") and "keepdim" in given and "dim" not in given:
+        return None
+    if name in ("max", "min") and (("dim" in given and dim is None) or rows.dtype is torch.bool):
+        return None
+    if name in ("max", "min", "amax", "amin"):
+        if rows.is_complex():  # PyTorch has no order on complex numbers
+            return None
+        if dim is None and rows.numel() == 0:
+            func(rows, *args[1:], **kwargs)  # raises PyTorch's own error: no element to take
+            return None
+    if name in ("std", "var"):
+        if "unbiased" in given and ("correction" in given or type(given["unbiased"]) is not bool):
+            return None
+        correction = given.get("correction")
+        correction = (1 if given.get("unbiased", True) else 0) if correction is None else correction
+        # A bool counts as 0 or 1. A NaN or infinite correction is refused
+        # (PyTorch gives inf for a NaN one).
+        if type(correction) not in (bool, int, float) or not math.isfinite(correction):
+            return None
+        correction = float(correction)
+    if given.get("dtype") is not None:
+        rows = rows.to(given["dtype"])
     dtype = rows.dtype
+    if not (dtype.is_floating_point or dtype.is_complex):
+        if name in ("mean", "std", "var"):
+            func(args[0].physical[:0], *args[1:], **kwargs)  # raises PyTorch's own error for integers or booleans
+            return None
+        if name == "sum" and given.get("dtype") is None:  # a sum of integers or booleans is an int64, as PyTorch's is
+            rows, dtype = rows.long(), torch.int64
+    if name in ("std", "var"):
+        dtype = rows.real.dtype
+    # A half-precision reduction is accumulated in float32 and rounded once.
     if dtype in (torch.float16, torch.bfloat16):
         rows = rows.float()
-    elif not (dtype.is_floating_point or dtype.is_complex):
-        if name == "mean":
-            rows[:0].mean()  # raises PyTorch's own error for a mean of integers or booleans
-        if name == "sum":  # a sum of integers or booleans is an int64, as PyTorch's is
-            rows, dtype = rows.long(), torch.int64
+    each = rows[:1].numel() if dim is None else 1  # elements of one row a request's statistic is over
+    counts = torch.tensor(lengths, device=rows.device) * each
+    owner = batch.token_to_req.to(rows.device)
     if dim is None:  # over all of a request's elements: each row's own first, then the rows
         rows = rows.reshape(len(rows), -1)
-        rows = getattr(rows, "sum" if name == "mean" else name)(1)
-        lengths = lengths * math.prod(args[0].physical.shape[1:])
-    out = rows.new_zeros((batch.size, *rows.shape[1:]))
-    if name in ("sum", "mean"):
-        out.index_add_(0, batch.token_to_req, rows)
-        if name == "mean":
-            out = out / _over(lengths, out)
+    indices = None
+    if name in ("sum", "mean", "std", "var"):
+        out = _segment_sum(rows.sum(1) if dim is None else rows, owner, batch.size)
+        if name != "sum":
+            out = out / _over(counts, out)
+        if name in ("std", "var"):
+            centered = rows - (out[owner, None] if dim is None else out[owner])
+            squares = centered.abs().square()
+            out = _segment_sum(squares.sum(1) if dim is None else squares, owner, batch.size)
+            # Fewer elements than ``correction`` divide by zero: NaN or inf, as PyTorch gives.
+            # The divisor in the statistic's own precision: a fractional correction keeps its float64 digits.
+            out = out / _over((counts.to(out.dtype) - correction).clamp(min=0), out)
+            if name == "std":
+                out = out.sqrt()
     else:
-        out.index_reduce_(0, batch.token_to_req, rows, name, include_self=False)
-    return Requests(out.to(dtype), batch)
+        reduce = name if name in ("amax", "amin") else f"a{name}"
+        if rows.dtype is torch.bool:  # ``index_reduce_`` has no bool form; the result is cast back below
+            rows = rows.to(torch.uint8)
+        if dim is None:
+            rows = getattr(rows, reduce)(1)
+        out = rows.new_zeros((batch.size, *rows.shape[1:])).index_reduce_(0, owner, rows, reduce, include_self=False)
+        if name in ("max", "min") and dim is not None:
+            held = out[owner]
+            hit = (rows == held) | (rows.isnan() & held.isnan())
+            starts = torch.tensor([start for start, _ in batch.spans], device=rows.device)
+            position = torch.arange(len(rows), device=rows.device) - starts[owner]
+            indices = torch.zeros_like(out, dtype=torch.int64)
+            indices.index_reduce_(0, owner, torch.where(hit, _over(position, rows), len(rows)), "amin", include_self=False)
+    out = out.to(dtype)
+    if keepdim:
+        shape = (batch.size, *[1] * args[0].physical.dim()) if dim is None else (batch.size, 1, *out.shape[1:])
+        out = out.reshape(shape)
+        indices = None if indices is None else indices.reshape(shape)
+    if indices is not None:
+        return getattr(torch.return_types, name)((Requests(out, batch), Requests(indices, batch)))
+    return Requests(out, batch)
+
+
+def _segment_sum(rows: torch.Tensor, owner: torch.Tensor, size: int) -> torch.Tensor:
+    """Each request's sum of its rows: ``[size, *rows.shape[1:]]``."""
+    return rows.new_zeros((size, *rows.shape[1:])).index_add_(0, owner, rows)
 
 
 def split(value: Any, batch: Any) -> list:
