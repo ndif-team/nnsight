@@ -1065,13 +1065,14 @@ class Envoy:
         if (
             not hook
             and self.interleaver.interleaving
-            and self.interleaver.coalescer is not None
             and (running := Mediator.running()) is not None
             and running.interleaver is self.interleaver
+            and (self.interleaver.coalescer is not None or running.intercepts_calls)
         ):
-            # A worker's call, on a run whose workers share a forward: hand it
-            # to the interleaver, which runs it once for every worker making the
-            # same call (see intervention/coalesce.py).
+            # A worker's call, on a run whose workers share a forward or by a
+            # worker that converts its call's values: hand it to the
+            # interleaver, which runs it once for every worker making the same
+            # call (see intervention/coalesce.py).
             return Mediator.call(self, args, kwargs)
         return self._run(*args, hook=hook, **kwargs)
 

@@ -211,7 +211,9 @@ long, each request's call is made alone, and a request whose own call fails gets
   are written as one (`Store.put_batch`), and each request gets the record of its own
   tensor. Under pipeline parallelism each export is written on its own.
 - `NNSIGHT_VLLM_COALESCE=0` in the environment before `VLLM(...)` runs every call, and
-  writes every export, for its request alone.
+  writes every export, for its request alone. A vectorized edit
+  ([editing](vllm-editing.md#vectorized-edits-a-single-request-block-run-once-per-step))
+  may still call a module attached with `rows="token"` then.
 
 ### `.skip()` needs the whole step
 

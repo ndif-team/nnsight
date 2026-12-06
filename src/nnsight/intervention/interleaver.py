@@ -203,7 +203,13 @@ class Mediator:
             (see [`occurrence`][nnsight.intervention.interleaver.Mediator.occurrence]).
         caches: The caches this worker's ``tracer.cache()`` created. They observe
             every location the run reaches, after interventions have had it.
+        intercepts_calls: Whether this worker's module calls park on
+            [`Event.CALL`][nnsight.intervention.interleaver.Event.CALL] even with
+            no coalescer, for a worker that converts a call's values before
+            the module runs (a vectorized edit's).
     """
+
+    intercepts_calls: bool = False
 
     def __init__(
         self,
@@ -776,8 +782,12 @@ class Interleaver:
         self.defer_exceptions = False
         # What runs the module calls workers park on (see intervention/coalesce.py),
         # or None, in which case a worker runs its own module calls where it
-        # makes them. Set by a runtime whose workers share a forward.
+        # makes them. Set by a runtime whose workers share a forward. A worker
+        # with `intercepts_calls` parks on its calls either way.
         self.coalescer: Optional["Coalescer"] = None
+        # Whether any of `mediators` has `intercepts_calls`, so `settle` on a
+        # run with no coalescer costs one attribute test.
+        self._intercepts_calls = False
 
     def reindex(self) -> None:
         """Rebuild the parked set, cache routes and `busy` from `mediators`.
@@ -788,6 +798,7 @@ class Interleaver:
         """
         self.observers = {}
         self.busy = bool(self.mediators)
+        self._intercepts_calls = any(mediator.intercepts_calls for mediator in self.mediators)
         self._reindex_parked()
 
         for mediator in self.mediators:
@@ -837,6 +848,7 @@ class Interleaver:
                     continue
                 mediator.start(self)
             # A block can call a module before its first read.
+            self._intercepts_calls = any(mediator.intercepts_calls for mediator in self.mediators)
             stopped = self.settle(self.mediators)
             if stopped is not None:
                 raise stopped
@@ -1117,10 +1129,15 @@ class Interleaver:
         visit, `__enter__` for workers that call a module before their first
         read, and a driver that starts or resumes workers itself. Returns an
         early stop a worker raised, for the caller to raise when it is done.
-        Does nothing on a run with no coalescer, where no worker parks on a call.
+        Does nothing on a run with no coalescer and no worker that
+        `intercepts_calls`, where no worker parks on a call.
         """
         stopped = None
-        if self.coalescer is None:
+        if self.coalescer is None and not (
+            self._intercepts_calls
+            if mediators is self.mediators
+            else any(mediator.intercepts_calls for mediator in mediators)
+        ):
             return stopped
         while calls := [
             (mediator, pending.value)
@@ -1140,7 +1157,7 @@ class Interleaver:
         early stop a caller raised.
         """
         stopped = None
-        outcomes = self.coalescer.run(calls)
+        outcomes = self._run_calls(calls)
         # No caller is parked on its call from here on: a module that one
         # resumed worker runs can visit a location another is yet to be
         # resumed at, and must not find that worker's finished call there.
@@ -1155,6 +1172,20 @@ class Interleaver:
             except Exception as exception:
                 stopped = self._failed(mediator, exception) or stopped
         return stopped
+
+    def _run_calls(self, calls: list) -> list:
+        """Run ``calls``, each ``(mediator, Call)``, through the coalescer, or one by one when there is none."""
+        if self.coalescer is not None:
+            return self.coalescer.run(calls)
+        from .coalesce import Outcome  # coalesce imports this module
+
+        outcomes = []
+        for mediator, call in calls:
+            try:
+                outcomes.append((mediator, Outcome(call.envoy._run(*call.args, **call.kwargs))))
+            except Exception as error:
+                outcomes.append((mediator, Outcome(error=error)))
+        return outcomes
 
     def check_dangling_mediators(self) -> None:
         """Surface any worker still parked after the run.

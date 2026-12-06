@@ -107,6 +107,8 @@ class VLLMInterleaver(Interleaver):
         self._after = frozenset(f"{path}.output" for path in paths)
         #: Frames of modules marked as running by a replayed step.
         self._running: list = []
+        #: Modules attached with ``rows="token"``: a vectorized edit may call them with no coalescer installed.
+        self.tokenwise: set[torch.nn.Module] = set()
 
     def instrument(self, envoy: Any) -> None:
         """Route the module through this interleaver, and open its forward if a tap reaches inside.

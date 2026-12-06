@@ -158,9 +158,12 @@ worker's tree and registers it.
 Whoever switches into workers calls `settle` afterwards: `Interleaver.handle`
 after serving a visit, `__enter__` after starting workers, and the vLLM runner
 after it starts or resumes workers itself. With no coalescer `settle` returns at
-once. Workers parked on calls take turns, so a runtime whose workers share one
-scope and depend on running in the order they were written must not set a
-coalescer.
+once, unless a worker sets `Mediator.intercepts_calls` (a vLLM vectorized edit's
+worker, which converts its call's values before the module runs); those calls
+then run one by one. The check reads a flag `reindex` keeps, so it costs one
+attribute test per visit. Workers parked on calls take turns, so a runtime
+whose workers share one scope and depend on running in the order they were
+written must not set a coalescer.
 
 ## The Interleaver class
 

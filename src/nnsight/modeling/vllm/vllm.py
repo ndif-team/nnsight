@@ -751,6 +751,7 @@ class VLLM(Remotable):
         api_key: str | None = None,
         backend: Any = None,
         batched: bool = False,
+        vectorized: bool = False,
     ) -> Any:
         """Install a block on the engine, to run for every request it handles.
 
@@ -807,6 +808,17 @@ class VLLM(Remotable):
                 per step, so it follows generation without ``tracer.iter``.
                 A request that also runs a trace or another edit gets a worker
                 of its own for it. See [`nnsight.modeling.vllm.batched`][nnsight.modeling.vllm.batched].
+            vectorized: Run a block written for one request, in a fixed form,
+                once per engine step for every request running it. The block
+                reads and writes as an ordinary edit does; a choice per request
+                is written ``torch.where(condition, a, b)``, and it keeps no
+                Python state from one step to the next. Installing it runs it
+                alone on three short prompts, and a block outside the form is
+                taken off the engine and the ``with`` exit raises a
+                ``RuntimeError`` naming `NotVectorizable`; without this option it runs
+                once per request and takes any Python. Without
+                ``tracer.all()`` it runs a request's first step only. See
+                [`nnsight.modeling.vllm.vectorized`][nnsight.modeling.vllm.vectorized].
 
         Returns:
             ``(tracer, edit)`` — the tracer, whose ``iter``/``all`` is what lets
@@ -849,10 +861,21 @@ class VLLM(Remotable):
             )
         if name is not None and not isinstance(name, str):
             raise TypeError(f"edit name must be a string, got {type(name).__name__}")
-        if batched and serve is not None:
-            raise NotImplementedError("batched=True installs through this process's engine; serve= does not carry it yet")
+        if (batched or vectorized) and serve is not None:
+            raise NotImplementedError(
+                "batched=True and vectorized=True install through this process's engine; serve= does not carry them yet"
+            )
+        if batched and vectorized:
+            raise ValueError("an edit is batched (written over the group) or vectorized (written for one request), not both")
         return RegisteringTracer(
-            self, backend=backend, serve=serve, api_key=api_key, name=name, cache=cache, batched=batched
+            self,
+            backend=backend,
+            serve=serve,
+            api_key=api_key,
+            name=name,
+            cache=cache,
+            batched=batched,
+            vectorized=vectorized,
         )
 
     @staticmethod

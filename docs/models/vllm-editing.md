@@ -3,7 +3,7 @@ title: Editing a vLLM engine
 one_liner: model.edit() installs a block on the engine itself, so it runs for every request the engine serves — including requests from clients that never heard of nnsight.
 tags: [models, vllm, editing, serving]
 related: [docs/models/vllm.md, docs/models/vllm-serving.md, docs/models/index.md]
-sources: [src/nnsight/modeling/vllm/vllm.py, src/nnsight/modeling/vllm/registration.py, src/nnsight/modeling/vllm/batched.py, src/nnsight/modeling/vllm/collect.py, tests/vllm/]
+sources: [src/nnsight/modeling/vllm/vllm.py, src/nnsight/modeling/vllm/registration.py, src/nnsight/modeling/vllm/batched.py, src/nnsight/modeling/vllm/vectorized.py, src/nnsight/modeling/vllm/collect.py, tests/vllm/]
 ---
 
 # Editing the engine
@@ -140,6 +140,52 @@ outputs[0].saves["last"]                             # 5 rows for prompt 0
   worker of its own, over its own tokens, before its other workers.
 - An error in the block is the error of every request in that step's group, and of no other.
 - `serve=` does not carry `batched=True` yet (`NotImplementedError`).
+
+## Vectorized edits: a single-request block, run once per step
+
+`model.edit(vectorized=True)` takes a block written for one request, as an
+ordinary edit is, and runs it once per engine step for every request running it,
+whatever step of its own generation each request is at. Saves come back per
+request as from an ordinary edit, so there is no `tracer.batch`.
+
+```python
+with model.edit(vectorized=True) as (tracer, edit):
+    seen = nnsight.save([])
+    for step in tracer.all():
+        hidden = model.model.layers[8].output[0]
+        score = hidden[-1:] @ probe                  # this request's last token
+        hidden[-1:] += torch.where(score.unsqueeze(-1) > 0, v, 0 * v)
+        seen.append(score)
+```
+
+The block must be straight-line code over the request's values. In the block:
+
+- A value of a request's tokens takes calls that treat each token alone
+  (pointwise ops, dtype conversions, reductions and `softmax` along a non-token
+  dim, `x @ constant`, `torch.cat` along a non-token dim), `x[0]`, `x[-1]`,
+  `x[:1]`, `x[-1:]`, `sum`/`mean`/`amax`/`amin` over the tokens, and calls of
+  token-wise modules (linear layers, norms, embeddings, a module attached with
+  `rows="token"`).
+- A choice per request is `torch.where(condition, a, b)`, not `if`; `float(x)`,
+  `.item()` branches, `len(x)` and other token positions are refused.
+- Nothing carries from one step to the next except a list saved above the
+  loop, which each request collects; a value saved inside the loop, a list
+  included, is the last step's. A name the loop body reads before binding it
+  (a counter, a running total) is refused. `step` is a per-request value
+  usable in arithmetic.
+- `tracer.all()` is the only step loop; without it the block runs a request's
+  first step only. Other `tracer` members (`cache`, `batch`, `stop`, ...) are refused.
+- `Envoy.export` writes once for the group and gives each request its record;
+  under pipeline parallelism it takes one per-token tensor.
+
+Leaving the form raises `NotVectorizable`. When installing, the `with` exit runs
+the block alone (no other installed edit runs) on three short prompts of
+different lengths, two tokens each. A refused block
+is taken off the engine and its refusal re-raised there as a `RuntimeError`
+naming `NotVectorizable`. The same block without `vectorized=True` runs once per
+request and accepts any Python. `batched=True` together with `vectorized=True`
+raises `ValueError`, and `serve=` does not carry `vectorized=True` yet
+(`NotImplementedError`).
 
 ## On an async engine
 
