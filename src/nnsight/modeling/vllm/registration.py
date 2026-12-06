@@ -71,6 +71,7 @@ from collections.abc import Mapping
 from types import CodeType
 from typing import TYPE_CHECKING, Any
 
+from ...intervention.errors import raise_deferred
 from ...intervention.interleaver import Mediator
 from ...intervention.serialization import dumps
 from ...tracing.backend import Backend
@@ -80,6 +81,9 @@ from .tracer import VLLMTracer
 if TYPE_CHECKING:
     from .vllm import VLLM
 
+#: Prompts `Registration.check` runs a vectorized edit on: unequal lengths, so one step holds requests of different sizes.
+_CHECK_PROMPTS = ["a", "a b c d", "a b c d e f g"]
+
 
 def bind_edits(prompt: Any, params: Any, installed: list["Registration"]) -> tuple[Any, Any]:
     """Fix which installed edits a request runs, and salt its prefix-cache hashes by them.
@@ -88,7 +92,9 @@ def bind_edits(prompt: Any, params: Any, installed: list["Registration"]) -> tup
 
     * ``params.extra_args["nnsight_registrations"]`` lists the ids of the edits
       the request runs, resolved here from ``installed`` and the names the
-      request asked for (``extra_args["nnsight_edits"]``). The worker runs
+      request asked for (``extra_args["nnsight_edits"]``), or kept from the
+      request's own list of ids when it brings one (`Registration.check`, which
+      runs one edit alone), less any no longer installed. The worker runs
       exactly those, so an edit installed or cleared between submission and
       scheduling cannot make the request run a set its salt does not name.
     * With at least one edit, ``prompt["cache_salt"]`` is a hash of those ids and
@@ -106,9 +112,10 @@ def bind_edits(prompt: Any, params: Any, installed: list["Registration"]) -> tup
         return prompt, params
     extra_args = params.extra_args or {}
     wanted = extra_args.get("nnsight_edits")
+    chosen = extra_args.get("nnsight_registrations")
     active = [
         edit for edit in installed
-        if edit.name is None or wanted is None or edit.name in wanted
+        if (edit.id in chosen if chosen is not None else edit.name is None or wanted is None or edit.name in wanted)
     ]
     # A copy: the caller may submit the same params again under other edits.
     params = copy.copy(params)
@@ -238,23 +245,67 @@ class Registration:
             with other requests running the same edits (see `bind_edits`).
         batched: Whether the engine runs it once per step over its requests
             rather than once per request (see ``batched``).
+        vectorized: Whether it is a block written for one request that the
+            engine runs once per step over its requests (see ``vectorized``).
     """
 
-    def __init__(self, model: "VLLM", id: str, name: str | None = None, cache: bool = True, batched: bool = False) -> None:
+    def __init__(
+        self,
+        model: "VLLM",
+        id: str,
+        name: str | None = None,
+        cache: bool = True,
+        batched: bool = False,
+        vectorized: bool = False,
+    ) -> None:
         self.model = model
         self.id = id
         self.name = name
         self.cache = cache
         self.batched = batched
+        self.vectorized = vectorized
         self.cleared = False
 
     def install(self, payload: bytes) -> None:
         """Put the block on the engine. The seam a serve client replaces."""
-        rpc(self.model, "nnsight_register", self.id, payload, self.name, self.batched)
+        rpc(self.model, "nnsight_register", self.id, payload, self.name, self.batched, self.vectorized)
 
     async def ainstall(self, payload: bytes) -> None:
         """`install`, awaited."""
-        await arpc(self.model, "nnsight_register", self.id, payload, self.name, self.batched)
+        await arpc(self.model, "nnsight_register", self.id, payload, self.name, self.batched, self.vectorized)
+
+    def check(self) -> None:
+        """Run a vectorized edit on the engine once, before any request of the user's does.
+
+        Three prompts of different lengths, two tokens each (``ignore_eos``,
+        so an end-of-sequence token cannot skip the decode step): a prefill and
+        a decode step with requests of unequal length in one worker. They run
+        this edit alone, so the other installed edits neither run on them nor
+        fail this one. A block in the fixed form is straight-line code, so this
+        run makes every call any later run makes; a block outside the form is
+        refused here, the edit is taken off the engine again, and the refusal
+        is raised where the edit was written.
+        """
+        try:
+            for output in self.model.generate(_CHECK_PROMPTS, **self._check_params()):
+                # Set by the engine only on a request whose blocks left a save or an error.
+                raise_deferred(getattr(output, "nnsight_error", None))
+        except Exception:
+            self.clear()
+            raise
+
+    async def acheck(self) -> None:
+        """`check`, awaited."""
+        try:
+            for output in await self.model.generate(_CHECK_PROMPTS, **self._check_params()):
+                raise_deferred(getattr(output, "nnsight_error", None))  # set only on a request that left something, as in `check`
+        except Exception:
+            await self.aclear()
+            raise
+
+    def _check_params(self) -> dict:
+        """The sampling settings of `check`'s requests; the ids they carry are the edits they run (see `bind_edits`)."""
+        return dict(max_tokens=2, temperature=0.0, ignore_eos=True, extra_args={"nnsight_registrations": [self.id]})
 
     def uninstall(self) -> None:
         """Take the block off the engine. The other half of the seam."""
@@ -392,10 +443,12 @@ class RegisteringTracer(VLLMTracer):
         name: str | None = None,
         cache: bool = True,
         batched: bool = False,
+        vectorized: bool = False,
     ) -> None:
         super().__init__(model, "__call__", backend=backend)
         # One worker per step over the requests, not one per request. See `VLLM.edit`.
         self._batched = batched
+        self._vectorized = vectorized
         self._model = model
         # Where the block goes: this process's engine, or an nnsight-serve one.
         self._serve = serve
@@ -419,7 +472,9 @@ class RegisteringTracer(VLLMTracer):
             return ServeRegistration(
                 self._model, id, self._serve, api_key=self._api_key, name=self._name
             )
-        return Registration(self._model, id, name=self._name, cache=self._cache, batched=self._batched)
+        return Registration(
+            self._model, id, name=self._name, cache=self._cache, batched=self._batched, vectorized=self._vectorized
+        )
 
     def __enter__(self) -> tuple["RegisteringTracer", Registration]:
         """Enter the block, binding the tracer and the handle that ends it.
@@ -464,6 +519,8 @@ class RegisteringTracer(VLLMTracer):
             self.registration.install(self._payload)
             self._payload = None
             self._model._installed_edits.append(self.registration)
+            if self._vectorized:
+                self.registration.check()
         return handled
 
     async def __aexit__(self, *exception: Any) -> bool:
@@ -478,6 +535,8 @@ class RegisteringTracer(VLLMTracer):
             await self.registration.ainstall(self._payload)
             self._payload = None
             self._model._installed_edits.append(self.registration)
+            if self._vectorized:
+                await self.registration.acheck()
         return handled
 
     def execute(self, code: CodeType) -> None:

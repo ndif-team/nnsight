@@ -27,6 +27,7 @@ from torch.utils._pytree import tree_map
 from ...intervention.interleaver import EarlyStopException, Event, Mediator
 from .interleaver import VLLMInterleaver
 from .pp_transport import ERROR, VALUE, Link, RemoteError
+from .vectorized import Handles, Tokens, VectorMediator, _refused
 
 ROUND = "round"  # the last stage has run this step for the request; its values for it are in this payload
 
@@ -140,15 +141,28 @@ class PPInterleaver(VLLMInterleaver):
                 f"{envoy.path!r} is not held by one stage alone, so no one stage can export it; "
                 "read its .output, or export the modules inside it"
             )
-        worker = self.workers[Mediator.current("export")]
+        mediator = Mediator.current("export")
+        vectorized = isinstance(mediator, VectorMediator)
+        worker = self.workers[mediator]
         key = [stage, worker.req, worker.ordinal, worker.exports]
         worker.exports += 1
         if stage == self.local_rank:
             worker.exporting = provider
             value = envoy.output
+            value = value if select is None else select(value)
+            if vectorized and not isinstance(value, Tokens):
+                # Only the owner has the value, so the other stages give each
+                # request its rows of the write from the step's token spans.
+                raise _refused(
+                    "Under pipeline parallelism, exporting anything but one per-token tensor "
+                    "(pass select= to pick it; a per-request value has no rows the other stages know)"
+                )
             # Written on its own: only the owning stage has the value, so the
             # stages' workers would not park on a shared write alike.
-            export_value(value if select is None else select(value), export=write, key=key)
+            export_value(value, export=write, key=key)
+        if vectorized:
+            spans = mediator.batch.spans
+            return Handles({"key": key}, [start for start, _ in spans], [length for _, length in spans], mediator.batch)
         return {"key": key}
 
     def _sends(self, provider: str) -> bool:
@@ -395,14 +409,14 @@ class PPInterleaver(VLLMInterleaver):
         """Resume workers parked on other stages' values that have arrived.
 
         Called at the start of a step for the workers of the requests it runs.
-        With a coalescer, runs with ``interleaving`` set, so module calls the
-        resumed workers make park and run together in `settle` rather than one
-        worker at a time. A worker that raises is handled as in `settle`, and
+        With a coalescer, or a worker that `intercepts_calls`, runs with
+        ``interleaving`` set, so module calls the resumed workers make park and
+        run together in `settle` rather than one worker at a time. A worker that raises is handled as in `settle`, and
         the other workers are still served.
         """
         workers = list(mediators)
         was = self.interleaving
-        self.interleaving = was or self.coalescer is not None
+        self.interleaving = was or self.coalescer is not None or any(mediator.intercepts_calls for mediator in workers)
         stopped = None
         try:
             for mediator in workers:
