@@ -1076,7 +1076,17 @@ class Envoy:
         return self._run(*args, hook=hook, **kwargs)
 
     def _run(self, *args: Any, hook: bool = False, **kwargs: Any) -> Any:
-        """Run the module on these inputs, in the calling greenlet."""
+        """Run the module on these inputs, in the calling greenlet.
+
+        The inputs pass through
+        [`Interleaver.call_inputs`][nnsight.intervention.interleaver.Interleaver.call_inputs]
+        for the length of the call. Under pipeline parallelism that gives a
+        module another stage holds, passed as an input, its weights for the call.
+        """
+        with self.interleaver.call_inputs(args, kwargs) as (args, kwargs):
+            return self._run_module(*args, hook=hook, **kwargs)
+
+    def _run_module(self, *args: Any, hook: bool = False, **kwargs: Any) -> Any:
         if self.interleaver.interleaving and not hook:
             # Run the module the ordinary way — its own hooks included — with
             # only *this* interleaver stood down, so nothing the call touches is

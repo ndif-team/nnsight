@@ -5,6 +5,8 @@ import pytest
 import torch
 
 from nnsight import NNsight
+from nnsight.intervention.coalesce import Coalescer
+from nnsight.intervention.interleaver import Mediator
 from nnsight.modeling.vllm.pp import PPModuleMap
 from nnsight.modeling.vllm.pp_envoys import (
     RemoteModuleError,
@@ -209,3 +211,153 @@ def test_an_attribute_neither_side_has_is_a_plain_attribute_error(stage0):
     model, _ = stage0
     with pytest.raises(AttributeError):
         model.norm.no_such_attribute
+
+
+class ByMethod:
+    """What vLLM hangs on a head as ``quant_method``: it applies the head to the input."""
+
+    def apply(self, layer, x, bias=None):
+        return x @ layer.weight.t()
+
+
+class Head(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(6, 4))
+        self.quant_method = ByMethod()
+
+
+class Unembed(torch.nn.Module):
+    """Like vLLM's ``LogitsProcessor``: takes the head as an input and reads its ``quant_method``."""
+
+    def forward(self, head, x):
+        return head.quant_method.apply(head, x)
+
+
+class Tally(torch.nn.Module):
+    """Fills the list and dict it is given."""
+
+    def forward(self, rows, counts, x):
+        rows.append(x.shape[0])
+        counts["calls"] = counts.get("calls", 0) + 1
+        return x
+
+
+class Tower(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.trunk = torch.nn.Linear(4, 4)
+        self.vocab_head = Head()
+        self.unembed = Unembed()
+        self.tally = Tally()
+
+
+class _StateLink:
+    """Answers a state request with the named module's state on the owner."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.requests = []
+        self.kept = Kept()
+
+    def request(self, rank, provider):
+        self.requests.append(provider)
+        path = provider.removeprefix("model.").removesuffix(".state")
+        return dict(self.owner.get_submodule(path).state_dict())
+
+    def drop(self, req):
+        self.kept.release(req)
+
+
+def tower_on_stage0(unembed_owner=0):
+    """Stage 0 of a Tower whose vocab head lives on stage 1; the owner's Tower, the link, the model."""
+    module_map = PPModuleMap(2)
+    module_map.set_derived_owners({"trunk": 0, "vocab_head": 1, "unembed": unembed_owner, "tally": 0})
+    torch.manual_seed(0)
+    owner, local, meta = Tower(), Tower(), Tower()
+    link = _StateLink(owner)
+    install_shells(local, meta, module_map, 0, link)
+    model = NNsight(local, interleaver=PPInterleaver(module_map, link, 0, torch.device("cpu")))
+    graft_children(model, meta, 0, link)
+    return owner, link, model
+
+
+@pytest.mark.parametrize("unembed_owner", [0, 1])
+def test_a_head_on_another_stage_passed_to_a_call_runs_on_the_owner_state(unembed_owner):
+    """The head lives on stage 1. Stage 0 calls the unembed with it, the unembed
+    held here (``unembed_owner=0``) or on stage 1 too, which is how vLLM builds
+    the logits processor; the meta copy's own parameter comes back afterwards."""
+    owner, link, model = tower_on_stage0(unembed_owner)
+    assert isinstance(model.vocab_head._module, RemoteShell)
+    assert isinstance(model.unembed._module, RemoteShell) == (unembed_owner == 1)
+    copy = model.vocab_head._module._pp_meta
+    before = (copy.weight, copy.weight.clone())
+
+    x = torch.randn(3, 4)
+    got = model.unembed(model.vocab_head, x)
+
+    assert torch.allclose(got, x @ owner.vocab_head.weight.t())
+    assert "model.vocab_head.state" in link.requests
+    assert copy.weight is before[0] and torch.equal(copy.weight, before[1])
+    assert dict(copy.named_parameters()).keys() == {"weight"}
+
+
+def test_a_call_that_raises_with_a_remote_head_puts_the_copy_parameter_back():
+    _, _, model = tower_on_stage0()
+    copy = model.vocab_head._module._pp_meta
+    before = (copy.weight, copy.weight.clone())
+
+    with pytest.raises(RuntimeError):
+        model.unembed(model.vocab_head, torch.randn(3, 5))  # 5 columns against a head of 4
+
+    assert copy.weight is before[0] and torch.equal(copy.weight, before[1])
+    assert dict(copy.named_parameters()).keys() == {"weight"}
+
+
+def test_a_call_with_no_remote_module_fills_the_callers_own_list_and_dict():
+    _, _, model = tower_on_stage0()
+    rows, counts = [], {}
+
+    model.tally(rows, counts, torch.ones(3, 4))
+
+    assert rows == [3]
+    assert counts == {"calls": 1}
+
+
+UNEMBED = """\
+logits.append(model.unembed(model.vocab_head, x))
+"""
+
+
+def test_a_head_state_fetched_by_a_coalesced_call_is_kept_for_the_callers_until_they_finish():
+    """The coalescer runs the parked calls outside any block; the state the call
+    fetches is kept for both calling requests and dropped when both finish."""
+    owner, link, model = tower_on_stage0()
+    interleaver = model.interleaver
+    interleaver.coalescer = Coalescer()
+    workers, results = [], []
+    for req in ("req-a", "req-b"):
+        scope = {"x": torch.randn(2, 4), "logits": []}
+        worker = Mediator(compile(UNEMBED, "<pp-held-test>", "exec"), {"model": model}, scope)
+        worker.saves = set()
+        interleaver.enrol(worker, req, 0)
+        workers.append(worker)
+        results.append(scope)
+
+    interleaver.mediators = []
+    with interleaver:
+        for worker in workers:
+            worker.start(interleaver)
+        interleaver.mediators = workers
+        interleaver.reindex()
+        interleaver.settle(workers)
+
+    for scope in results:
+        assert torch.allclose(scope["logits"][0], scope["x"] @ owner.vocab_head.weight.t())
+    state = "model.vocab_head.state"
+    assert state not in link.kept.pinned
+    assert link.kept.users[state] == {"req-a", "req-b"}
+    interleaver.finished("req-a")
+    assert state in link.kept
+    interleaver.finished("req-b")
+    assert state not in link.kept

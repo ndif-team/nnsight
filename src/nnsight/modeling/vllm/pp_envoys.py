@@ -20,11 +20,16 @@ worker holds.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, NoReturn, Optional
 
 import torch
+from torch.nn.utils.stateless import _reparametrize_module
 from torch.utils._pytree import tree_map
 from vllm.model_executor.models.utils import PPMissingLayer
+
+from ...intervention.envoy import Envoy
 
 PARAM_MARK = ".param."
 STATE_MARK = ".state"
@@ -72,23 +77,20 @@ class RemoteShell(PPMissingLayer):
 
     def _fetch(self, provider: str) -> Any:
         """``provider`` from the owner, kept on this rank (see `Kept`): for the
-        request whose block asked, or for the engine's life when asked outside
-        any request, as the head is at load."""
+        request whose block asked, for the requests whose parked calls the
+        coalescer is running, or for the engine's life when asked outside any
+        request, as the head is at load."""
         from ...intervention.interleaver import Mediator
 
-        try:
-            mediator = Mediator.current(provider)
-            req = mediator.interleaver.workers[mediator].req
-        except ValueError:
-            # No block is running: asked at load, or from a plain call.
-            req = None
         link = self._pp_link
+        mediator = Mediator.running()
+        reqs = link.kept.callers if mediator is None else {mediator.interleaver.workers[mediator].req}
         if provider in link.kept:
-            return link.kept.get(provider, req)
+            return link.kept.get(provider, reqs)
         value = link.request(self._pp_owner, provider)
         if self._pp_device is not None:
             value = tree_map(lambda t: t.to(self._pp_device) if isinstance(t, torch.Tensor) else t, value)
-        link.kept.put(provider, value, req)
+        link.kept.put(provider, value, reqs)
         return value
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
@@ -141,6 +143,41 @@ class RemoteShell(PPMissingLayer):
         if meta is not None and (name in meta._parameters or name in meta._buffers):
             self._remote(f"its attribute .{name}", f"param({name!r}) pulls it from the owner")
         return super().__getattr__(name)
+
+
+@contextmanager
+def _held_inputs(args: tuple, kwargs: dict) -> Iterator[tuple[tuple, dict]]:
+    """Yield ``(args, kwargs)`` with each shell in them, bare or under its envoy, replaced by its meta copy.
+
+    A module that takes another as an input reads more than its forward: a
+    logits processor reads the head's ``quant_method`` and passes the head
+    itself to it. The shell has neither; the meta copy has both, and its
+    parameters and buffers stand in with the owner's state (the head's is
+    kept from load) until the call returns, then are put back as they were.
+    """
+    # `functional_call` puts the state in place only around the module's own
+    # forward; here the copy is an input to another module's call, so the
+    # state has to stay in place for that whole call.
+    with ExitStack() as stack:
+        held: dict[int, torch.nn.Module] = {}
+
+        def hold(value: Any) -> Any:
+            shell = value._module if isinstance(value, Envoy) else value
+            if not isinstance(shell, RemoteShell):
+                return value
+            if id(shell) not in held:
+                meta = shell.__dict__.get("_pp_meta")
+                if meta is None or shell._pp_link is None:
+                    shell._remote("passing it to a call")
+                state = shell._fetch(f"{shell._pp_path}{STATE_MARK}")
+                stack.enter_context(_reparametrize_module(meta, state))
+                held[id(shell)] = meta
+            return held[id(shell)]
+
+        held_inputs = tree_map(hold, (args, kwargs))
+        # With no shell among them the inputs go through as given, so a module
+        # that fills a list or dict it is passed fills the caller's own.
+        yield held_inputs if held else (args, kwargs)
 
 
 def install_shells(
