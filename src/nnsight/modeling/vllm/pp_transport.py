@@ -22,6 +22,8 @@ import pickle
 import queue
 import threading
 import time
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from typing import Any, Callable, Optional
 
 import torch
@@ -180,33 +182,52 @@ class RemoteError(RuntimeError):
 class Kept:
     """Values fetched from other stages and held on this one.
 
-    A value fetched while a request's block runs is held while any request
+    A value fetched for requests (a block's own fetch, or a call the
+    coalescer runs for the requests parked on it) is held while any request
     that used it runs and dropped when the last of them finishes
-    (`release`); a value fetched outside any request, the head at load, is
-    held for the engine's life.
+    (`release`); a value fetched for no request, the head at load, is held
+    for the engine's life.
     """
 
     def __init__(self) -> None:
         self.values: dict[str, Any] = {}
         self.users: dict[str, set] = {}
         self.pinned: set = set()
+        #: The requests whose parked module calls the coalescer is running now (see `calling`).
+        self.callers: frozenset = frozenset()
 
     def __contains__(self, provider: str) -> bool:
         return provider in self.values
 
-    def get(self, provider: str, req: Optional[str]) -> Any:
-        """The kept value, now also used by ``req``."""
-        if req is not None and provider not in self.pinned:
-            self.users.setdefault(provider, set()).add(req)
+    @contextmanager
+    def calling(self, reqs: Iterable[str]) -> Iterator[None]:
+        """Name the requests a call runs for while it runs outside their blocks.
+
+        The coalescer runs parked calls on the model's side, where no block is
+        running to say which request a fetch is for.
+        """
+        previous, self.callers = self.callers, frozenset(reqs)
+        try:
+            yield
+        finally:
+            self.callers = previous
+
+    def get(self, provider: str, reqs: Iterable[str]) -> Any:
+        """The kept value, now also used by ``reqs``."""
+        if provider not in self.pinned:
+            for req in reqs:
+                self.users.setdefault(provider, set()).add(req)
         return self.values[provider]
 
-    def put(self, provider: str, value: Any, req: Optional[str]) -> None:
+    def put(self, provider: str, value: Any, reqs: Iterable[str]) -> None:
+        """Keep ``value`` for ``reqs``, or for the engine's life when there are none."""
         self.values[provider] = value
-        if req is None:
+        reqs = set(reqs)
+        if reqs:
+            self.users.setdefault(provider, set()).update(reqs)
+        else:
             self.pinned.add(provider)
             self.users.pop(provider, None)
-        else:
-            self.users.setdefault(provider, set()).add(req)
 
     def release(self, req: str) -> None:
         """``req`` is over: drop what only it was using."""

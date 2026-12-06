@@ -101,15 +101,15 @@ def test_a_reply_nobody_waits_for_is_dropped():
 
 def test_kept_values_live_with_their_requests_unless_pinned():
     kept = Kept()
-    kept.put("model.lm_head.param.weight", "head", None)     # at load, no request: pinned
-    kept.put("model.norm.state", "norm", "r1")
-    assert kept.get("model.norm.state", "r2") == "norm"       # r2 now uses it too
+    kept.put("model.lm_head.param.weight", "head", ())     # at load, no request: pinned
+    kept.put("model.norm.state", "norm", {"r1"})
+    assert kept.get("model.norm.state", {"r2"}) == "norm"       # r2 now uses it too
     kept.release("r1")
     assert "model.norm.state" in kept                          # r2 still runs
     kept.release("r2")
     assert "model.norm.state" not in kept
     kept.release("r3")                                         # a request that kept nothing
-    assert kept.get("model.lm_head.param.weight", "r4") == "head"
+    assert kept.get("model.lm_head.param.weight", {"r4"}) == "head"
     kept.release("r4")
     assert "model.lm_head.param.weight" in kept                # pinned: outlives every request
 

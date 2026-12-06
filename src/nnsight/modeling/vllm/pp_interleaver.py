@@ -16,6 +16,7 @@ served in that step, and the worker is told so.
 from __future__ import annotations
 
 from collections import deque
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Optional
 
@@ -23,7 +24,7 @@ import torch
 from greenlet import getcurrent
 from torch.utils._pytree import tree_map
 
-from ...intervention.interleaver import Event, Mediator
+from ...intervention.interleaver import EarlyStopException, Event, Mediator
 from .interleaver import VLLMInterleaver
 from .pp_transport import ERROR, VALUE, Link, RemoteError
 
@@ -110,6 +111,15 @@ class PPInterleaver(VLLMInterleaver):
         if isinstance(module, RemoteShell):
             return module.fetch_parameter(name)
         return super().parameter(envoy, name)
+
+    def call_inputs(self, args: tuple, kwargs: dict) -> AbstractContextManager:
+        """Run a module another stage holds, passed to a call, as its meta copy on the owner's state.
+
+        See `_held_inputs`.
+        """
+        from .pp_envoys import _held_inputs  # lazy: pp_envoys imports vllm
+
+        return _held_inputs(args, kwargs)
 
     def export(self, envoy: Any, select: Optional[Callable[[Any], Any]] = None) -> dict:
         """``Envoy.export``: the stage that holds the module writes its output; no stage sends it.
@@ -361,23 +371,60 @@ class PPInterleaver(VLLMInterleaver):
             mediator.exception = exception
             mediator.pending = None
 
+    def _settle_round(self, calls: list) -> Optional[EarlyStopException]:
+        """Run the round's calls for their requests, and chase what each resumed worker asks next.
+
+        The coalescer runs the calls outside the callers' blocks, so a state a
+        call fetches from another stage is kept for the callers' requests (see
+        `Kept.calling`). A worker resumed from a call may next ask for another
+        stage's module: a read already in the inbox, or a write to absorb.
+        Chasing it inside the round lets it park on its next call in time for
+        the next round, so it runs together with the other workers' calls
+        rather than alone.
+        """
+        with self.link.kept.calling(self.workers[mediator].req for mediator, _ in calls):
+            stopped = super()._settle_round(calls)
+        for mediator, _ in calls:
+            try:
+                self.chase(mediator)
+            except Exception as exception:
+                stopped = self._failed(mediator, exception) or stopped
+        return stopped
+
     def serve(self, mediators: Iterable[Mediator]) -> None:
         """Resume workers parked on other stages' values that have arrived.
 
         Called at the start of a step for the workers of the requests it runs.
+        With a coalescer, runs with ``interleaving`` set, so module calls the
+        resumed workers make park and run together in `settle` rather than one
+        worker at a time. A worker that raises is handled as in `settle`, and
+        the other workers are still served.
         """
-        for mediator in mediators:
-            if not mediator.alive or (pending := mediator.pending) is None or pending.provider is None:
-                continue
-            owner = self.owner(pending.provider)
-            if owner is None:
-                if self._take_shared(mediator):
+        workers = list(mediators)
+        was = self.interleaving
+        self.interleaving = was or self.coalescer is not None
+        stopped = None
+        try:
+            for mediator in workers:
+                try:
+                    if not mediator.alive or (pending := mediator.pending) is None or pending.provider is None:
+                        continue
+                    owner = self.owner(pending.provider)
+                    if owner is None:
+                        if self._take_shared(mediator):
+                            self.chase(mediator)
+                        continue
+                    if pending.event is not Event.VALUE or not self._produced(mediator, owner):
+                        continue
+                    self._take(mediator, owner)
                     self.chase(mediator)
-                continue
-            if pending.event is not Event.VALUE or not self._produced(mediator, owner):
-                continue
-            self._take(mediator, owner)
-            self.chase(mediator)
+                except Exception as exception:
+                    stopped = self._failed(mediator, exception) or stopped
+            stopped = self.settle(workers) or stopped
+        finally:
+            self.interleaving = was
+        if stopped is not None:
+            raise stopped
 
     def enrol(self, mediator: Mediator, req: str, ordinal: int) -> None:
         """A new request's worker: which request it rides and which of its workers it is.

@@ -42,6 +42,7 @@ top1 = logits.argmax(-1).item()
 | `module.param("weight")` | the head's parameters are on every stage from load, under whatever names the checkpoint gives them; any other parameter is fetched from the owning stage when a request first reads it and dropped when that request finishes |
 | `module.weight` (the attribute) | raises, naming the owning stage; use `param("weight")` |
 | call the module, `model.model.norm(h)` | the module's state is fetched from the owning stage for the request and the call runs here on it; a module that computes from a buffer outside its state dict has to be called on its owner; under tensor parallelism only a module that is not sharded (a norm) or the head can be called this way, and a sharded layer of an earlier stage fails with a shape error |
+| pass the module to a call, `model.logits_processor(model.lm_head, h)` | the call is given a copy of the module carrying the owning stage's state: the head's is on every stage from load, any other module's is fetched for the request |
 | `module.export()` | returns a handle at once and waits for nothing; the owning stage writes the output to its export file |
 | `.source` of the module | fails to resolve any operation |
 

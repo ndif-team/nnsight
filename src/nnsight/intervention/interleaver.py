@@ -38,6 +38,7 @@ location the model already ran past raises [`OutOfOrderError`][nnsight.intervent
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import warnings
 import weakref
@@ -1030,6 +1031,16 @@ class Interleaver:
             raise AttributeError(f"{envoy.path!r} has no parameter or buffer named {name!r}")
         return value
 
+    def call_inputs(self, args: tuple, kwargs: dict) -> contextlib.AbstractContextManager:
+        """Yield the inputs a module call from a block runs on, for the length of the call.
+
+        Base default: the inputs as given. A runtime whose ranks each hold
+        part of the model overrides this so a module another rank holds,
+        passed as an input (the head handed to a logits processor), stands in
+        with its weights for the call (see ``PPInterleaver.call_inputs``).
+        """
+        return contextlib.nullcontext((args, kwargs))
+
     def export(self, envoy: Any, select: Optional[Callable[[Any], Any]] = None) -> Any:
         """``Envoy.export``: write the module's output where the model runs.
 
@@ -1116,22 +1127,33 @@ class Interleaver:
             for mediator in mediators
             if (pending := mediator.pending) is not None and pending.event is Event.CALL
         ]:
-            outcomes = self.coalescer.run(calls)
-            # No caller is parked on its call from here on: a module that one
-            # resumed worker runs can visit a location another is yet to be
-            # resumed at, and must not find that worker's finished call there.
-            for mediator, _ in calls:
-                mediator.pending = None
-            for mediator, outcome in outcomes:
-                try:
-                    if outcome.error is None:
-                        mediator.pending = mediator.switch(outcome.value)
-                    else:
-                        mediator.pending = mediator.throw(outcome.error)
-                except Exception as exception:
-                    stopped = self._failed(mediator, exception) or stopped
+            stopped = self._settle_round(calls) or stopped
             # The resumed workers are parked somewhere new.
             self._reindex_parked()
+        return stopped
+
+    def _settle_round(self, calls: list) -> Optional[EarlyStopException]:
+        """One round of `settle`: run ``calls``, each ``(mediator, Call)``, and resume each caller with its outcome.
+
+        A runtime that has more to do for the callers of a round, before the
+        next round collects the calls they park on, overrides this. Returns an
+        early stop a caller raised.
+        """
+        stopped = None
+        outcomes = self.coalescer.run(calls)
+        # No caller is parked on its call from here on: a module that one
+        # resumed worker runs can visit a location another is yet to be
+        # resumed at, and must not find that worker's finished call there.
+        for mediator, _ in calls:
+            mediator.pending = None
+        for mediator, outcome in outcomes:
+            try:
+                if outcome.error is None:
+                    mediator.pending = mediator.switch(outcome.value)
+                else:
+                    mediator.pending = mediator.throw(outcome.error)
+            except Exception as exception:
+                stopped = self._failed(mediator, exception) or stopped
         return stopped
 
     def check_dangling_mediators(self) -> None:
