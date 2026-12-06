@@ -292,14 +292,21 @@ call input **without running the model**, returning `(mediators, args, kwargs)`.
   `model.vllm_entrypoint.generate(prompt, param, request_id)` and stores the async
   generator. One prompt only (`NotImplementedError` otherwise).
 - `__aiter__` — `async for output in tracer.backend:` yields each step's
-  `RequestOutput`; on `output.finished` it collects saves via `collective_rpc(
-  "collect_nnsight", ...)`, attaches `output.saves`, and `raise_deferred`s. If the
-  consumer stops early, `_free_worker` frees the aborted request's worker.
+  `RequestOutput`; on `output.finished` it collects saves via `acollect`, attaches
+  `output.saves`, and `raise_deferred`s. If the consumer stops early,
+  `_free_worker` frees the aborted request's worker.
 - `__await__` — `await tracer.backend` drains the stream and returns the last
   output.
 
 Sync collects inside `NNsightLLMEngine.step()`; async has no `step()` and collects
-per request in the stream.
+per request in the stream. `acollect` queues each request on the engine's
+`_CollectBatcher`, which waits one event-loop turn and sends the queued requests
+of one `device` in one `collect_nnsight` call; requests that finish while a call is
+in flight go in the next one. Sharing is best effort: vLLM's output handler hands a
+step's outputs to their streams in chunks with an event-loop turn between chunks, so
+one step's requests can take several calls. The worker's `torch.cuda.synchronize()`
+before copying saves out runs only when the reply holds a tensor on a device or in
+pinned host memory (`wire.has_device_tensor`).
 
 ## Registered blocks — the `registration.py` module
 

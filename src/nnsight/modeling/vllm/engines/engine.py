@@ -15,7 +15,9 @@ traced request is.
 
 from __future__ import annotations
 
+import asyncio
 import pickle
+import weakref
 from typing import Any
 
 from vllm.v1.engine.llm_engine import LLMEngine
@@ -146,6 +148,84 @@ def collected_from(replies: list, device: Any = None) -> dict:
     )
 
 
+class _CollectBatcher:
+    """One ``collect_nnsight`` call for every request of an engine that finishes together.
+
+    An async engine finishes many requests in one step, and more while a collect
+    is in flight; a call per request puts a round trip to every rank (a barrier
+    across them under tensor or pipeline parallelism) behind each one. The
+    requests waiting for the same ``device`` when a call is made share it, as
+    the synchronous engine's step collects every request it finished in one call.
+    """
+
+    def __init__(self) -> None:
+        self.pending: list[tuple[str, Any, Any, asyncio.Future]] = []
+        self.task: asyncio.Task | None = None
+
+    def submit(self, engine: Any, request_id: str, output: Any, device: Any) -> asyncio.Future:
+        """Queue a request for the next call; the future resolves to its collected values."""
+        loop = asyncio.get_running_loop()
+        # A drain is gone once its loop closes, whether or not it finished; a new
+        # one starts on a list of its own, so the old one's waiters stay with it.
+        if self.task is None or self.task.done() or self.task.get_loop() is not loop:
+            self.pending = []
+            self.task = loop.create_task(self._drain(engine, self.pending))
+        future = loop.create_future()
+        self.pending.append((request_id, output, device, future))
+        return future
+
+    @staticmethod
+    async def _drain(engine: Any, pending: list) -> None:
+        """Make calls until no request on ``pending`` is waiting.
+
+        A failed call fails only its own requests. Each call carries the
+        waiting requests of one ``device``, so a request's tensors are never
+        unpacked onto a device another request asked for.
+        """
+        try:
+            while pending:
+                # One turn of the loop, so requests whose outputs reach their
+                # streams in the same turn share the call. Best effort: vLLM's
+                # output handler hands a step's outputs over in chunks with a
+                # turn between them, so one step's requests can take several calls.
+                await asyncio.sleep(0)
+                device = pending[0][2]
+                # Kept on `pending` until answered, so a cancellation below
+                # still reaches them.
+                batch = [entry for entry in pending if entry[2] == device]
+                try:
+                    ids = [request_id for request_id, *_ in batch]
+                    outputs = {request_id: output for request_id, output, *_ in batch if output is not None}
+                    args = (ids, ids, pickle.dumps(outputs)) if outputs else (ids, ids)
+                    replies = await engine.collective_rpc("collect_nnsight", args=args)
+                    values = collected_from(replies, device)
+                    for request_id, *_, future in batch:
+                        # A waiter cancelled meanwhile is still collected, which
+                        # frees its workers.
+                        if not future.done():
+                            future.set_result(values.get(request_id))
+                except Exception as exception:
+                    for *_, future in batch:
+                        if not future.done():
+                            future.set_exception(exception)
+                answered = {id(entry) for entry in batch}
+                pending[:] = [entry for entry in pending if id(entry) not in answered]
+        except BaseException:
+            # Cancelled (the loop is shutting down), or closed when a loop that
+            # closed without cancelling it is collected: nothing will answer the
+            # waiters, and a closed loop cannot be told.
+            for *_, future in pending:
+                if not future.done() and not future.get_loop().is_closed():
+                    future.cancel()
+            pending.clear()
+            raise
+
+
+# A batcher holds its engine only through a running drain, so an engine that is
+# dropped takes its batcher with it.
+_BATCHERS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
 async def acollect(engine: Any, request_id: str, output: Any = None, device: Any = None) -> dict | None:
     """One finished request's collected values.
 
@@ -156,11 +236,13 @@ async def acollect(engine: Any, request_id: str, output: Any = None, device: Any
     is called, since each has workers to wind up, but only the first
     tensor-parallel rank of each pipeline stage replies with values; the rest
     reply ``None``. Tensors land on ``device`` when given (see `collected_from`).
+    Requests of one engine collected at the same time share one call (see
+    `_CollectBatcher`).
     """
-    ids = [request_id]
-    args = (ids, ids) if output is None else (ids, ids, pickle.dumps({request_id: output}))
-    replies = await engine.collective_rpc("collect_nnsight", args=args)
-    return collected_from(replies, device).get(request_id)
+    batcher = _BATCHERS.get(engine)
+    if batcher is None:
+        batcher = _BATCHERS[engine] = _CollectBatcher()
+    return await batcher.submit(engine, request_id, output, device)
 
 
 class NNsightLLMEngine(LLMEngine):

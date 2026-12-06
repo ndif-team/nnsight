@@ -1125,7 +1125,9 @@ class VLLM(Remotable):
             # nothing to collect.
             if output is None or not self._installed_edits:
                 return output
-            entry = await acollect(engine, request_id, output)
+            # No output handed across: with no trace of its own the request has
+            # no `tracer.result` to serve.
+            entry = await acollect(engine, request_id)
             if entry is not None:
                 attach(output, entry)
             return output
