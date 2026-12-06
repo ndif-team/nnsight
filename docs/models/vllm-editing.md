@@ -3,7 +3,7 @@ title: Editing a vLLM engine
 one_liner: model.edit() installs a block on the engine itself, so it runs for every request the engine serves — including requests from clients that never heard of nnsight.
 tags: [models, vllm, editing, serving]
 related: [docs/models/vllm.md, docs/models/vllm-serving.md, docs/models/index.md]
-sources: [src/nnsight/modeling/vllm/vllm.py, src/nnsight/modeling/vllm/registration.py, src/nnsight/modeling/vllm/collect.py, tests/vllm/]
+sources: [src/nnsight/modeling/vllm/vllm.py, src/nnsight/modeling/vllm/registration.py, src/nnsight/modeling/vllm/batched.py, src/nnsight/modeling/vllm/collect.py, tests/vllm/]
 ---
 
 # Editing the engine
@@ -101,6 +101,45 @@ An error raised inside an installed block is re-raised where its values would ha
 **When an edit and a trace save the same name**, `tracer.result.saves` holds the edit's value (the
 trace's comes back as your variable), while a `model.generate(...)` output's `.saves` holds both
 with the trace's winning and `.nnsight_saves` holds the trace's alone. Different names avoid it.
+
+## Batched edits: one run per step for all requests
+
+An ordinary edit runs once per request per step. `model.edit(batched=True)` runs
+the block once per engine step over every request running it: the block sees
+those requests' tokens as one tensor (`[T_g, d]`, the step's tokens of the
+group), and `tracer.batch` gives the per-request layout. Use it when the block
+is the same tensor operation on every request and the per-request runs are the
+cost.
+
+```python
+with model.edit(batched=True) as (tracer, edit):
+    hidden = model.model.layers[8].output[0]
+    hidden[:] += v                                   # every request's tokens, one add
+    last = hidden[tracer.batch.ends]                 # [B_g, d], each request's last token
+    tracer.batch.append("last", last)                # request i gets row i, once per step
+
+outputs = model.generate(prompts, max_tokens=5)
+outputs[0].saves["last"]                             # 5 rows for prompt 0
+```
+
+| `tracer.batch` | Description |
+|---|---|
+| `size`, `req_ids` | How many requests this step's group holds, and their ids in token order. |
+| `spans` | `(start, length)` of each request's tokens within the group. |
+| `ends`, `token_to_req` | int64 on the model's device: each request's last token; each token's request. |
+| `state` | Request id -> a value the block keeps for it across steps; dropped when it finishes. |
+| `save(name, t, dim=0)` | Request `i` gets row `i` of `t` as `saves[name]`. Also takes a request id -> value dict. |
+| `append(name, t, dim=0)` | Same, appended to a list, once per step. |
+| `save_spans(name, t, dim=0)` | Each request gets its own tokens of `t`. |
+| `export(envoy, select=None, rows="tokens")` | One write of the module's output for the group; returns request id -> handle. Dim 0 is the group's tokens, or one row per request with `rows="requests"`; any other shape raises `ValueError` before anything is written. |
+
+- The body runs once per step, so it follows generation without `tracer.iter`.
+- `.save()` inside a batched block has no request to go to and comes back as
+  each request's error. Send values through `tracer.batch`.
+- A request that also runs a trace or another edit runs the batched edit in a
+  worker of its own, over its own tokens, before its other workers.
+- An error in the block is the error of every request in that step's group, and of no other.
+- `serve=` does not carry `batched=True` yet (`NotImplementedError`).
 
 ## On an async engine
 

@@ -19,6 +19,7 @@ from ...intervention.tracer import InterleavingTracer
 from ...tracing.tracer import push_result
 from ...intervention.util import clear_shared_locals, shared_locals
 from ...tracing.util import Scope
+from .batched import BatchContext, GroupMediator
 
 
 def no_barrier(n: int) -> None:
@@ -45,6 +46,15 @@ class VLLMTracer(InterleavingTracer):
     def barrier(self, n: int) -> None:
         """Not available here — see [`no_barrier`][nnsight.modeling.vllm.tracer.no_barrier]."""
         no_barrier(n)
+
+    @property
+    def batch(self) -> BatchContext:
+        """The requests a ``model.edit(batched=True)`` block runs over this step
+        (a [`BatchContext`][nnsight.modeling.vllm.batched.BatchContext])."""
+        mediator = Mediator.current("tracer.batch")
+        if not isinstance(mediator, GroupMediator):
+            raise ValueError("tracer.batch exists inside a model.edit(batched=True) block only")
+        return mediator.batch
 
     def prepare(self, code: CodeType) -> tuple:
         """Build the trace's workers and combined call input, without running the model.

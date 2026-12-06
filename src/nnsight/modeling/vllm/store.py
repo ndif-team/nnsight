@@ -367,6 +367,9 @@ def read(where: dict, directory: Optional[str] = None) -> Any:
     """
     if "file" not in where:
         found = find(where["key"], directory)
+        if "rows" in where:  # one request's rows of a batched edit's write (`BatchContext.export`)
+            start, length = where["rows"]
+            return read(found[0])[start : start + length]
         return [read(record) for record in found] if "leaf" in found[0] else read(found[0])
     dtype = getattr(torch, where["dtype"].removeprefix("torch."))
     size = torch.empty(0, dtype=dtype).element_size()

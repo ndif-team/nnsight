@@ -63,13 +63,14 @@ class NNsightGPUWorker(Worker):
         return self.model_runner.nnsight_pipeline_filed()
 
     def nnsight_register(
-        self, registration_id: str, payload: bytes, name: str | None = None
+        self, registration_id: str, payload: bytes, name: str | None = None, batched: bool = False
     ) -> None:
         """Install a block this worker runs for every request (``collective_rpc``).
 
         ``name`` is what requests may address it by (``edits=[...]``).
+        ``batched`` runs it once per step over all its requests.
         """
-        return self.model_runner.nnsight_register(registration_id, payload, name=name)
+        return self.model_runner.nnsight_register(registration_id, payload, name=name, batched=batched)
 
     def nnsight_attach(self, name: str, payload: bytes, rows: str | None) -> None:
         """Add a module to this worker's model tree (``collective_rpc``)."""

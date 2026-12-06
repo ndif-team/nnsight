@@ -236,22 +236,25 @@ class Registration:
             and every unnamed one; a request that asks for none runs them all.
         cache: Whether a request running this edit shares prefix-cached blocks
             with other requests running the same edits (see `bind_edits`).
+        batched: Whether the engine runs it once per step over its requests
+            rather than once per request (see ``batched``).
     """
 
-    def __init__(self, model: "VLLM", id: str, name: str | None = None, cache: bool = True) -> None:
+    def __init__(self, model: "VLLM", id: str, name: str | None = None, cache: bool = True, batched: bool = False) -> None:
         self.model = model
         self.id = id
         self.name = name
         self.cache = cache
+        self.batched = batched
         self.cleared = False
 
     def install(self, payload: bytes) -> None:
         """Put the block on the engine. The seam a serve client replaces."""
-        rpc(self.model, "nnsight_register", self.id, payload, self.name)
+        rpc(self.model, "nnsight_register", self.id, payload, self.name, self.batched)
 
     async def ainstall(self, payload: bytes) -> None:
         """`install`, awaited."""
-        await arpc(self.model, "nnsight_register", self.id, payload, self.name)
+        await arpc(self.model, "nnsight_register", self.id, payload, self.name, self.batched)
 
     def uninstall(self) -> None:
         """Take the block off the engine. The other half of the seam."""
@@ -388,8 +391,11 @@ class RegisteringTracer(VLLMTracer):
         api_key: str | None = None,
         name: str | None = None,
         cache: bool = True,
+        batched: bool = False,
     ) -> None:
         super().__init__(model, "__call__", backend=backend)
+        # One worker per step over the requests, not one per request. See `VLLM.edit`.
+        self._batched = batched
         self._model = model
         # Where the block goes: this process's engine, or an nnsight-serve one.
         self._serve = serve
@@ -413,7 +419,7 @@ class RegisteringTracer(VLLMTracer):
             return ServeRegistration(
                 self._model, id, self._serve, api_key=self._api_key, name=self._name
             )
-        return Registration(self._model, id, name=self._name, cache=self._cache)
+        return Registration(self._model, id, name=self._name, cache=self._cache, batched=self._batched)
 
     def __enter__(self) -> tuple["RegisteringTracer", Registration]:
         """Enter the block, binding the tracer and the handle that ends it.

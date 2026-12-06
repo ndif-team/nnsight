@@ -40,6 +40,7 @@ from ....intervention.errors import capture_exception
 from ....intervention.interleaver import Mediator, OutOfOrderError, dangling_unwind
 from ....intervention.serialization import loads
 from ....tracing.tracer import _local, inc
+from ..batched import BatchContext, GroupMediator, span_of
 from ..batching import VLLMBatcher
 from ....intervention.coalesce import Coalescer
 from ..coalesce import COALESCE, coalesce_enabled, tokenwise
@@ -67,7 +68,7 @@ class Request:
     is the token id that ends the request (see ``_finish_erred``).
     """
 
-    __slots__ = ("id", "stem", "engine_id", "index", "mediator", "copies", "harvested", "error", "eos")
+    __slots__ = ("id", "stem", "engine_id", "index", "mediator", "copies", "harvested", "error", "eos", "groups", "shelf")
 
     def __init__(self, request_id: str) -> None:
         self.id = request_id
@@ -87,6 +88,10 @@ class Request:
         self.harvested: dict[str, dict] = {}
         self.error: dict | None = None
         self.eos: int | None = None
+        # The batched edits it runs (registration ids), which run in a step's
+        # group worker rather than a copy of their own, and what they sent it.
+        self.groups: list[str] = []
+        self.shelf: dict[str, dict] = {}
 
     def named(self, ids) -> bool:
         """Whether ``ids`` (the engine's, or the scheduler's) name this request."""
@@ -159,19 +164,35 @@ class Requests:
             `retire`), for what the runner keeps per request outside this table:
             a pipeline stage's round counts and link state. ``None`` when there
             is nothing else to let go of.
+        serve: Called with the group workers about to be closed, so a pipeline
+            stage hands them the other stages' values that have already
+            arrived for their step before they are unwound. ``None`` without
+            pipeline parallelism.
     """
 
     def __init__(
         self,
         release: Optional[Callable[[str], None]] = None,
         enrol: Optional[Callable[[Any, str, int], None]] = None,
+        device: Any = "cpu",
+        serve: Callable[[list], None] | None = None,
     ) -> None:
         self.release = release
+        self.serve = serve
         #: Told each worker of a new request, with its request id and its place among the request's workers.
         self.enrol = enrol
         self.requests: dict[str, Request] = {}
         self.templates: dict[str, Any] = {}
         self.names: dict[str, str | None] = {}
+        # Batched edits (see `..batched`): registration id -> request id -> the
+        # block's `batch.state` for that request. The step's group workers, open
+        # until the next step is scoped or one of their requests finishes; how
+        # many steps have formed groups, which names a group the same on every
+        # pipeline stage; where the group's index tensors go.
+        self.state: dict[str, dict] = {}
+        self.groups: list = []
+        self.serial = 0
+        self.device = device
         # Workers whose request is out of the batch (preempted), and the
         # interleaver's counts when that was last noted, so the visits they sit
         # out are subtracted from their own count (see `scope`).
@@ -186,16 +207,28 @@ class Requests:
         payload: bytes,
         persistent_objects: dict,
         name: str | None = None,
+        batched: bool = False,
     ) -> None:
-        """Take a block the engine should run for every request from now on."""
+        """Take a block the engine should run for every request from now on.
+
+        ``batched`` runs it once per step over its requests (see ``..batched``)
+        rather than once per request.
+        """
         self.templates[registration_id] = loads(payload, persistent_objects=persistent_objects)
         self.names[registration_id] = name
+        if batched:
+            self.state[registration_id] = {}
 
     def unregister(self, registration_id: str) -> None:
         """Stop running a block and forget anything it has not handed back."""
         self.templates.pop(registration_id, None)
         self.names.pop(registration_id, None)
+        self.close([group for group in self.groups if group.registration == registration_id])
+        self.state.pop(registration_id, None)
         for request in self.requests.values():
+            if registration_id in request.groups:
+                request.groups.remove(registration_id)
+            request.shelf.pop(registration_id, None)
             # A copy may be parked mid-request; dropped without an unwind, it stays.
             self.finish_dangling(request.copies.pop(registration_id, None), quiet=True)
             request.harvested.pop(registration_id, None)
@@ -251,6 +284,11 @@ class Requests:
                         continue
                 elif wanted is not None and name is not None and name not in wanted:
                     continue
+                if registration_id in self.state:
+                    # Batched: run by each step's group worker (see `scope`).
+                    request.groups.append(registration_id)
+                    request.shelf[registration_id] = {"saves": {}, "error": None}
+                    continue
                 # A scope of its own, down to the containers bound outside the
                 # block: otherwise every request appends to one list, and each
                 # output carries every earlier request's values too.
@@ -302,6 +340,7 @@ class Requests:
             )
             request.mediator = None
             request.copies = {}
+            request.groups = []
 
     def workers(self) -> list:
         """Every worker this engine is carrying, traced and registered alike."""
@@ -318,6 +357,8 @@ class Requests:
         interleaver starts anything not alive and a finished block must not run a
         second time.
         """
+        # Group workers are the previous step's; this step builds its own.
+        self.close(list(self.groups))
         workers = self.workers()
         for mediator in workers:
             mediator.batch_group = None
@@ -326,7 +367,7 @@ class Requests:
         scheduled = []
         start = 0
 
-        def take(mediator: Any, row: int, tokens: int) -> None:
+        def take(mediator: Any, row: int | None, group: Any) -> None:
             """Give one worker this request's span, starting it the first time."""
             # A finished block is dropped — its work is done and it must not run
             # again — unless it holds open caches (tracer.cache() observes every
@@ -336,7 +377,7 @@ class Requests:
             finished = started and not mediator.alive
             if finished and not mediator.caches:
                 return
-            mediator.batch_group = [start, tokens]
+            mediator.batch_group = group
             mediator.row = row
             scheduled.append(mediator)
             # Which requests run is only settled here, once the forward has
@@ -357,12 +398,46 @@ class Requests:
                         raise
                     mediator.exception = exception
 
+        def group(registration_id: str, members: list) -> None:
+            """Start one batched edit's worker for this step over ``members`` (request, row, start, tokens)."""
+            spans, offset = [], 0
+            for _, _, _, tokens in members:
+                spans.append((offset, tokens))
+                offset += tokens
+            requests = [request for request, _, _, _ in members]
+            batch = BatchContext(registration_id, requests, spans, self.state[registration_id], self.device)
+            mediator = GroupMediator(
+                self.templates[registration_id], registration_id, requests, batch,
+                rows=span_of([(row, 1) for _, row, _, _ in members], self.device),
+                name=f"batch-{requests[0].id}-{self.serial}-{len(self.groups)}",
+            )
+            self.groups.append(mediator)
+            if self.enrol is not None:
+                self.enrol(mediator, mediator.name, 0)
+            take(mediator, None, span_of([(first, tokens) for _, _, first, tokens in members], self.device))
+
+        # A request that runs a batched edit and nothing else joins the step's
+        # one worker for that edit. One that also runs something else (a trace,
+        # another edit) gets a worker of its own for it, over its own span and
+        # ahead of its other workers, which read what it left as they would a
+        # registered copy's.
+        pooled: dict[str, list] = {}
         for row, (request_id, tokens) in enumerate(spans):
             request = self.requests.get(request_id)
             if request is not None:
+                alone = len(request.groups) == 1 and not request.copies and request.mediator is None
+                for registration_id in request.groups:
+                    if alone:
+                        pooled.setdefault(registration_id, []).append((request, row, start, tokens))
+                    else:
+                        group(registration_id, [(request, row, start, tokens)])
                 for mediator in request.workers():
-                    take(mediator, row, tokens)
+                    take(mediator, row, [start, tokens])
             start += tokens
+        for registration_id, members in pooled.items():
+            group(registration_id, members)
+        if self.groups:
+            self.serial += 1
 
         # A started worker whose request is out of this step (vLLM preempted it)
         # must not count the step's visits as its own: move its `base` past
@@ -393,7 +468,7 @@ class Requests:
         spans that scoped the forward would select the wrong thing.
         """
         for mediator in model.interleaver.mediators:
-            mediator.batch_group = [mediator.row, 1]
+            mediator.batch_group = mediator.rows if isinstance(mediator, GroupMediator) else [mediator.row, 1]
         model.interleaver.batcher.total = self.nrows
 
     def harvest(self, finished: set[str]) -> None:
@@ -409,8 +484,19 @@ class Requests:
         waiting for a location this request never reached, which is ordinary for
         a registration, so it is unwound quietly and whatever it saved is kept.
         """
+        # A finished request's last step is over, so the group workers it was
+        # in are done, and what they sent it is complete.
+        self.close([group for group in self.groups if any(request.named(finished) for request in group.members)])
         for request in self.requests.values():
-            if not request.copies or not request.named(finished):
+            if not request.named(finished):
+                continue
+            for state in self.state.values():
+                state.pop(request.id, None)
+            for registration_id, shelf in request.shelf.items():
+                if shelf["saves"] or shelf["error"] is not None:
+                    request.harvested[registration_id] = shelf
+            request.shelf = {}
+            if not request.copies:
                 continue
             for registration_id, mediator in request.copies.items():
                 self.finish_dangling(mediator, quiet=True)
@@ -433,8 +519,36 @@ class Requests:
         under its id. The one way a request leaves, so nothing held for it is
         left behind by whichever path saw it finish."""
         del self.requests[request_id]
+        for state in self.state.values():
+            state.pop(request_id, None)
         if self.release is not None:
             self.release(request_id)
+
+    def close(self, groups: list) -> None:
+        """End these group workers (see ``..batched``): their step is over.
+
+        A worker still parked is unwound quietly, as a registered copy is when
+        its request ends. Its error, if it raised, becomes the error of every
+        request it ran for; no other request sees it.
+        """
+        if self.serve is not None and groups:
+            self.serve(groups)
+        for group in groups:
+            self.groups.remove(group)
+            self.finish_dangling(group, quiet=True)
+            error = _error(group)
+            if error is None and _saved(group):
+                error = capture_exception(ValueError(
+                    f"a batched edit sends its values home through tracer.batch.save/append/save_spans, "
+                    f"one per request; .save() on {sorted(_saved(group))!r} has no request to go to"
+                ))
+            for request in group.members:
+                shelf = request.shelf.get(group.registration)
+                # A real error replaces a stop from an earlier step, as `collect_nnsight` keeps it.
+                if shelf is not None and error is not None and (shelf["error"] is None or shelf["error"]["is_control_flow"]):
+                    shelf["error"] = error
+            if self.release is not None:
+                self.release(group.name)
 
     def serve_result(self, mediator: Any, output: Any) -> None:
         """Hand a finished request's output to a worker parked on ``tracer.result``.
@@ -601,6 +715,8 @@ class NNsightGPUModelRunner(GPUModelRunner):
         self.nnsight_requests = Requests(
             release=interleaver.finished if self.nnsight_pp else None,
             enrol=interleaver.enrol if self.nnsight_pp else None,
+            device=self.device,
+            serve=interleaver.serve if self.nnsight_pp else None,
         )
         self._pipeline_scheduled: list = []
         self._pipeline_sent: dict = {}
@@ -738,24 +854,26 @@ class NNsightGPUModelRunner(GPUModelRunner):
         return owner > interleaver.local_rank
 
     def _pipeline_workers(self, request_ids: Any) -> list:
-        """The workers of the named requests that this engine carries."""
+        """The workers of the named requests that this engine carries, and the
+        last step's group workers, whose later-stage values arrive before this
+        step closes them."""
         requests = self.nnsight_requests.requests
-        return [mediator for rid in request_ids if rid in requests for mediator in requests[rid].workers()]
+        return [mediator for rid in request_ids if rid in requests for mediator in requests[rid].workers()] + list(self.nnsight_requests.groups)
 
     def _pipeline_announce_failures(self) -> None:
         """Tell the other stages about workers that failed here, once each, so
         a peer's copy waiting on such a worker's values fails where it failed."""
         interleaver = self.nnsight_model.interleaver
-        for request in self.nnsight_requests.requests.values():
-            for mediator in request.workers():
-                worker = interleaver.workers[mediator]
-                if mediator.exception is not None and not worker.announced:
-                    worker.announced = True
-                    interleaver.failed(
-                        mediator,
-                        f"the block failed on stage {interleaver.local_rank}: "
-                        f"{type(mediator.exception).__name__}: {mediator.exception}",
-                    )
+        requests = self.nnsight_requests
+        for mediator in [m for request in requests.requests.values() for m in request.workers()] + requests.groups:
+            worker = interleaver.workers[mediator]
+            if mediator.exception is not None and not worker.announced:
+                worker.announced = True
+                interleaver.failed(
+                    mediator,
+                    f"the block failed on stage {interleaver.local_rank}: "
+                    f"{type(mediator.exception).__name__}: {mediator.exception}",
+                )
 
     def capture_model(self, **kwargs: Any) -> Any:
         """Record vLLM's CUDA graphs with the interleaver open.
@@ -832,7 +950,8 @@ class NNsightGPUModelRunner(GPUModelRunner):
             output = super().execute_model(scheduler_output, *args, **kwargs)
             if pipeline:
                 self._pipeline_announce_failures()
-                self._pipeline_scheduled = list(scheduled)
+                # A group worker counts its step like a request does.
+                self._pipeline_scheduled = list(scheduled) + [group.name for group in self.nnsight_requests.groups]
                 # A stage before the last has served everything it will for
                 # this step during its forward, so its step closes here, and
                 # what it served leaves with the activations.
@@ -1097,17 +1216,18 @@ class NNsightGPUModelRunner(GPUModelRunner):
     # ------------------------------------------------------------------
 
     def nnsight_register(
-        self, registration_id: str, payload: bytes, name: str | None = None
+        self, registration_id: str, payload: bytes, name: str | None = None, batched: bool = False
     ) -> None:
         """Keep a block and run it for every request from now on.
 
         See [`nnsight.modeling.vllm.registration`][nnsight.modeling.vllm.registration].
         Runs on all ranks, so every rank builds the same per-request copies and
         their reads stay in lockstep — which is what a sharded model's gathers
-        need. ``name`` is what requests may address it by (``edits=[...]``).
+        need. ``name`` is what requests may address it by (``edits=[...]``);
+        ``batched`` runs it once per step over its requests (see ``..batched``).
         """
         self.nnsight_requests.register(
-            registration_id, payload, self.nnsight_persistent_objects, name=name
+            registration_id, payload, self.nnsight_persistent_objects, name=name, batched=batched
         )
 
     def nnsight_attach(self, name: str, payload: bytes, rows: str | None) -> None:
