@@ -94,8 +94,8 @@ class Batcher:
 
     def __init__(self, envoy: "Envoy", kwargs: Optional[dict] = None) -> None:
         self.envoy = envoy
-        # The trace's forward kwargs (num_images_per_prompt, ...), for subclasses
-        # whose row math depends on them; the base layout ignores them.
+        # The trace's forward kwargs, for subclasses whose row math depends on
+        # them; the base layout ignores them.
         self.kwargs = kwargs or {}
         # The row-contributing input sets, in order — each an (inputs, kwargs) that
         # `_batch` stacks into the combined forward.

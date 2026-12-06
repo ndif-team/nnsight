@@ -92,8 +92,14 @@ class DiffusionBatcher(Batcher):
     ``model.unet`` reads (and writes) exactly its invoke's rows across both halves.
     """
 
+    def assemble(self, fn: Any) -> tuple:
+        args, kwargs = super().assemble(fn)
+        # What the pipeline receives, whether the trace call or an invoke gave it.
+        self.images = kwargs.get("num_images_per_prompt", 1)
+        return args, kwargs
+
     def _narrow_tensor(self, tensor: torch.Tensor, group: list) -> torch.Tensor:
-        images = self.kwargs.get("num_images_per_prompt", 1)
+        images = self.images
         start, size = group
         rows = tensor.shape[0]
         if rows == self.total:  # a plain (un-expanded) activation
@@ -110,7 +116,7 @@ class DiffusionBatcher(Batcher):
     def _widen_tensor(
         self, full: torch.Tensor, group: list, edited: torch.Tensor
     ) -> torch.Tensor:
-        images = self.kwargs.get("num_images_per_prompt", 1)
+        images = self.images
         start, size = group
         rows = full.shape[0]
         if rows == self.total:
@@ -421,10 +427,13 @@ class DiffusionModel(HuggingFaceModel):
         prompt (MultiControlNet's ``image=[canny, depth]``).
         """
         sizes = [self._batch_size(*inputs, **kwargs) for inputs, kwargs in invokes]
-        calls = [
-            {**kwargs, "prompt": inputs[0]} if inputs else kwargs
-            for inputs, kwargs in invokes
-        ]
+        # A `__call__` that hides its parameters behind `*args` still takes the prompt first.
+        names = [
+            name
+            for name, parameter in inspect.signature(self.pipeline.__call__).parameters.items()
+            if parameter.kind is parameter.POSITIONAL_OR_KEYWORD
+        ] or ["prompt"]
+        calls = [{**kwargs, **dict(zip(names, inputs))} for inputs, kwargs in invokes]
         forward = {k: v for kwargs in calls for k, v in kwargs.items() if k not in _ROW_KEYWORDS}
         for key in _ROW_KEYWORDS:
             values = [kwargs.get(key) for kwargs in calls]
