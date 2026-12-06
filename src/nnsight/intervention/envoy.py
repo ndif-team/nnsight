@@ -646,16 +646,17 @@ class Envoy:
         return Source(self, self.path, install_source(self))  # raises SourceNotAvailable
 
 
-    def to(self, device: torch.device) -> Envoy:
-        """Move the wrapped module to ``device`` (in place).
+    def to(self, *args: Any, **kwargs: Any) -> Envoy:
+        """Move or cast the wrapped module (in place), as ``torch.nn.Module.to``.
 
-        Args:
-            device: The device to move the module to.
+        Takes what ``torch.nn.Module.to`` takes: a device, a dtype, both
+        (``to("cuda", torch.bfloat16)``), keywords (``to(dtype=...)``) or
+        ``non_blocking=``.
 
         Returns:
             This envoy, for method chaining.
         """
-        self._module.to(device)
+        self._module.to(*args, **kwargs)
         return self
 
     def cpu(self, *args: Any, **kwargs: Any) -> Envoy:
