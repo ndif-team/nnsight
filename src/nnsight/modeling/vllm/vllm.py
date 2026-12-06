@@ -750,6 +750,7 @@ class VLLM(Remotable):
         serve: str | None = None,
         api_key: str | None = None,
         backend: Any = None,
+        batched: bool = False,
     ) -> Any:
         """Install a block on the engine, to run for every request it handles.
 
@@ -796,6 +797,16 @@ class VLLM(Remotable):
                 process's own engine.
             api_key: Sent as the ``ndif-api-key`` header alongside ``serve``.
             backend: Optional backend for the underlying trace.
+            batched: Run the block once per engine step over every request
+                running it, instead of once per request. The block sees the
+                group's tokens as one tensor, reaches each request's through
+                ``tracer.batch`` (`BatchContext`: ``ends``, ``spans``,
+                ``token_to_req``, ``state``), and sends values home through
+                ``tracer.batch.save``/``append``/``save_spans``, one per request;
+                ``.save()`` has no request to go to there. The body runs once
+                per step, so it follows generation without ``tracer.iter``.
+                A request that also runs a trace or another edit gets a worker
+                of its own for it. See [`nnsight.modeling.vllm.batched`][nnsight.modeling.vllm.batched].
 
         Returns:
             ``(tracer, edit)`` — the tracer, whose ``iter``/``all`` is what lets
@@ -838,8 +849,10 @@ class VLLM(Remotable):
             )
         if name is not None and not isinstance(name, str):
             raise TypeError(f"edit name must be a string, got {type(name).__name__}")
+        if batched and serve is not None:
+            raise NotImplementedError("batched=True installs through this process's engine; serve= does not carry it yet")
         return RegisteringTracer(
-            self, backend=backend, serve=serve, api_key=api_key, name=name, cache=cache
+            self, backend=backend, serve=serve, api_key=api_key, name=name, cache=cache, batched=batched
         )
 
     @staticmethod

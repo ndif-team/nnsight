@@ -27,11 +27,13 @@ however many workers read it.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
-from ...intervention.batching import Batcher
+from ...intervention.batching import Batcher, SkipParts, SwapParts, concat
+from ...util import apply
+from .batched import Gathered
 
 
 class VLLMBatcher(Batcher):
@@ -84,8 +86,17 @@ class VLLMBatcher(Batcher):
         dim = self._token_dim(tensor)
         if dim is None:
             return tensor
+        if isinstance(group, Gathered):
+            return tensor.index_select(dim, group.index)
         start, size = group
         return tensor.narrow(dim, start, size)
+
+    def narrow(self, value: Any, group: Any) -> Any:
+        """Narrow, noting what a `Gathered` group was handed: a copy, written back once its block parks again."""
+        served = super().narrow(value, group)
+        if isinstance(group, Gathered):
+            group.pending = (value.base if isinstance(value, SwapParts) else value, served)
+        return served
 
     def _assemble_tensor(self, full: torch.Tensor, parts: list) -> torch.Tensor:
         """Write every worker's replacement into ``full`` with one concatenation.
@@ -97,6 +108,11 @@ class VLLMBatcher(Batcher):
         dim = self._token_dim(full)
         if dim is None:
             return full
+        # A gathered group's tokens are scattered; written first, out of place.
+        for group, edited in parts:
+            if isinstance(group, Gathered):
+                full = full.index_copy(dim, group.index, edited)
+        parts = [part for part in parts if not isinstance(part[0], Gathered)]
         # Concatenated because a replacement is often a view of ``full``, and
         # writing a tensor into a slice of itself aliases.
         pieces, covered = [], 0
@@ -108,3 +124,32 @@ class VLLMBatcher(Batcher):
         if covered < self.total:
             pieces.append(full.narrow(dim, covered, self.total - covered))
         return torch.cat(pieces, dim=dim)
+
+    def assemble_skip(self, running: Any) -> Any:
+        """Build the full output from skip replacements when a group's rows are `Gathered`.
+
+        The base expects the groups to tile the slab in order, which scattered
+        rows do not. Here the replacements are concatenated in the order their
+        groups were collected and each row is copied to its place in the slab
+        with one ``index_copy``. The groups must cover every token exactly once.
+        """
+        if not isinstance(running, SkipParts) or not any(isinstance(group, Gathered) for group, _ in running.parts):
+            return super().assemble_skip(running)
+        rows = torch.cat([
+            group.index.cpu() if isinstance(group, Gathered) else torch.arange(group[0], group[0] + group[1])
+            for group, _ in running.parts
+        ])
+        if not torch.equal(rows.sort().values, torch.arange(self.total)):
+            raise ValueError(
+                "A batched `.skip()` has to cover every row: skip the module in "
+                "every request, or none: a shared forward can't run for only the "
+                "rows a request left unskipped."
+            )
+        combined = concat([replacement for _, replacement in running.parts])
+
+        def place(tensor: torch.Tensor) -> torch.Tensor:
+            if tensor.shape[0] != self.total:
+                return tensor
+            return torch.empty_like(tensor).index_copy_(0, rows.to(tensor.device), tensor)
+
+        return apply(combined, place, torch.Tensor)
