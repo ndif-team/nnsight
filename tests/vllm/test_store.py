@@ -2,6 +2,7 @@
 
 import os
 import threading
+import time
 
 import pytest
 import torch
@@ -140,6 +141,290 @@ def test_a_write_whose_copy_fails_leaves_the_store_writing(tmp_path, failing):
     assert [record["file"] for record in [first, *after]] == [store.paths[shard] for shard in (0, 1, 0, 1)]
     assert torch.equal(read(first), torch.arange(10.0))
     assert all(torch.equal(read(record), torch.full((500,), float(value))) for value, record in enumerate(after))
+
+
+def _within(seconds, ready):
+    deadline = time.monotonic() + seconds
+    while not ready():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def _finishes(seconds, work):
+    outcome = []
+
+    def run():
+        try:
+            outcome.append(work())
+        except BaseException as error:
+            outcome.append(error)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    assert not thread.is_alive()
+    if isinstance(outcome[0], BaseException):
+        raise outcome[0]
+    return outcome[0]
+
+
+def test_a_watermark_holds_writes_until_they_fill_it_then_writes_them_all(tmp_path):
+    # Half of an eight-block ring: the fourth one-block write crosses it.
+    store = Store(str(tmp_path), capacity=8 * 4096, watermark=0.5)
+    blocks = [torch.randn(1024) for _ in range(8)]
+    where = [store.put(block) for block in blocks[:3]]
+    time.sleep(0.3)
+    assert os.path.getsize(store.paths[0]) == 0 and store.buffered == 3 * 4096
+    where.append(store.put(blocks[3]))
+    _within(5, lambda: os.path.getsize(store.paths[0]) == 4 * 4096 and not store.pending)
+    assert store.buffered == 0 and not store.flushing
+    # The second half-ring is held the same way.
+    where += [store.put(block) for block in blocks[4:7]]
+    time.sleep(0.3)
+    assert os.path.getsize(store.paths[0]) == 4 * 4096
+    where.append(store.put(blocks[7]))
+    _within(5, lambda: os.path.getsize(store.paths[0]) == 8 * 4096 and not store.pending)
+    store.flush()
+    assert records(store.paths[0]) == where
+    assert all(torch.equal(read(record), block) for record, block in zip(where, blocks))
+
+
+@pytest.mark.parametrize("watermark", [0.5, 0.9])
+def test_a_caller_waiting_for_room_has_the_writers_write_below_the_watermark(tmp_path, watermark):
+    store = Store(str(tmp_path), capacity=3 * 4096, shards=2, watermark=watermark)
+    # One, three, two and one blocks: a write the ring cannot take while below the watermark.
+    kinds = [(3, torch.float32), (30, torch.float64), (40, torch.float32), (7, torch.bfloat16)] * 15
+    tensors = [torch.randn(rows, 37, dtype=dtype) for rows, dtype in kinds]
+    where = _finishes(10, lambda: [store.put(tensor) for tensor in tensors])
+    _finishes(10, store.flush)
+    assert store.error is None and store.reserve_waiters == 0
+    assert all(torch.equal(read(record), tensor) for record, tensor in zip(where, tensors))
+
+
+def test_flush_writes_what_the_watermark_holds(tmp_path):
+    store = Store(str(tmp_path), capacity=16 * 4096, shards=2, watermark=0.9)
+    tensors = [torch.randn(5, 3), torch.arange(7), torch.randn(2, 2, dtype=torch.bfloat16)]
+    where = [store.put(tensor) for tensor in tensors]
+    time.sleep(0.3)
+    assert [os.path.getsize(path) for path in store.paths] == [0, 0]
+    _finishes(5, store.flush)
+    assert store.flush_waiters == 0 and [records(path) for path in store.paths] == [where[0::2], where[1::2]]
+    assert all(torch.equal(read(record), tensor) for record, tensor in zip(where, tensors))
+
+
+@pytest.mark.parametrize("watermark", [-0.1, 1.0, float("nan"), float("inf"), float("-inf"), False, True])
+def test_a_watermark_outside_zero_to_one_is_refused(tmp_path, watermark):
+    with pytest.raises(ValueError, match="watermark"):
+        Store(str(tmp_path), watermark=watermark)
+
+
+@pytest.mark.parametrize("waiting", ["for_room", "for_flush"])
+def test_a_writer_failing_under_the_watermark_raises_in_the_caller_it_holds(tmp_path, monkeypatch, waiting):
+    store = Store(str(tmp_path), capacity=4 * 4096, watermark=0.9)
+    gate = threading.Event()
+
+    def full(*args):
+        gate.wait()
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "pwrite", full)
+    # Three of four blocks: below the watermark, so nothing is written yet.
+    store.put(torch.zeros(3 * 1024))
+    if waiting == "for_room":
+        work, waiters = (lambda: store.put(torch.zeros(2 * 1024))), (lambda: store.reserve_waiters)
+    else:
+        work, waiters = store.flush, (lambda: store.flush_waiters)
+    outcome = []
+    caller = threading.Thread(target=lambda: outcome.append(pytest.raises(RuntimeError, work)), daemon=True)
+    caller.start()
+    _within(5, lambda: waiters() == 1)
+    gate.set()
+    caller.join(5)
+    assert not caller.is_alive() and isinstance(outcome[0].value.__cause__, OSError)
+    assert waiters() == 0 and store.staged_bytes == 0
+
+
+def test_a_put_on_a_failed_store_with_room_in_its_ring_raises(tmp_path, monkeypatch):
+    store = Store(str(tmp_path), capacity=4 * 4096)
+
+    def full(*args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "pwrite", full)
+    store.put(torch.zeros(1024))
+    _within(5, lambda: store.error is not None)
+    with pytest.raises(RuntimeError, match="failed") as raised:
+        _finishes(5, lambda: store.put(torch.ones(10)))
+    assert isinstance(raised.value.__cause__, OSError) and len(store.pending) == 1
+
+
+_DIRECT = "-direct"
+
+
+def _direct(file):
+    import fcntl
+
+    return bool(fcntl.fcntl(file, fcntl.F_GETFL) & os.O_DIRECT)
+
+
+@pytest.fixture(params=["tmp_path", "direct"])
+def written_dir(request, tmp_path):
+    """``tmp_path``, or a directory beside this file when its filesystem takes direct I/O."""
+    if request.param == "tmp_path":
+        yield str(tmp_path)
+        return
+    if not hasattr(os, "O_DIRECT"):
+        pytest.skip("os.O_DIRECT is not available")
+    import tempfile
+
+    try:
+        temp = tempfile.TemporaryDirectory(suffix=_DIRECT, dir=os.path.dirname(__file__))
+    except OSError:
+        pytest.skip("test directory is not writable")
+    with temp as directory:
+        try:
+            os.close(os.open(os.path.join(directory, "probe"), os.O_WRONLY | os.O_CREAT | os.O_DIRECT))
+        except OSError:
+            pytest.skip("this filesystem has no direct I/O")
+        yield directory
+
+
+def _counted(monkeypatch, short=None):
+    if not hasattr(os, "pwritev"):
+        pytest.skip("os.pwritev is not available")
+    calls = {"pwrite": [], "pwritev": []}
+    pwrite, pwritev = os.pwrite, os.pwritev
+
+    def counted_pwrite(file, data, offset):
+        calls["pwrite"].append((file, len(data)))
+        return pwrite(file, data, offset)
+
+    def counted_pwritev(file, views, offset):
+        calls["pwritev"].append((file, [len(view) for view in views]))
+        if short is not None:
+            # Whole views up to ``short`` bytes, then the part of the next that fits.
+            left, kept = short, []
+            for view in views:
+                if left > 0:
+                    kept.append(view[:left])
+                    left -= len(kept[-1])
+            views = kept
+        return pwritev(file, views, offset)
+
+    monkeypatch.setattr(os, "pwrite", counted_pwrite)
+    monkeypatch.setattr(os, "pwritev", counted_pwritev)
+    return calls
+
+
+def test_regions_of_one_file_apart_in_the_ring_go_out_in_one_vectored_write(written_dir, monkeypatch):
+    calls = _counted(monkeypatch)
+    store = Store(written_dir, capacity=16 * 4096, shards=2, watermark=0.5)
+    # Eight one-block writes fill half the ring; each file takes every other one.
+    kinds = [(1024, torch.float32), (100, torch.int64), (210, torch.bfloat16), (4096, torch.uint8)] * 2
+    tensors = [torch.randn(size).to(dtype) for size, dtype in kinds]
+    where = [store.put(tensor) for tensor in tensors]
+    _finishes(5, store.flush)
+    assert not written_dir.endswith(_DIRECT) or all(_direct(file) for file in store.files)
+    assert calls["pwrite"] == [] and sorted(calls["pwritev"]) == sorted((file, [4096] * 4) for file in store.files)
+    for path in store.paths:
+        assert [record["offset"] for record in records(path)] == [0, 4096, 8192, 12288]
+        assert os.path.getsize(path) == 4 * 4096
+    assert all(torch.equal(read(record), tensor) for record, tensor in zip(where, tensors))
+
+
+def test_a_short_vectored_write_continues_from_inside_the_view_it_stopped_in(written_dir, monkeypatch):
+    calls = _counted(monkeypatch, short=3 * 4096)
+    store = Store(written_dir, capacity=24 * 4096, shards=2, watermark=0.5)
+    # Six two-block writes fill half the ring: three per file, apart in the ring.
+    kinds = [(2048, torch.float32), (1024, torch.float64), (4096, torch.bfloat16)] * 2
+    tensors = [torch.randn(size).to(dtype) for size, dtype in kinds]
+    where = [store.put(tensor) for tensor in tensors]
+    _finishes(5, store.flush)
+    assert not written_dir.endswith(_DIRECT) or all(_direct(file) for file in store.files)
+    # Three blocks of six: the first view and half the second, then the rest from there.
+    assert calls["pwrite"] == []
+    for file in store.files:
+        assert [views for written, views in calls["pwritev"] if written == file] == [[8192] * 3, [4096, 8192]]
+    assert all(torch.equal(read(record), tensor) for record, tensor in zip(where, tensors))
+
+
+def test_the_watermark_is_read_from_the_environment(tmp_path, monkeypatch):
+    from nnsight.modeling.vllm import store
+
+    monkeypatch.setattr(store, "_store", None)
+    monkeypatch.setenv(store.EXPORT_DIR, str(tmp_path))
+    monkeypatch.setenv(store.EXPORT_BUFFER, str(8 * 4096))
+    monkeypatch.setenv(store.EXPORT_SHARDS, "1")
+    monkeypatch.setenv(store.EXPORT_WB_THRESHOLD, "0.25")
+    assert store._ensure_store(1).threshold == 2 * 4096
+
+
+def test_a_failed_sync_raises_from_flush_after_every_file_has_synced(tmp_path, monkeypatch):
+    store = Store(str(tmp_path), shards=3)
+    store.put(torch.arange(5))
+    synced, fsync = [], os.fsync
+
+    def sync(file):
+        if file == store.files[0]:
+            raise OSError(5, "Input/output error")
+        time.sleep(0.2)
+        synced.append(file)
+        fsync(file)
+
+    monkeypatch.setattr(os, "fsync", sync)
+    with pytest.raises(OSError, match="Input/output"):
+        store.flush()
+    expected = {store.files[1], store.files[2], store.indices[1].fileno(), store.indices[2].fileno()}
+    assert set(synced) == expected and len(synced) == 4
+
+
+@pytest.mark.parametrize("failed", ["before_the_put", "during_the_device_copy"])
+def test_a_device_put_on_a_failed_store_gives_its_staging_back(tmp_path, monkeypatch, failed):
+    if not torch.cuda.is_available():
+        pytest.skip("the device copy needs a GPU")
+    store = Store(str(tmp_path), capacity=8 * 4096, staging=4 * 4096)
+    gate = threading.Event()
+
+    def full(*args):
+        gate.wait()
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "pwrite", full)
+    store.put(torch.zeros(1024))
+
+    def fail():
+        gate.set()
+        _within(5, lambda: store.error is not None)
+
+    class _FailsWhileCopying(torch.Tensor):
+        def clone(self, *args, **kwargs):
+            fail()
+            return super().clone(*args, **kwargs)
+
+    tensor = torch.randn(64, 16, device="cuda")
+    if failed == "before_the_put":
+        fail()
+    else:
+        tensor = tensor.as_subclass(_FailsWhileCopying)
+    with pytest.raises(RuntimeError, match="failed"):
+        store.put(tensor)
+    assert store.staged_bytes == 0 and not store.staged and len(store.pending) == 1
+
+
+def test_device_copies_drain_in_batches_to_several_files_under_a_watermark(tmp_path):
+    if not torch.cuda.is_available():
+        pytest.skip("the drain needs a GPU")
+    store = Store(str(tmp_path), capacity=8 * 4096, staging=64 * 4096, shards=3, watermark=0.5)
+    kinds = [(3, torch.float32), (17, torch.bfloat16), (60, torch.float16), (1, torch.int64)] * 25
+    tensors = [torch.randn(rows, 33, device="cuda").to(dtype) for rows, dtype in kinds]
+    tensors[7] = tensors[7].cpu()  # a host tensor between device ones
+    where = _finishes(20, lambda: [store.put(tensor, key=["gpu", index]) for index, tensor in enumerate(tensors)])
+    _finishes(20, store.flush)
+    assert store.error is None and store.staged_bytes == 0 and store.buffered == 0
+    assert [record["file"] for record in where] == [store.paths[index % 3] for index in range(len(tensors))]
+    for index, (record, tensor) in enumerate(zip(where, tensors)):
+        assert torch.equal(read(record), tensor.cpu())
+        assert torch.equal(read({"key": ["gpu", index]}, str(tmp_path)), tensor.cpu())
 
 
 def test_cpus_are_bound_only_when_known_and_a_refusal_is_ignored(monkeypatch):
