@@ -2,14 +2,15 @@
 
 Every stage runs the whole block. This interleaver serves the modules the
 stage holds as any interleaver does, and for the rest: what its own workers
-are served here goes into the step's outbox (`serving`) and rides vLLM's own
-transfers to the other stages (see `pp_transport`), and what its workers ask
-of other stages is taken from the inbox those transfers fill, in the order
-they ask (`chase`, `serve`). A worker asking for an earlier stage's value is
-answered in place, since that stage's step, and its payload, came before this
-one; a worker asking for a later stage's value parks until that stage's
-values for the step arrive, which is before this stage's next step. Nothing
-is waited for beyond that: a value missing from a step's payload was not
+are served here goes into the step's outbox (`serving`) and reaches the other
+stages forward on vLLM's tensor dictionary and backward point to point over
+`Link` to stages that wait on it (see `pp_transport`), and what its workers
+ask of other stages is taken from the inbox those deliveries fill, in the
+order they ask (`chase`, `serve`). A worker asking for an earlier stage's
+value is answered in place, since that stage's step, and its payload, came
+before this one; a worker asking for a later stage's value parks until that
+stage's values for the step arrive in `sample_tokens`, before this stage's
+next step. Once a step's payload is delivered, a value missing from it was not
 served in that step, and the worker is told so.
 """
 
@@ -29,7 +30,7 @@ from .interleaver import VLLMInterleaver
 from .pp_transport import ERROR, VALUE, Link, RemoteError
 from .vectorized import Handles, Tokens, VectorMediator, _refused
 
-ROUND = "round"  # the last stage has run this step for the request; its values for it are in this payload
+ROUND = "round"  # the last stage has run this step for the request; its ordinal is the request's step count after it
 
 
 def _clone(value: Any) -> Any:
@@ -261,8 +262,10 @@ class PPInterleaver(VLLMInterleaver):
         """The last stage's entries for the earlier ones after a step: what it
         and the stages between served (see `receive` for which those are),
         and a mark per request that the step is done, so a worker waiting for
-        a value of it stops waiting."""
-        entries = self.outbox + self.relayed + [(ROUND, self.local_rank, req, 0, None, None) for req in reqs]
+        a value of it stops waiting. The mark carries how many steps the
+        request has had, so a stage that skipped the exchange on earlier steps
+        (see `_pipeline_exchange_after_sampling`) catches up."""
+        entries = self.outbox + self.relayed + [(ROUND, self.local_rank, req, self.rounds.get(req, 0) + 1, None, None) for req in reqs]
         self.outbox, self.relayed = [], []
         return entries
 
@@ -288,7 +291,7 @@ class PPInterleaver(VLLMInterleaver):
             elif kind == ERROR:
                 self.errors.setdefault(key, {})[provider] = payload
             elif kind == ROUND:
-                self.arrived[req] = self.arrived.get(req, 0) + 1
+                self.arrived[req] = max(self.arrived.get(req, 0), ordinal)
             if forward and (not last or stage > 0):
                 self.relayed.append((kind, stage, req, ordinal, provider, _clone(payload)))
 
@@ -320,6 +323,15 @@ class PPInterleaver(VLLMInterleaver):
         if owner > self.local_rank:
             return step < self.arrived.get(self.workers[mediator].req, 0)
         return step <= self.rounds.get(self.workers[mediator].req, 0)
+
+    def needs_backward(self, mediator: Mediator) -> bool:
+        """Return whether the worker is at a step this stage has already run.
+
+        A worker parked there on a later stage's value takes it from that
+        step's backward payload, so the stage has to receive it; one at a step
+        still ahead takes it from that step's payload instead.
+        """
+        return self._step(mediator) < self.rounds.get(self.workers[mediator].req, 0)
 
     def chase(self, mediator: Mediator) -> None:
         """Answer the worker's requests for other stages' modules as far as possible now.

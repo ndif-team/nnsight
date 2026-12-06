@@ -198,6 +198,8 @@ def _run_rounds(rank, world, rdv):
         for step in range(3):
             stage.fire(B, torch.full((3,), float(step)))
             stage.exchange(src=1, reqs=("r",))
+            # The last stage closes its step after the exchange, as the runner does.
+            stage.interleaver.rounds["r"] = step + 1
         assert not mediator.alive and mediator.lcls["vals"] == [0.0, 3.0, 6.0]
         _sync()
     stage.close()

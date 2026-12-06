@@ -1,34 +1,36 @@
-# Pipeline parallelism on the engine's own transfers
+# Pipeline parallelism: in-band forward, selective backward
 
 How a block written against the whole model runs on a vLLM engine whose
-layers are split across pipeline stages, on the `pp-inband` branch. It keeps
-the two facts `pp-push-design.md` rests on, every rank runs the whole block
-and a request's rounds are visible on every stage, and replaces the wire
-that note describes. The values a block reads no longer travel on a channel
-of nnsight's own; they ride the transfers vLLM already makes every step.
+layers are split across pipeline stages. It keeps the two facts
+`pp-push-design.md` rests on, every rank runs the whole block and a
+request's rounds are visible on every stage, while sequencing all cross-stage
+traffic with the engine's steps: forward values ride the tensor dictionary
+vLLM already sends every step, and backward values travel point to point over
+`Link` only to stages that wait on them.
 
 ## Why
 
-The push branch moved values between stages over a gloo channel of its own:
-a sender and a receive thread per peer, an outbound queue, an inbox, a round
-marker per step so a waiting stage could tell a late value from one that
-would never come, a timeout behind that, and a retirement protocol still
-owed. Two reviews of that branch found their bugs in the lifetimes of that
-channel: a value arriving after its request was retired and being filed
+The push branch moved values between stages over an unsequenced gloo channel
+of its own: a sender and a receive thread per peer, an outbound queue, an
+inbox, a round marker per step so a waiting stage could tell a late value from
+one that would never come, a timeout behind that, and a retirement protocol
+still owed. Two reviews of that branch found their bugs in the lifetimes of
+that channel: a value arriving after its request was retired and being filed
 again, threads holding their last message, replies to a timed-out waiter kept
 forever, one live view pinning a whole batched message. The channel had those
 problems because it knew nothing about the engine's steps or requests, so
 every lifetime had to be rebuilt by hand.
 
-The engine already moves data between stages in both directions, sequenced
-with its steps. Forward, `GPUWorker.execute_model` sends the tensor
-dictionary a stage returns to the next stage (`isend_tensor_dict`: pickled
-metadata on the CPU group, each tensor GPU to GPU), under both the
-multiprocess and the Ray executor. Backward, vLLM returns the sampled token to the earlier
-stages after every step (`PPHandler` in vLLM 0.33; a broadcast in
-`sample_tokens` before that), and `sample_tokens` runs on every stage at that
-point. A block's cross-stage values have exactly these two shapes, so they
-take the same places.
+The engine already moves data between stages in step order. Forward,
+`GPUWorker.execute_model` sends the tensor dictionary a stage returns to the
+next stage (`isend_tensor_dict`: pickled metadata on the CPU group, each
+tensor GPU to GPU), under both the multiprocess and the Ray executor.
+Backward, vLLM calls `sample_tokens` on every stage after every step that ran
+a forward. Sending backward entries point to point over `Link` at that exact
+step boundary keeps the step-scoped lifetime (one message per waiting step,
+sent only to the stages that advertised themselves in that step's forward
+`WAITERS` list, with a step serial checked on receipt) while avoiding any
+backward transfer or barrier on steps where no earlier stage is waiting.
 
 ## The carriers
 
@@ -53,22 +55,39 @@ reaches stage 2 by being re-sent from stage 1 with stage 1's own.
 **Backward.** After the last stage samples, its outbox holds what it served
 this step. vLLM calls `sample_tokens` on every stage for every step that ran
 a forward, in step order, under both schedulers and both executors, so the
-last stage broadcasts the outbox and the `ROUND` marks on the pipeline group
-(`broadcast_tensor_dict`) at the end of its `sample_tokens`, and the earlier
-stages receive it at the end of theirs. The broadcast carries the entries of
-the stages between as well, which the stages before them lack, but not the
-first stage's, which every later stage already got forward. A stage relays a
-copy taken when the entry arrived, since its own copy of the block may change
-the value it was handed in place.
+last stage sends the outbox and the `ROUND` marks at the end of its
+`sample_tokens`, and an earlier stage that waits for them receives them at the
+end of its own. The payload carries the entries of the stages between as
+well, which the stages before them lack, but not the first stage's, which
+every later stage already got forward. A stage relays a copy taken when the
+entry arrived, since its own copy of the block may change the value it was
+handed in place.
 
-On vLLM 0.33's V2 runner this exchange is what orders the steps. The engine
-keeps `pp_size + 1` steps in flight under async scheduling, and vLLM's own
-sampled-token broadcast runs on a side stream and is read `pp_size` steps
-later, so by itself an earlier stage could start a later step before the last
-stage has sampled this one. The earlier stage waits in the exchange until the
-last stage has sampled, so it holds a step's values before its next forward.
-The cost is that the steps in flight no longer overlap (see "Costs and
-limits").
+Only a stage that needs the payload waits for it. When a stage before the
+last ends its forward of a step, it checks whether any of its workers is
+parked on a later stage's value of a step it has run
+(`_stage_needs_backward`): a per-request trace that read a later layer, a
+`batched=True` edit, or a `vectorized=True` edit whose first clean run has
+not yet settled whether the block loops (`Requests.learned`). If one is, it
+adds its rank to a `WAITERS` list in the forward dictionary, which each stage
+passes on. The last stage sends the payload point to point over `Link`'s
+gloo threads (`send_backward`, `recv_backward`) to the stages on that list
+and to no others. A `vectorized=True` edit's worker runs one step of a block
+written for one request, and the last stage reports its saves, so once its
+looping is settled an earlier stage unwinds its parked copy without the
+later stages' values. Each `ROUND` mark carries the request's step count
+after the step, so a stage that skipped the exchange on earlier steps sets
+`arrived` to the right count.
+
+On vLLM 0.33's V2 runner this exchange is what orders a step that a stage
+waits on. The engine keeps `pp_size + 1` steps in flight under async
+scheduling, and vLLM's own sampled-token broadcast runs on a side stream and
+is read `pp_size` steps later, so by itself an earlier stage could start a
+later step before the last stage has sampled this one. The waiting stage
+blocks in the exchange until the last stage has sampled, so it holds a
+step's values before its next forward. A step no stage waits on exchanges
+nothing, and its steps in flight overlap as they do without nnsight (see
+"Costs and limits").
 
 Up to vLLM 0.27 the branch also carried the backward entries through the
 scheduler (`pp_scheduler.py`), for an executor whose earlier stages never ran
@@ -96,26 +115,34 @@ stage's own and are not sent.
 
 ## What a waiting worker does
 
-Nothing is waited for on a channel. A worker's read of an earlier stage's
-module is answered in place, because that stage's step, and its payload,
-came before this one. A read of a later stage's module parks until that
-stage's payload for the step has arrived, which is before this stage's next
-step, and `arrived[request]` counts those payloads. In either case, once the
-payload is in, a value absent from it was not served in that step, and the
-worker is told so at once (`PPInterleaver._take`): either with the owner's
-`ERROR` for that worker, or with a message naming the provider and the step.
-The round markers, the timeouts and the failure messages sent to stop a peer
-from waiting are gone with the waiting.
+A worker's read of an earlier stage's module is answered in place, because
+that stage's step, and its payload, came before this one. A read of a later
+stage's module parks until that stage's payload for the step has arrived,
+which is before this stage's next step: the parked worker is what makes its
+stage name itself under `WAITERS` and wait for the step's backward message
+(see "Backward"). `arrived[request]` is the highest step count a `ROUND` mark
+for the request has carried. In either case, once the payload is in, a value
+absent from it was not served in that step, and the worker is told so at once
+(`PPInterleaver._take`): either with the owner's `ERROR` for that worker, or
+with a message naming the provider and the step.
+
+The one wait is the waiting stage's `recv_backward`, and the last stage always
+answers it. A step whose forward or sampling raised on the last stage sends
+the waiting stages a message with no entries; a backward entry whose payload
+cannot be copied to the host or pickled goes as an `ERROR` for its worker. Each
+backward message carries the step count both ends keep, and a receiver handed
+another step's message raises.
 
 ## What this removed
 
 - The streaming half of `pp_transport.Link`: `publish`, `take`, the inbox,
-  the round table, batching, and `drop`'s bookkeeping. `Link` is now the
-  request-and-reply wire for parameters and module states, which a block asks
-  for in the middle of a forward and cannot get from a step's payload. It
-  keeps the ids someone is still waiting for and drops any other reply, and
-  handles one message per method call so a thread waiting for the next
-  message holds none.
+  the round table, batching, and `drop`'s bookkeeping. `Link` carries two
+  things: the request-and-reply traffic for parameters and module states,
+  which a block asks for in the middle of a forward and cannot get from a
+  step's payload, and the backward messages to the stages that wait on a
+  step (see "Backward"). It keeps the ids someone is still waiting for and
+  drops any other reply, and handles one message per method call so a
+  thread waiting for the next message holds none.
 - `pp_saved.py` and everything built on it: the source analysis for a read
   the block only saves, the marker bound in its place, the per-stage report
   of saves, `pp_fills`, and the merge that filled markers at collect. The
@@ -188,20 +215,19 @@ cost of the transport itself, see "Costs and limits".
 
 ## Costs and limits
 
-- Every decode step, a stage before the last waits in the backward
-  broadcast until the last stage has finished sampling, whether or not
-  anything is sent: `broadcast_tensor_dict` exchanges its header over the
-  CPU group, so the waiting stage's CPU stops there instead of preparing its
-  next step, as it does under vLLM's own GPU-only token broadcast. Measured
-  on Qwen2.5-7B at PP=2 with an empty block, alternating rounds on the same
-  two GPUs, all under `AsyncScheduler`: in-band 45.8 and 36.7 ms per step,
-  the same code with the backward exchange removed 26.2 and 30.5, push 25.9
-  and 33.9. The host's load average was about 3400 on 48 cores, so the size
-  of the gap on a quiet machine is not established. A single forward pass
-  pays it once. Removing it means sending the backward payload only on steps
-  where an earlier stage's copy is waiting on a later stage's value (the
-  stage says so in the forward payload it already sends), which is not
-  implemented.
+- A step on which a stage before the last waits for the backward payload
+  (see "Backward") is not overlapped with the steps after it: the waiting
+  stage's CPU stops in `recv_backward` until the last stage has sampled,
+  instead of preparing its next step. A step with no waiting stage (unhooked
+  traffic, an edit whose reads stay on one stage, a `vectorized=True` edit
+  after its first clean run) exchanges nothing backward. Per decode step on
+  Qwen2.5-0.5B at PP=2 (vLLM 0.33, two H100s, multiprocess executor, 64
+  greedy tokens, median of 5 calls after a warmup, two engine boots each):
+  plain generation of 4 prompts 10.0 ms, of 1 prompt 9.5 to 9.8 ms; a
+  `vectorized=True` edit that reads layer 2 and writes layer 20, after its
+  first run, over 4 prompts 27.3 to 28.6 ms; a per-request trace that reads
+  layer 20 every step, which makes stage 0 wait on every step, 23.0 to
+  23.6 ms.
 
 - Under tensor parallelism vLLM splits any sent tensor whose element count
   divides by the TP size across the TP ranks and gathers it on the other
