@@ -89,3 +89,53 @@ class TestSetDefaultApiKey:
 
         # A fresh load picks the key back up from the persisted file.
         assert Config.load().API.APIKEY == "saved-key"
+
+    def test_env_overrides_are_not_persisted(self, monkeypatch, tmp_path):
+        # NDIF_HOST, NNSIGHT_DEBUG and `-v` apply to the process that sees them.
+        # Saving the key must not pin them in the user file, which would keep
+        # overriding the shipped defaults after the variable is unset.
+        path = tmp_path / "config.yaml"
+        path.write_text(yaml.safe_dump({"API": {"HOST": "http://file-host"}}))
+        monkeypatch.setenv("NNSIGHT_CONFIG", str(path))
+        monkeypatch.delenv("NDIF_API_KEY", raising=False)
+        monkeypatch.setenv("NDIF_HOST", "http://env-host")
+        monkeypatch.setenv("NNSIGHT_DEBUG", "1")
+        monkeypatch.setattr(sys, "argv", ["script.py", "-v"])
+
+        config = Config.load()
+        assert config.API.HOST == "http://env-host"
+        config.set_default_api_key("saved-key")
+
+        saved = yaml.safe_load(path.read_text())
+        assert saved["API"]["APIKEY"] == "saved-key"
+        assert saved["API"]["HOST"] == "http://file-host"
+        assert saved["APP"]["DEBUG"] is False
+
+        monkeypatch.delenv("NDIF_HOST")
+        monkeypatch.delenv("NNSIGHT_DEBUG")
+        monkeypatch.setattr(sys, "argv", ["script.py"])
+        fresh = Config.load()
+        assert fresh.API.HOST == "http://file-host"
+        assert fresh.APP.DEBUG is False
+
+    def test_key_equal_to_env_key_is_persisted(self, monkeypatch, tmp_path):
+        path = tmp_path / "config.yaml"
+        monkeypatch.setenv("NNSIGHT_CONFIG", str(path))
+        monkeypatch.setenv("NDIF_API_KEY", "same-key")
+
+        Config.load().set_default_api_key("same-key")
+
+        assert yaml.safe_load(path.read_text())["API"]["APIKEY"] == "same-key"
+
+    def test_in_process_change_to_overridden_value_is_persisted(
+        self, monkeypatch, tmp_path
+    ):
+        path = tmp_path / "config.yaml"
+        monkeypatch.setenv("NNSIGHT_CONFIG", str(path))
+        monkeypatch.setenv("NDIF_HOST", "http://env-host")
+
+        config = Config.load()
+        config.API.HOST = "http://chosen-host"
+        config.save()
+
+        assert yaml.safe_load(path.read_text())["API"]["HOST"] == "http://chosen-host"
