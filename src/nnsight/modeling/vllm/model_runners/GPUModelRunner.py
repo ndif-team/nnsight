@@ -45,7 +45,7 @@ from ..vectorized import VectorMediator, _StepItems, split
 from ..batching import VLLMBatcher
 from ....intervention.coalesce import Coalescer
 from ..coalesce import COALESCE, coalesce_enabled, tokenwise
-from ..store import EXPORTS
+from ..store import EXPORTS, begin_step
 from ..fragments import VLLMFragments
 from ..interleaver import VLLMInterleaver
 from ..kernel import register_kernels
@@ -978,6 +978,8 @@ class NNsightGPUModelRunner(GPUModelRunner):
         # one place the runner is told it is over.
         if scheduler_output.finished_req_ids:
             self.nnsight_requests.harvest(scheduler_output.finished_req_ids)
+        # Every tensor-parallel rank runs this once per step (see `begin_step`).
+        begin_step()
 
         # The worker runs each block directly as a mediator greenlet, with no Tracer
         # to open a trace scope, so a block's `.save()` would see no trace and raise.

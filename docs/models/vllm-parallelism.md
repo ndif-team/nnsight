@@ -3,7 +3,7 @@ title: vLLM parallelism and architectures
 one_liner: Tensor parallelism is transparent to a block; mixture-of-experts and hybrid trunks on vLLM.
 tags: [models, vllm, tensor-parallel, moe]
 related: [docs/models/vllm.md, docs/models/tensor-parallel.md, docs/models/index.md]
-sources: [src/nnsight/modeling/vllm/fragments.py, src/nnsight/modeling/vllm/batching.py, tests/vllm/test_tensor_parallel.py, tests/vllm/test_moe_batching.py]
+sources: [src/nnsight/modeling/vllm/fragments.py, src/nnsight/modeling/vllm/store.py, src/nnsight/modeling/vllm/batching.py, tests/vllm/test_tensor_parallel.py, tests/vllm/test_moe_batching.py]
 ---
 
 # Parallelism and architectures
@@ -21,6 +21,8 @@ with model.trace("Hello", temperature=0.0):
 `VLLMFragments` (`fragments.py`) gathers a `ColumnParallelLinear`/`RowParallelLinear` shard into the full tensor before your intervention reads it and re-splits on write, so every rank runs the same code on the same complete tensor: `qkv_proj.output`, `gate_up_proj.output`, `o_proj.input` and `down_proj.input` read at their full width; layer outputs and `norm.output` are whole on every rank already. Parameters are not: `layer.weight` is this rank's slice. A fused projection reads in the single-rank layout, `[q | k | v]` or `[gate | up]`, so a slice by head or `gate, up = x.chunk(2, -1)` means what it does at `tensor_parallel_size=1`; a subclass of either (MiniMax-M3's `qkv_proj`, Kimi's `in_proj_qkvgfab`) reads as the ranks' bare concatenation, `[q₀ k₀ v₀ | q₁ k₁ v₁]`. Verified in `tests/vllm/test_tensor_parallel.py`.
 
 Rules for block code under TP: every rank runs the block, so keep control flow rank-independent; a tensor referenced from outside travels with the block to every rank; an in-block `torch.randn` agrees across ranks (vLLM seeds every worker alike). The client-side `print(model)` shows `tp_size=1` whatever you asked for — check `layer._module.weight.shape` inside the block for the real slice.
+
+An export on an engine built with `export_dir` (`module.export()`, `store.export(tensor)`) is written by one rank, the ranks taking turns, and `read` resolves the handle the trace returns whichever rank wrote it. `module.export()` writes the module's `.output`, which is gathered as above, so a sharded linear or `FusedMoE` output is written at its full width whichever rank writes it. A tensor that is not gathered, such as a weight slice or a value computed from one, is written as the rank whose turn it is holds it; every record and handle names that rank (`"rank"`), and `read` raises `ValueError` when the record found under a handle's key has another shape or dtype than the handle. Each worker writes `NNSIGHT_VLLM_EXPORT_SHARDS` files in parallel (default `8 // tensor_parallel_size`, at least 1) out of a pinned host buffer of `NNSIGHT_VLLM_EXPORT_BUFFER` bytes on its GPU's NUMA node (default 4 GiB divided across the ranks, rounded down to a power of two, at least 1 GiB), and holds at most `NNSIGHT_VLLM_EXPORT_STAGING` bytes of device copies waiting for their transfer (default 2 GiB divided across the ranks, at least 1 GiB).
 
 A logit lens goes through the model's own logits path, which gathers the vocab shards; calling `model.lm_head(h)` directly raises `LMHead's weights should be used in the sampler`:
 

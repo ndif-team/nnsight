@@ -33,7 +33,7 @@ import torch
 from ...intervention.eproperty import eproperty
 from ...intervention.serialization import dumps
 from ..mixins.remotable import Remotable
-from .store import EXPORT_DIR
+from .store import EXPORT_DIR, EXPORT_RUN
 
 if TYPE_CHECKING:
     from torch.nn import Module
@@ -107,10 +107,9 @@ class VLLM(Remotable):
         **kwargs: Any,
     ) -> None:
         self.vllm_entrypoint = None
-        # Where the workers write what a block hands to `store.export`. They
-        # read it from the environment, which they inherit.
-        if export_dir is not None:
-            os.environ[EXPORT_DIR] = os.path.abspath(export_dir)
+        # Where the workers write what a block hands to `store.export`; set in
+        # the environment when this engine starts (`_load`).
+        self._export_dir = os.path.abspath(export_dir) if export_dir is not None else None
         self.tokenizer = None
         # Locations a CUDA-graph engine serves, as patterns until dispatch
         # resolves them against the module tree (see `_resolve_taps`). Empty
@@ -460,6 +459,17 @@ class VLLM(Remotable):
         # construction created — never one the caller already had running.
         if self._owns_distributed:
             self._cleanup_distributed()
+
+        # The workers read these from the environment, which they inherit when
+        # the engine below starts them. Set here rather than in `__init__`: a
+        # worker wraps its loaded module in a `VLLM` of its own, which must not
+        # change them, and a second engine built before this one starts must
+        # not change them for this one. The run id names this engine's
+        # tensor-parallel writes apart from another engine's in the same
+        # directory (see `store.put`).
+        if self._export_dir is not None:
+            os.environ[EXPORT_DIR] = self._export_dir
+        os.environ[EXPORT_RUN] = secrets.token_hex(8)
 
         if self._async_engine:
             self.vllm_entrypoint = self._load_async(repo_id, **kwargs)
