@@ -1424,7 +1424,7 @@ images.images[0]  # a PIL image
 
 Reproducibility goes through `seed=`: passed to `generate`, an int seed becomes a reproducible `torch.Generator` — a per-image list for a batch, so each image is independently reproducible — while passing `generator=` directly overrides it. Multi-prompt invokes batch via the `DiffusionBatcher` described in 7.2, which handles the classifier-free-guidance doubling and `num_images_per_prompt` expansion. To run one component's forward on its own rather than the whole pipeline, trace that envoy directly: `with model.unet.trace(sample, timestep, encoder_hidden_states=...):`.
 
-Loading follows the same lazy pattern as the HuggingFace base, but the meta build is assembled component-by-component: a pipeline can't be loaded weightless, so each module component is built from its config on meta while the light components (schedulers, tokenizers, processors) load normally on a real device, and a meta pipeline of the same shape is assembled from them. Resolving each component's class handles the `[library, class_name]` spec in `model_index.json`, including Flax/TF class names (mapped to their PyTorch equivalents) and diffusers pipeline-subpackage components (e.g. a safety checker). Requires the optional `diffusers` package. Full page: [docs/models/diffusion-model.md](docs/models/diffusion-model.md).
+Loading follows the same lazy pattern as the HuggingFace base, but the meta build is assembled component-by-component: a pipeline can't be loaded weightless, so each module component is built from its config on meta while the light components (schedulers, tokenizers, processors) load normally on a real device, and a meta pipeline of the same shape is assembled from them. Resolving each component's class handles the `[library, class_name]` spec in `model_index.json`, including diffusers pipeline-subpackage components (e.g. a safety checker). Requires the optional `diffusers` package. Full page: [docs/models/diffusion-model.md](docs/models/diffusion-model.md).
 
 ### 7.5 VLLM
 
@@ -2186,12 +2186,12 @@ and hands it to `interleave(batcher=...)`, so setting the attribute is all the
 wiring required.
 
 `DiffusionBatcher` (`src/nnsight/modeling/diffusion.py`) is the worked example.
-It reads `num_images_per_prompt` off the trace's forward kwargs, and in `add` it
-records, alongside each invoke's plain group, an *image-expanded* group in the
-repeated batch. Its `_narrow_tensor` then picks the case by the tensor's leading
-dim at run time — an un-expanded activation (`rows == total`) narrows on the
-plain group; an image-repeated one (`rows == image_total`) narrows on the image
-group; a guidance-doubled one (`rows == image_total * 2`) narrows *both* halves
+It reads `num_images_per_prompt` off the trace's forward kwargs and scales each
+invoke's plain group by it into an *image-expanded* group in the repeated batch.
+Its `_narrow_tensor` then picks the case by the tensor's leading dim at run
+time — an un-expanded activation (`rows == total`) narrows on the plain group;
+an image-repeated one narrows on the image group; a guidance-doubled one (twice
+the image-repeated rows) narrows *both* halves
 and concatenates them, so an intervention on `model.unet` reads exactly its
 invoke's rows across the unconditional and conditional passes alike.
 `_widen_tensor` inverts each case, chunking a doubled edit back into its two
