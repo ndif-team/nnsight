@@ -133,11 +133,11 @@ are is fixed by the module's class (`modeling/vllm/coalesce.py`), subclasses inc
 |---|---|
 | `torch.nn.Linear`, `LayerNorm`, `RMSNorm`, `Embedding` | every call |
 | vLLM `ColumnParallelLinear`, `RowParallelLinear`, `VocabParallelEmbedding` (so `qkv_proj`, `gate_up_proj`, `lm_head`), and a LoRA-wrapped linear | every call |
-| vLLM `LogitsProcessor` | every call |
-| vLLM `RMSNorm` | `norm(x)` only; `norm(x, residual)` adds and normalizes in place, so it runs for each request alone |
+| vLLM `LayerNorm`, `LogitsProcessor` | every call |
+| vLLM `RMSNorm`, `GemmaRMSNorm` | `norm(x)` only; given a residual, `RMSNorm` adds and normalizes in place and `GemmaRMSNorm` does on some backends (XPU), so `norm(x, residual)` runs for each request alone |
 
 A module of any other class runs for each request alone: attention, an MLP called as a whole,
-a decoder layer, a pooler, Gemma's `GemmaRMSNorm`. So does a shared call that raises or returns
+a decoder layer, a pooler. So does a shared call that raises or returns
 something that is not one row per input row, and any call with an argument that is neither a
 tensor, a module, nor a plain value.
 
