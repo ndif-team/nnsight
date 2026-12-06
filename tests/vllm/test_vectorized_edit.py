@@ -142,6 +142,17 @@ ACCEPTED = {
     "number_per_request_into_one_token": loop("h[-1] = (h @ direction)[0]"),
     # A list saved inside the loop is that step's, as any other value saved there.
     "list_saved_inside_the_loop": loop("xs = nnsight.save([h[-1].clone()])"),
+    "sae_topk_readout": "top = nnsight.save(list())\n" + loop("acts = (h @ matrix).relu()\nt = acts.topk(3, dim=-1)\ntop.append(t)\nh[:] += (acts * (acts >= t.values[..., -1:])) @ matrix.T"),
+    "head_reshape": loop(f"heads = h.reshape(h.shape[0], 2, {D // 2})\nheads[:, 0] = heads[:, 0] * 0.5\nh[:] = h.view(-1, 2, {D // 2}).flatten(1) + 1"),
+    "head_reshape_unpacked_shape": loop(f"h[:] = h.reshape(*h.shape[:-1], 2, {D // 2}).transpose(1, 2).reshape(h.size(0), -1)"),
+    "mean_ablation_keepdim": loop("h[:] = h - h.mean(dim=0, keepdim=True)"),
+    "cosine_to_last_token_and_direction": "sims = nnsight.save(list())\n"
+    + loop("sims.append(torch.nn.functional.cosine_similarity(h, h[-1], dim=-1))\nh[:] += torch.nn.functional.cosine_similarity(direction, h, dim=-1).unsqueeze(-1) * direction"),
+    "einsum_products": loop("h[:] = torch.einsum('td,dk->tk', h, matrix) + torch.einsum('td,d->t', h, h[-1]).unsqueeze(-1) * torch.einsum('t d, t d -> t', h, h)[:, None]"),
+    "token_statistics": "stats = nnsight.save(list())\n"
+    + loop("stats.append((h.std(dim=0, correction=0), h.var(), h.max(dim=0), h.min(0, True).indices, torch.median(h, dim=-2), h.median(), h.amax(keepdim=True), h.sum(0, True)))"),
+    "stack_normalize_sort": loop("h[:] = torch.stack([torch.nn.functional.normalize(h, dim=-1), h.sort(dim=-1, descending=True).values], dim=-1).sum(-1) + h.argsort(-1)"),
+    "unflatten_on_noncontiguous_columns": loop(f"h[:, ::2] = h[:, ::2].unflatten(-1, (2, {D // 4})).flatten(1) * 2"),
 }
 
 # Blocks outside the form: each is refused, with a message that names what.
@@ -187,6 +198,10 @@ REFUSED = {
     "list_slot_written": ("acc = [0.0]\n" + loop("acc[0] = acc[0] + 1.0"), "Keeping `acc` from one step to the next"),
     "object_attr_written": ("obj = SimpleNamespace(v=0.0)\n" + loop("obj.v = obj.v + 1.0"), "Keeping `obj` from one step to the next"),
     "nested_global_write": ("t = 0.0\ndef bump():\n    global t\n    t = t + 1.0\n" + loop("bump()"), "Keeping `t` from one step to the next"),
+    "topk_over_tokens": (loop("h[:] = h.topk(1, dim=0).values"), "`topk` on a request's tokens"),
+    "reshape_folding_tokens": (loop(f"x = h.reshape(-1, {2 * D})"), "`reshape` on a request's tokens"),
+    "stack_before_the_tokens": (loop("x = torch.stack([h, h], dim=-3)"), "`stack` on a request's tokens"),
+    "einsum_over_tokens": (loop("x = torch.einsum('td,td->d', h, h)"), "`einsum` on a request's tokens"),
 }
 
 
@@ -308,6 +323,275 @@ def test_a_sum_over_the_tokens_of_integers_or_booleans_is_an_int64_and_their_mea
             call(x[:3])
         with pytest.raises(RuntimeError, match=re.escape(str(alone.value))):
             call(Tokens(x.clone(), batch))
+
+
+F = torch.nn.functional
+LENGTHS = [3, 1, 5, 2]  # different lengths, one request of one token
+_seeded = torch.Generator().manual_seed(4)
+STEER, PER_REQUEST, OTHER = (torch.randn(*shape, generator=_seeded) for shape in ((D,), (len(LENGTHS), D), (sum(LENGTHS), D)))
+PROJECTION, HEADS = torch.randn(D, 5, generator=_seeded), torch.randn(2, D // 2, 3, generator=_seeded)
+
+
+def flat_batch():
+    spans = [(sum(LENGTHS[:i]), n) for i, n in enumerate(LENGTHS)]
+    ends = torch.tensor([start + n - 1 for start, n in spans])
+    return SimpleNamespace(size=len(LENGTHS), spans=spans, ends=ends, token_to_req=torch.repeat_interleave(torch.arange(len(LENGTHS)), torch.tensor(LENGTHS)))
+
+
+def each_alone(call, x):
+    """``call`` on the flat rows as a vectorized block runs it, split per request; and on each request's own rows."""
+    batch = flat_batch()
+    other, per_request = Tokens(OTHER.to(x.dtype), batch), Requests(PER_REQUEST.to(x.dtype), batch)
+    got = split(call(Tokens(x.clone(), batch), other, per_request), batch)
+    alone = [call(x[start : start + n].clone(), OTHER[start : start + n].to(x.dtype), PER_REQUEST[i].to(x.dtype)) for i, (start, n) in enumerate(batch.spans)]
+    return got, alone
+
+
+def assert_same(left, right, tolerance):
+    if isinstance(left, torch.Tensor):
+        assert left.shape == right.shape and left.dtype == right.dtype, (left.shape, right.shape, left.dtype, right.dtype)
+        assert torch.allclose(left.double(), right.double(), rtol=tolerance, atol=tolerance, equal_nan=True), (left, right)
+    else:
+        assert type(left) is type(right) and len(left) == len(right), (left, right)
+        for a, b in zip(left, right):
+            assert_same(a, b, tolerance)
+
+
+# Each gives every request what the call gives on its own rows (`x` is one request's `[n, 8]`).
+ROW_WISE = {
+    "topk": lambda x, y, r: x.topk(3),
+    "topk_smallest_positional_dim": lambda x, y, r: torch.topk(x, 2, 1, False),
+    "sort_descending_stable": lambda x, y, r: x.sort(dim=-1, descending=True, stable=True),
+    "argsort": lambda x, y, r: torch.argsort(x, 1),
+    "median_along_features": lambda x, y, r: x.median(-1),
+    "zeros_ones_full_like": lambda x, y, r: (torch.zeros_like(x), torch.ones_like(x, dtype=torch.float16), torch.full_like(x, 2)),
+    "empty_like_shape_and_dtype": lambda x, y, r: torch.zeros_like(torch.empty_like(x, dtype=torch.float64)),
+    "reshape_by_token_count": lambda x, y, r: x.reshape(x.shape[0], 2, D // 2),
+    "view_by_token_count_tuple": lambda x, y, r: x.view((x.size(0), -1, 2)),
+    "torch_reshape_unpacked_shape": lambda x, y, r: torch.reshape(x, (*x.shape[:-1], 2, D // 2)),
+    "view_minus_one": lambda x, y, r: x.view(-1, 2, D // 2),
+    "reshape_minus_one_and_back": lambda x, y, r: x.reshape(-1, 2, D // 2).reshape(-1, D),
+    "flatten_and_unflatten": lambda x, y, r: (x.unflatten(-1, (2, -1)).flatten(1), torch.flatten(x.unflatten(1, (2, D // 2)), -2)),
+    "stack_after_the_tokens": lambda x, y, r: (torch.stack([x, y], dim=-1), torch.stack((x, x * 2), 1)),
+    "segment_sum_amax_amin": lambda x, y, r: (x.sum(0, True), x.sum(dim=None, keepdim=True), x.amax(dim=-2, keepdim=True), x.amin(keepdim=True), torch.sum(x, 0)),
+    "segment_max_min_with_indices": lambda x, y, r: (x.max(dim=0), x.min(-2, keepdim=True), torch.max(x, 0, True), x.max(), x.min()),
+    "segment_median": lambda x, y, r: (x.median(dim=0), x.median(-2, keepdim=True), x.median()),
+    "segment_amax_amin_of_booleans": lambda x, y, r: (
+        (b := x > x[:1]).amax(0),
+        b.amin(dim=0, keepdim=True),
+        b.amax(),
+        b.amin(keepdim=True),
+        b.amax(-2, False),
+    ),
+    "elementwise_max_min": lambda x, y, r: (torch.max(x, y), x.max(r), torch.min(x, r), x.min(other=y), torch.max(r, x), torch.min(x, STEER.to(x.dtype)), x.max(1)),
+    "one_number_per_token": lambda x, y, r: (
+        (v := x[:, 0]).sum(0, True),
+        v.max(0, True),
+        v.median(0, True),
+        v.amin(),
+        torch.stack([v, v * 2], 1),
+        v.reshape(v.shape[0], 1),
+        v.view(-1),
+    ),
+}
+ROW_WISE_FLOAT = {
+    "normalize": lambda x, y, r: (F.normalize(x, dim=-1), F.normalize(x), F.normalize(x, 1.0, 1)),
+    "cosine_similarity_per_request_constant_and_tokens": lambda x, y, r: (
+        F.cosine_similarity(x, r, dim=-1),
+        torch.cosine_similarity(r, x, 1),
+        F.cosine_similarity(STEER.to(x.dtype), x, dim=-1),
+        F.cosine_similarity(x, y, dim=1, eps=1e-6),
+        F.cosine_similarity(x, x[-1], dim=-1),
+        F.cosine_similarity(x, x[-1:], dim=-1),
+    ),
+    "einsum": lambda x, y, r: (
+        torch.einsum("td,dk->tk", x, PROJECTION.to(x.dtype)),
+        torch.einsum("td,d->t", x, r),
+        torch.einsum("d,td->t", r, x),
+        torch.einsum("t d , t d -> t", x, y),
+        torch.einsum("thd,hdk->thk", x.reshape(-1, 2, D // 2), HEADS.to(x.dtype)),
+        torch.einsum("td->t", x),
+        torch.einsum("ad,dk", x, PROJECTION.to(x.dtype)),  # implicit output: "ak"
+        torch.einsum("td,dk->tk", [x, PROJECTION.to(x.dtype)]),
+    ),
+    "segment_mean_with_dtype": lambda x, y, r: (x.mean(dim=0, keepdim=True), x.mean(), x.sum(0, dtype=torch.float64), x.mean(dtype=torch.float32)),
+    "segment_std_var": lambda x, y, r: tuple(
+        call
+        for dim in (0, -2, None)
+        for keepdim in (False, True)
+        for call in (x.std(dim=dim, keepdim=keepdim), x.var(dim=dim, keepdim=keepdim, correction=0), x.var(dim, False, keepdim), x.std(dim, correction=2.5))
+    ),
+    "mean_ablation": lambda x, y, r: x - x.mean(dim=0, keepdim=True),
+    # One or two tokens with a correction of their count or more give NaN or inf, as alone.
+    "segment_std_var_corrections": lambda x, y, r: tuple(
+        call
+        for correction in (True, False, -1, 1 / 3, 1, 2, 5)
+        for call in (x.std(0, correction=correction), x.var(correction=correction), x.var(0, keepdim=True, correction=correction))
+    ),
+    "one_number_per_token_std_var": lambda x, y, r: ((v := x[:, 0]).std(keepdim=True), v.var(0, True, True), v.std(0)),
+    "view_as_a_dtype_of_the_same_size": lambda x, y, r: x.view(torch.int32 if x.dtype is torch.float32 else torch.int16),
+    "einsum_trace_scalar_and_implicit_capital": lambda x, y, r: (
+        torch.einsum("tii->t", x[:, :4].reshape(-1, 2, 2)),
+        torch.einsum("td,->td", x, r[0]),
+        torch.einsum("Td,dk", x, PROJECTION.to(x.dtype)),  # implicit output: "Tk", capitals sort first
+    ),
+}
+
+
+def layouts(dtype):
+    torch.manual_seed(0)
+    total = sum(LENGTHS)
+    if dtype is torch.int64:
+        plain = torch.randint(-3, 4, (total, D))
+    else:
+        plain = (torch.randn(total, D) * 3 + 100).to(dtype)  # a large mean, which a one-pass variance loses
+    ties = plain.clone()
+    ties[:, 3] = ties[:, 2]
+    ties[4:6] = ties[3]
+    layouts = {"plain": plain, "ties": ties, "noncontiguous": torch.stack([plain, ties], -1).flatten(1)[:, ::2]}
+    if dtype.is_floating_point:
+        nans = plain.clone()
+        nans[0, 1] = nans[5, 2] = nans[6, 2] = float("nan")
+        layouts["nans"] = nans
+    return layouts
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.int64], ids=str)
+@pytest.mark.parametrize("name", [*ROW_WISE, *ROW_WISE_FLOAT])
+def test_a_row_wise_call_or_token_statistic_gives_each_request_what_it_gets_alone(name, dtype):
+    if name in ROW_WISE_FLOAT and not dtype.is_floating_point:
+        pytest.skip("a floating-point call")
+    call = {**ROW_WISE, **ROW_WISE_FLOAT}[name]
+    # Sums in another order round differently: a few float32 ulps of the inputs' ~100.
+    tolerance = {torch.bfloat16: 2e-2, torch.float32: 1e-4}.get(dtype, 0)
+    for layout, x in layouts(dtype).items():
+        got, alone = each_alone(call, x)
+        for part, own in zip(got, alone):
+            assert_same(part, own, tolerance)
+
+
+# Each would compute across a request's tokens, or folds them: refused, not run.
+REFUSED_ON_TOKENS = {
+    "topk_over_tokens": lambda x: x.topk(1, dim=0),
+    "sort_over_tokens": lambda x: x.sort(0),
+    "argsort_over_tokens": lambda x: x.argsort(dim=-2),
+    "normalize_over_tokens": lambda x: F.normalize(x, dim=0),
+    "cosine_similarity_over_tokens": lambda x: F.cosine_similarity(x, STEER, dim=-2),
+    "topk_of_one_number_per_token": lambda x: x[:, 0].topk(1),
+    "sort_of_one_number_per_token": lambda x: x[:, 0].sort(),
+    "normalize_of_one_number_per_token": lambda x: F.normalize(x[:, 0], dim=-1),
+    "cosine_similarity_of_one_number_per_token": lambda x: F.cosine_similarity(x[:, 0], x[:, 1], dim=-1),
+    "stack_before_the_tokens": lambda x: torch.stack([x, x]),
+    "stack_before_the_tokens_negative": lambda x: torch.stack([x, x], dim=-3),
+    "reshape_folding_pairs_of_tokens": lambda x: x.reshape(-1, 2 * D),
+    "reshape_splitting_a_token": lambda x: x.reshape(-1, D // 2),
+    "reshape_by_a_computed_count": lambda x: x.reshape(x.shape[0] + 1, 2, D // 2),
+    "reshape_with_two_inferred_sizes": lambda x: x.view(-1, -1, 2),
+    "flatten_into_the_tokens": lambda x: x.view(-1, 2, D // 2).flatten(0, 1),
+    "unflatten_the_tokens": lambda x: x.unflatten(0, (1, -1)),
+    "einsum_contracting_tokens": lambda x: torch.einsum("td,td->d", x, x),
+    "einsum_summing_tokens": lambda x: torch.einsum("td->d", x),
+    "einsum_implicit_contracting_tokens": lambda x: torch.einsum("td,td", x, x),
+    "einsum_implicit_output_with_a_letter_before_the_tokens": lambda x: torch.einsum("td,dk", x, PROJECTION),  # "kt"
+    "einsum_token_letter_on_a_constant": lambda x: torch.einsum("td,tk->dk", x, PROJECTION),
+    "einsum_tokens_moved": lambda x: torch.einsum("td->dt", x),
+    "einsum_ellipsis": lambda x: torch.einsum("t...->t", x),
+    "einsum_per_request_value_with_a_token_axis": lambda x: torch.einsum("td,td->t", x, Requests(torch.randn(len(LENGTHS), 3, D), x.batch)),
+    "einsum_token_letter_repeated": lambda x: torch.einsum("tt->t", x),
+    "einsum_implicit_output_with_a_capital_before_the_tokens": lambda x: torch.einsum("tD,Dk", x, PROJECTION),  # "kt"
+    "einsum_empty_output": lambda x: torch.einsum("td->", x),
+    "view_as_a_smaller_dtype": lambda x: x.view(torch.float16),
+    "amax_of_complex": lambda x: x.to(torch.complex64).amax(0),
+    "amin_of_complex_without_a_dim": lambda x: x.to(torch.complex64).amin(),
+    "std_with_a_nan_correction": lambda x: x.std(0, correction=float("nan")),
+    "var_with_an_infinite_correction": lambda x: x.var(correction=float("inf")),
+    "var_with_a_negative_infinite_correction": lambda x: x.var(0, correction=-float("inf")),
+    **{f"{name}_with_dtype": lambda x, name=name: getattr(x, name)(0, dtype=torch.float64) for name in ("max", "min", "amax", "amin", "std", "var", "median")},
+    "sum_to_complex32": lambda x: x.sum(0, dtype=torch.complex32),
+    "mean_to_complex32": lambda x: x.mean(dtype=torch.complex32),
+    "segment_sum_with_a_bool_dim": lambda x: x.sum(False),
+    "segment_max_with_a_bool_dim": lambda x: x.max(False),
+    "softmax_with_a_float_dim": lambda x: x.softmax(1.0),
+    "topk_with_a_bool_dim": lambda x: x.topk(1, True),
+}
+
+
+@torch.inference_mode()  # as the engine runs a step
+@pytest.mark.parametrize("change", ["n += 1", "n[...] = 999", "m = n.view(-1)\nm += 1"], ids=["added_to", "assigned_into", "through_a_view"])
+def test_a_token_count_changed_in_place_is_not_a_token_count(change):
+    x = Tokens(torch.randn(sum(LENGTHS), D), flat_batch())
+    x.reshape(x.shape[0], 2, D // 2)
+    n = x.shape[0]
+    exec(change, {}, {"n": n})
+    with pytest.raises(NotVectorizable):
+        x.reshape(n, 2, D // 2)
+    with pytest.raises(NotVectorizable):
+        x.view(n, -1)
+
+
+@torch.inference_mode()
+def test_a_token_count_of_another_steps_tokens_is_not_a_token_count():
+    x, other = (Tokens(torch.randn(sum(LENGTHS), D), flat_batch()) for _ in range(2))
+    with pytest.raises(NotVectorizable):
+        x.reshape(other.shape[0], 2, D // 2)
+
+
+def test_a_fractional_correction_keeps_float64_digits():
+    x = torch.randn(sum(LENGTHS), D, dtype=torch.float64, generator=torch.Generator().manual_seed(2))
+    got, alone = each_alone(lambda x, y, r: (x.var(0, correction=1 / 3), x.std(correction=1 / 3)), x)
+    for part, own in zip(got, alone):
+        assert_same(part, own, 1e-13)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="moves a CUDA value to the CPU")
+def test_a_value_moved_off_the_engines_device_still_combines_per_request():
+    batch = flat_batch()
+    batch.token_to_req, batch.ends = batch.token_to_req.cuda(), batch.ends.cuda()
+    x = torch.randn(sum(LENGTHS), D, device="cuda")
+    calls = (
+        lambda h: h.cpu().sum(0),
+        lambda h: h.cpu() + h[-1].cpu(),
+        lambda h: h.cpu()[-1],
+        lambda h: h.cpu()[0] + h.cpu(),
+        lambda h: torch.einsum("td,d->t", h.cpu(), h[-1].cpu()),
+    )
+    for call in calls:
+        got = split(call(Tokens(x.clone(), batch)), batch)
+        for part, (start, n) in zip(got, batch.spans):
+            own = call(x[start : start + n])
+            assert part.device.type == "cpu"
+            assert_same(part, own, 1e-5)
+
+
+@pytest.mark.parametrize("name", REFUSED_ON_TOKENS)
+def test_a_call_across_a_requests_tokens_is_refused(name):
+    with pytest.raises(NotVectorizable):
+        REFUSED_ON_TOKENS[name](Tokens(torch.randn(sum(LENGTHS), D), flat_batch()))
+
+
+# Each raises on a request's own rows: the same error, not a refusal or a result.
+PYTORCH_ERRORS = {
+    "view_of_a_layout_that_cannot_take_it": lambda x: x.unflatten(-1, (2, D // 2)).transpose(1, 2).view(-1, D),
+    "view_by_token_count_of_that_layout": lambda x: x.unflatten(-1, (2, D // 2)).transpose(1, 2).view(x.shape[0], D),
+    "topk_along_a_dim_out_of_range": lambda x: x.topk(1, dim=2),
+    "stack_along_a_dim_out_of_range": lambda x: torch.stack([x, x], dim=3),
+    "normalize_default_dim_of_one_number_per_token": lambda x: F.normalize(x[:, 0]),
+    "std_of_integers": lambda x: x.long().std(dim=0),
+    "mean_to_an_integer_dtype": lambda x: x.mean(0, dtype=torch.long),
+    "median_keepdim_without_a_dim": lambda x: x.median(keepdim=True),
+    "stack_with_a_bool_dim": lambda x: torch.stack([x, x], True),
+    **{f"{name}_of_no_elements_without_a_dim": lambda x, name=name: getattr(x[:, :0], name)() for name in ("max", "min", "amax", "amin")},
+}
+
+
+@pytest.mark.parametrize("name", PYTORCH_ERRORS)
+def test_a_call_pytorch_refuses_on_a_requests_rows_raises_pytorchs_own_error(name):
+    x = torch.randn(sum(LENGTHS), D)
+    with pytest.raises(Exception) as alone:
+        PYTORCH_ERRORS[name](x[:3])
+    with pytest.raises(type(alone.value), match=re.escape(str(alone.value))):
+        PYTORCH_ERRORS[name](Tokens(x, flat_batch()))
 
 
 def test_a_named_tuple_is_split_into_one_named_tuple_per_request():
@@ -702,6 +986,43 @@ def test_a_vectorized_edit_on_a_live_engine_matches_per_request(vllm_gpt2_uncach
             assert torch.allclose(a, b, atol=1e-3)
 
 
+@torch.no_grad()
+def test_head_reshape_topk_and_mean_ablation_on_a_live_engine_match_per_request(vllm_gpt2_uncached):
+    model = vllm_gpt2_uncached
+    prompts = ["The Eiffel Tower is in", "Hello", "A long time ago in a galaxy far away"]
+    heads, width = model.config.n_head, model.config.n_embd // model.config.n_head
+
+    def generate():
+        outputs = model.generate(prompts, max_tokens=3, temperature=0.0, ignore_eos=True)
+        return outputs, [list(output.outputs[0].token_ids) for output in outputs]
+
+    runs = []
+    for vectorized in (False, True):
+        # Installing runs `Registration.check` on the engine; a refused block raises here.
+        with model.edit(vectorized=vectorized) as (tracer, edit):
+            top = nnsight.save([])
+            for step in tracer.all():
+                h = model.transformer.h[5].output
+                h.reshape(h.shape[0], heads, width)[:, 0] = 0.0
+                h[:] = h - 0.5 * h.mean(dim=0, keepdim=True)
+                late = model.transformer.h[8].output.view(-1, heads, width).norm(dim=-1).topk(3, dim=-1)
+                top.append((late.values.clone(), late.indices.clone()))
+        try:
+            runs.append(generate())
+        finally:
+            edit.clear()
+
+    (reference, ref_tokens), (outputs, tokens) = runs
+    assert tokens == ref_tokens
+    assert tokens != generate()[1]  # the edit changed the generation
+    for ref, out in zip(reference, outputs):
+        assert len(out.saves["top"]) == 3
+        for (ref_values, ref_indices), (values, indices) in zip(ref.saves["top"], out.saves["top"]):
+            assert torch.equal(ref_indices, indices)
+            # The engine runs in bfloat16: a mean summed in another order can round one ulp (2^-8) apart.
+            assert torch.allclose(ref_values.float(), values.float(), rtol=1e-2)
+
+
 def test_a_block_outside_the_form_is_refused_when_installed_and_taken_off(vllm_gpt2_uncached):
     model = vllm_gpt2_uncached
     with pytest.raises(RuntimeError, match="NotVectorizable: A Python value"):
@@ -777,14 +1098,14 @@ def test_every_place_nnsight_acts_for_the_running_block_has_a_decision():
 
 
 ACCEPTED_ON_TOKENS = [
-    'abs', 'acos', 'acosh', 'add', 'all', 'amax', 'amin', 'aminmax', 'angle', 'any', 'argmax', 'argmin', 'asin', 'asinh', 'atan', 'atan2', 'atanh',
+    'abs', 'acos', 'acosh', 'add', 'all', 'amax', 'amin', 'aminmax', 'angle', 'any', 'argmax', 'argmin', 'argsort', 'asin', 'asinh', 'atan', 'atan2', 'atanh',
     'bfloat16', 'bool', 'ceil', 'clamp', 'clamp_max', 'clamp_min', 'clip', 'clone', 'conj', 'conj_physical', 'contiguous', 'copysign', 'cos', 'cosh',
     'count_nonzero', 'cpu', 'deg2rad', 'dequantize', 'detach', 'digamma', 'div', 'double', 'eq', 'erf', 'erfc', 'erfinv', 'exp', 'exp2', 'expm1',
     'flatten', 'float', 'float_power', 'floor', 'fmax', 'fmin', 'fmod', 'frac', 'frexp', 'ge', 'gt', 'half', 'hardshrink', 'heaviside', 'hypot', 'i0',
     'igamma', 'igammac', 'index', 'int', 'isfinite', 'isinf', 'isnan', 'isneginf', 'isposinf', 'ldexp', 'le', 'lgamma', 'log', 'log10', 'log1p',
     'log2', 'log_softmax', 'logaddexp', 'logaddexp2', 'logical_and', 'logical_not', 'logical_or', 'logical_xor', 'logit', 'logsumexp', 'long', 'lt',
-    'matmul', 'max', 'maximum', 'mean', 'min', 'minimum', 'module_load', 'mul', 'mvlgamma', 'nan_to_num', 'nansum', 'narrow', 'ne', 'neg',
+    'matmul', 'max', 'maximum', 'mean', 'median', 'min', 'minimum', 'module_load', 'mul', 'mvlgamma', 'nan_to_num', 'nansum', 'narrow', 'ne', 'neg',
     'nextafter', 'norm', 'permute', 'polygamma', 'positive', 'pow', 'prod', 'rad2deg', 'reciprocal', 'relu', 'remainder', 'reshape', 'resolve_conj',
-    'resolve_neg', 'round', 'rsqrt', 'select', 'sgn', 'sigmoid', 'sign', 'signbit', 'sin', 'sinc', 'sinh', 'softmax', 'sqrt', 'square', 'squeeze',
-    'std', 'sub', 'sum', 'tan', 'tanh', 'to', 'true_divide', 'trunc', 'unfold', 'unsqueeze', 'var', 'view', 'xlogy',
+    'resolve_neg', 'round', 'rsqrt', 'select', 'sgn', 'sigmoid', 'sign', 'signbit', 'sin', 'sinc', 'sinh', 'softmax', 'sort', 'sqrt', 'square', 'squeeze',
+    'std', 'sub', 'sum', 'tan', 'tanh', 'to', 'topk', 'true_divide', 'trunc', 'unfold', 'unsqueeze', 'var', 'view', 'xlogy',
 ]

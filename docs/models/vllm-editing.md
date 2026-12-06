@@ -161,11 +161,20 @@ with model.edit(vectorized=True) as (tracer, edit):
 The block must be straight-line code over the request's values. In the block:
 
 - A value of a request's tokens takes calls that treat each token alone
-  (pointwise ops, dtype conversions, reductions and `softmax` along a non-token
-  dim, `x @ constant`, `torch.cat` along a non-token dim), `x[0]`, `x[-1]`,
-  `x[:1]`, `x[-1:]`, `sum`/`mean`/`amax`/`amin` over the tokens, and calls of
-  token-wise modules (linear layers, norms, embeddings, a module attached with
-  `rows="token"`).
+  (pointwise ops, dtype conversions, `zeros_like`/`ones_like`/`full_like`/`empty_like`,
+  `x @ constant`, and along a non-token dim: reductions, `softmax`, `topk`,
+  `sort`, `argsort`, `median`, `F.normalize`, `F.cosine_similarity`,
+  `torch.cat`, `torch.stack`, `flatten`, `unflatten`), `torch.einsum` whose
+  token letter comes first in every per-token operand and in the output
+  (`"td,dk->tk"`, `"td,d->t"`), a reshape or view whose first entry is
+  `x.shape[0]` or `-1` and whose rest holds one token's elements
+  (`x.reshape(x.shape[0], H, D_h)`, `x.view(-1, H, D_h)`), `x[0]`, `x[-1]`,
+  `x[:1]`, `x[-1:]`, `sum`/`mean`/`amax`/`amin`/`max`/`min`/`std`/`var`/`median`
+  over the tokens (`dim=0` or no dim, with `keepdim` wherever PyTorch takes
+  it, so `h - h.mean(dim=0, keepdim=True)` works; `sum`/`mean`/`max`/`min`
+  take it only with a dim), elementwise `torch.max(a, b)`/`torch.min(a, b)`,
+  and calls of token-wise modules
+  (linear layers, norms, embeddings, a module attached with `rows="token"`).
 - A choice per request is `torch.where(condition, a, b)`, not `if`; `float(x)`,
   `.item()` branches, `len(x)` and other token positions are refused.
 - Nothing carries from one step to the next except a list saved above the
