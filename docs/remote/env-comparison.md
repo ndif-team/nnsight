@@ -97,7 +97,7 @@ remote = ndif.get_remote_env(force_refresh=True)   # re-fetch after the server u
 
 ## Common mismatches and fixes
 
-- **nnsight / torch / transformers**: `pip install <pkg>==<remote-version>`. torch versions affect tensor pickling and dtype handling; transformers releases change module structure, so a block that references modules absent server-side fails with an `AttributeError` from the worker. Pin to the server's version, or ask in https://discuss.ndif.us/ whether the server can be upgraded.
+- **nnsight / torch / transformers**: `pip install <pkg>==<remote-version>`. torch versions affect tensor pickling and dtype handling; transformers releases change module structure, so a block that references modules absent server-side fails with an `AttributeError` from the worker. Pin to the server's version, or ask on the [Discord](https://discord.gg/6uFJmCSwW7) whether the server can be upgraded.
 - **Local-only packages** (version `"local"`, or not on the server): candidates for `nnsight.register(...)` — see [register-local-modules.md](./register-local-modules.md).
 
 ## Gotchas
@@ -110,4 +110,4 @@ remote = ndif.get_remote_env(force_refresh=True)   # re-fetch after the server u
 
 - [register-local-modules.md](./register-local-modules.md) — fix `ModuleNotFoundError` for local-only modules.
 - [ndif-overview.md](./ndif-overview.md) — what's executed where.
-- https://discuss.ndif.us/ — request server-side updates.
+- https://discord.gg/6uFJmCSwW7 — request server-side updates.

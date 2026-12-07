@@ -777,6 +777,13 @@ class TestDevice:
     def test_to_returns_self_for_chaining(self, envoy):
         assert envoy.to("cpu") is envoy
 
+    def test_to_takes_what_module_to_takes(self, envoy):
+        # Keywords and a device + dtype pair reach torch's `Module.to`.
+        assert envoy.to(dtype=torch.float64) is envoy
+        assert all(p.dtype == torch.float64 for p in envoy._module.parameters())
+        assert envoy.to("cpu", torch.float16, non_blocking=True) is envoy
+        assert all(p.dtype == torch.float16 for p in envoy._module.parameters())
+
     def test_cpu_returns_self(self, envoy):
         assert envoy.cpu() is envoy
 

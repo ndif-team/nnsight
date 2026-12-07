@@ -90,6 +90,95 @@ correctly without it. Clone only when you will also modify the source tensor.
 
 ## Variations
 
+### Find named tokens and align shifted prompts
+
+Use a fast tokenizer to find tokens that overlap a named substring. Pass the
+same encoding's token IDs to the model. Occurrences are zero-indexed and
+non-overlapping.
+
+```python
+def positions_for(tokenizer, prompt, substring, occurrence=0):
+    end = 0
+    for _ in range(occurrence + 1):
+        start = prompt.index(substring, end)
+        end = start + len(substring)
+
+    encoding = tokenizer(
+        prompt, return_offsets_mapping=True, return_special_tokens_mask=True
+    )
+    positions = [
+        index
+        for index, ((left, right), special) in enumerate(
+            zip(encoding.offset_mapping, encoding.special_tokens_mask, strict=True)
+        )
+        if not special and left < right and left < end and start < right
+    ]
+    return encoding.input_ids, positions
+
+
+def align_prompt_ids(clean_ids, corrupt_ids):
+    """Return (clean, corrupt) pairs and the two skipped half-open ranges."""
+    prefix = 0
+    for clean_id, corrupt_id in zip(clean_ids, corrupt_ids):
+        if clean_id != corrupt_id:
+            break
+        prefix += 1
+
+    clean_end, corrupt_end = len(clean_ids), len(corrupt_ids)
+    while (
+        clean_end > prefix
+        and corrupt_end > prefix
+        and clean_ids[clean_end - 1] == corrupt_ids[corrupt_end - 1]
+    ):
+        clean_end -= 1
+        corrupt_end -= 1
+
+    pairs = [(index, index) for index in range(prefix)]
+    pairs.extend(
+        zip(range(clean_end, len(clean_ids)), range(corrupt_end, len(corrupt_ids)))
+    )
+    return pairs, (prefix, clean_end), (prefix, corrupt_end)
+```
+
+The alignment skips the changed middle. Here we patch the aligned `" is"`
+token after the subjects. Separate traces keep both sequences unpadded.
+
+```python
+from nnsight import save
+
+clean_prompt = "The capital of Germany is"
+corrupt_prompt = "The capital of the United States is"
+clean_ids, clean_subject = positions_for(model.tokenizer, clean_prompt, "Germany")
+corrupt_ids, corrupt_subject = positions_for(
+    model.tokenizer, corrupt_prompt, "the United States"
+)
+pairs, clean_skipped, corrupt_skipped = align_prompt_ids(clean_ids, corrupt_ids)
+print("skipped token ranges", clean_skipped, corrupt_skipped)
+
+source, dest = next(
+    (source, dest)
+    for source, dest in pairs
+    if source > clean_subject[-1] and dest > corrupt_subject[-1]
+)
+layer = 9
+berlin = model.tokenizer.encode(" Berlin", add_special_tokens=False)[0]
+
+with model.trace(corrupt_ids):
+    baseline = save(model.lm_head.output[0, -1, :])
+with model.trace(clean_ids):
+    donor = save(model.transformer.h[layer].output[:, source, :].detach())
+with model.trace(corrupt_ids):
+    model.transformer.h[layer].output[:, dest, :] = donor
+    patched = save(model.lm_head.output[0, -1, :])
+
+print(f"P(Berlin): {baseline.softmax(-1)[berlin]:.4f} → {patched.softmax(-1)[berlin]:.4f}")
+```
+
+```text
+skipped token ranges (3, 4) (3, 6)
+P(Berlin): 0.0007 → 0.0544
+```
+
 ### Sweep over layers
 
 ```python

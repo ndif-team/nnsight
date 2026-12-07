@@ -299,7 +299,7 @@ class InterleavingTracer(Tracer):
         # through self.tracer.batcher while the body runs to collect invokes.
         interleaver = self.envoy.interleaver
         # The model picks its batcher class (diffusion doubles for guidance);
-        # the trace's forward kwargs (num_images_per_prompt, ...) reach it there.
+        # the trace's forward kwargs reach it there.
         self.batcher = self.envoy._batcher_class(self.envoy, self.kwargs)
         try:
             # Is there actual input data, or only params? _batch_size reports the

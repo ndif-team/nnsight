@@ -5,13 +5,11 @@ the two run modes (both run the whole pipeline; ``trace`` defaults to one denois
 step, ``generate`` to the pipeline's default), running a single component directly
 (``model.unet.trace(...)``), reading and modifying activations, ``seed=``
 reproducibility, multi-prompt batching via ``DiffusionBatcher``
-(classifier-free-guidance doubling and ``num_images_per_prompt``), and
-``automodel=`` — the diffusers class the weights load through, which is what
-reaches a task other than the one the repo declares.
+(classifier-free-guidance doubling and ``num_images_per_prompt``),
+``task=``, which loads the weights for a task other than the one the repo
+declares, the load kwargs, and quantization names in ``dtype=``.
 """
 
-
-from types import SimpleNamespace
 
 import nnsight
 import pytest
@@ -20,12 +18,9 @@ import torch
 pytest.importorskip("diffusers")
 
 import numpy
+from diffusers import DDIMScheduler, StableDiffusionPipeline
 
-from nnsight.modeling.diffusion import (
-    DiffusionBatcher,
-    DiffusionModel,
-    _resolve_component_class,
-)
+from nnsight.modeling.diffusion import DiffusionModel
 
 REPO = "hf-internal-testing/tiny-stable-diffusion-torch"
 PROMPT = "a photo of a cat"
@@ -67,48 +62,6 @@ def _mask(box=(16, 16, 48, 48)):
     return mask
 
 
-# Each `AutoPipelineFor*` that reaches a task on this repo's architecture
-# (stable-diffusion), the concrete class it picks, and the extra inputs that task
-# takes — built per call, since the pipelines consume the image. The fourth Auto
-# class, `AutoPipelineForText2Audio`, has no entry for this architecture and is
-# covered by `TestText2Audio`.
-AUTO_TASKS = [
-    ("AutoPipelineForText2Image", "StableDiffusionPipeline", dict),
-    (
-        "AutoPipelineForImage2Image",
-        "StableDiffusionImg2ImgPipeline",
-        lambda: dict(image=_grey(), strength=0.6),
-    ),
-    (
-        "AutoPipelineForInpainting",
-        "StableDiffusionInpaintPipeline",
-        lambda: dict(image=_grey(), mask_image=_mask()),
-    ),
-]
-AUTO_IDS = ["text2image", "image2image", "inpainting"]
-
-
-@pytest.fixture(scope="module", params=AUTO_TASKS, ids=AUTO_IDS)
-def auto(request):
-    """A lazily-built model loaded through one `AutoPipelineFor*`.
-
-    What the meta build produced is captured here, before any test dispatches it,
-    so the assertions about it don't depend on which test runs first.
-    """
-    import diffusers
-
-    name, concrete, inputs = request.param
-    model = DiffusionModel(REPO, automodel=getattr(diffusers, name), safety_checker=None)
-    return SimpleNamespace(
-        model=model,
-        name=name,
-        concrete=concrete,
-        inputs=inputs,
-        meta_class=type(model.pipeline).__name__,
-        meta_components=set(model.pipeline.components),
-    )
-
-
 def denoiser_inputs(model, batch=1):
     """Build one denoiser (unet) forward's inputs from its config."""
     unet = model.unet
@@ -136,7 +89,11 @@ class TestBuild:
         model.dispatch()
         assert model.dispatched is True
         assert next(model.unet.parameters()).device.type != "meta"
-        assert model.pipeline is model._module.pipeline
+
+    def test_the_pipeline_cannot_be_assigned(self, sd):
+        # An assigned copy would hide the pipeline that runs.
+        with pytest.raises(AttributeError):
+            sd.pipeline = sd.pipeline
 
 
 class TestGeneration:
@@ -158,6 +115,31 @@ class TestGeneration:
         out = sd.generate(PROMPT, **KWARGS)
         assert out.images.shape == (1, 128, 128, 3)
 
+    @torch.no_grad()
+    def test_positional_inputs_after_the_prompt_reach_the_pipeline(self, sd):
+        # StableDiffusionPipeline.__call__(prompt, height, width, ...)
+        out = sd.generate(PROMPT, 64, 64, **KWARGS)
+        assert out.images.shape == (1, 64, 64, 3)
+
+    @torch.no_grad()
+    def test_a_pipeline_that_hides_its_parameters_takes_the_prompt_first(self):
+        class Hidden(StableDiffusionPipeline):
+            def __call__(self, *args, **kwargs):
+                return super().__call__(*args, **kwargs)
+
+        model = DiffusionModel(Hidden.from_pretrained(REPO, safety_checker=None))
+        out = model.generate(PROMPT, **KWARGS)
+        assert out.images.shape == (1, 128, 128, 3)
+
+    @torch.no_grad()
+    def test_traced_generate_runs_the_pipeline_default_steps(self, sd):
+        # The pipeline's default is 50 steps; PNDM calls the unet once more.
+        with sd.generate(PROMPT, output_type="np") as tracer:
+            steps = nnsight.save([])
+            for _ in tracer.iter[:]:
+                steps.append(sd.unet.output[0])
+        assert len(steps) == 51
+
 
 class TestTrace:
     @torch.no_grad()
@@ -175,6 +157,23 @@ class TestTrace:
             for _ in tracer.iter[:]:
                 steps.append(sd.unet.output[0])
         assert len(steps) == 1
+
+    @torch.no_grad()
+    @pytest.mark.parametrize("kwargs", [{}, {"strength": 0.3}], ids=["default", "given"])
+    def test_trace_default_leaves_a_step_whatever_the_strength(self, kwargs):
+        # PNDM's extra timestep would hide a step count that leaves none.
+        model = DiffusionModel(
+            REPO, task="image-to-image", safety_checker=None, scheduler=DDIMScheduler()
+        )
+        with model.trace(PROMPT, image=_grey(), output_type="np", **kwargs):
+            out = model.output.save()
+        assert out.images.shape == (1, 64, 64, 3)
+
+
+class TestScan:
+    def test_scan_is_refused(self, sd):
+        with pytest.raises(NotImplementedError, match="read shapes from model.trace"):
+            sd.scan(PROMPT)
 
 
 class TestComponentTrace:
@@ -210,124 +209,23 @@ class TestInterventions:
         assert not np.allclose(baseline.images, zeroed.images)
 
 
-class TestAutomodel:
-    """`automodel=` chooses the diffusers class the weights are loaded through.
-
-    `DiffusionPipeline.from_pretrained` builds whatever class the repo's
-    `model_index.json` declares, which is the text-to-image one for every Stable
-    Diffusion repo whatever the caller meant to do. The same weights serve other
-    tasks through a different class, so naming one is how you reach them.
-    """
-
-    def test_the_default_is_the_declared_class(self):
-        model = DiffusionModel(REPO, dispatch=True, safety_checker=None)
-        assert type(model.pipeline).__name__ == "StableDiffusionPipeline"
-
-    def test_a_concrete_class(self):
-        from diffusers import StableDiffusionImg2ImgPipeline
-
-        model = DiffusionModel(
-            REPO, automodel=StableDiffusionImg2ImgPipeline, dispatch=True,
-            safety_checker=None,
-        )
-        assert isinstance(model.pipeline, StableDiffusionImg2ImgPipeline)
-
-    def test_a_class_named_as_a_string(self):
-        model = DiffusionModel(
-            REPO, automodel="StableDiffusionImg2ImgPipeline", dispatch=True,
-            safety_checker=None,
-        )
-        assert type(model.pipeline).__name__ == "StableDiffusionImg2ImgPipeline"
-
-    def test_automodel_stays_out_of_the_load_kwargs(self):
-        # It's a keyword-only argument of __init__, so it never joins the kwargs
-        # replayed into `from_pretrained` on dispatch — where diffusers would
-        # reject it as an unexpected component name.
-        from diffusers import AutoPipelineForImage2Image
-
-        model = DiffusionModel(REPO, automodel=AutoPipelineForImage2Image,
-                               safety_checker=None)
-        assert "automodel" not in model.kwargs
-        assert model.automodel is AutoPipelineForImage2Image
-
-    # `DiffusionPipeline` is a subclass of itself, so a guard that only asks
-    # "was an automodel requested, and is it a pipeline?" lets the abstract base
-    # through, and building from it filters every component out. Naming the
-    # default explicitly is what a caller writes when threading a class through a
-    # variable, so it has to mean the same as not naming one.
-    def test_naming_the_default_class_explicitly_is_the_default(self):
-        # `automodel=DiffusionPipeline` says exactly what `automodel=None` means,
-        # and is what a caller passing a class through a variable ends up with.
-        from diffusers import DiffusionPipeline
-
-        model = DiffusionModel(REPO, automodel=DiffusionPipeline, safety_checker=None)
-        assert type(model.pipeline).__name__ == "StableDiffusionPipeline"
-
-    def test_the_default_class_explicitly_still_works_on_dispatch(self):
-        # The same argument on the eager path: `_load` calls `from_pretrained` on
-        # it, which is what the default does anyway, so this one is unaffected.
-        from diffusers import DiffusionPipeline
-
-        model = DiffusionModel(REPO, automodel=DiffusionPipeline, dispatch=True,
-                               safety_checker=None)
-        assert type(model.pipeline).__name__ == "StableDiffusionPipeline"
-
-
-class TestAutoPipelines:
-    """The `AutoPipelineFor*` classes, which pick a concrete class per architecture.
-
-    Three of the four reach a real task on this repo's weights (text-to-image,
-    image-to-image, inpainting); `AutoPipelineForText2Audio` has no entry for this
-    architecture and is covered by `TestText2Audio`. None of them can be
-    constructed directly, so the meta build falls back to the class the repo
-    declares — which is only safe while that class holds the same components, so
-    that is pinned here too.
-    """
-
-    @pytest.mark.parametrize("name", [task[0] for task in AUTO_TASKS], ids=AUTO_IDS)
-    def test_the_meta_build_falls_back_to_the_declared_class(self, name):
-        import diffusers
-
-        model = DiffusionModel(REPO, automodel=getattr(diffusers, name),
-                               safety_checker=None)
-        assert type(model.pipeline).__name__ == "StableDiffusionPipeline"
-        # The envoy tree is built from the components, so it has to be whole.
-        for component in ("unet", "vae", "text_encoder"):
-            assert hasattr(model, component)
-
-    @torch.no_grad()
-    def test_dispatch_loads_the_task_class(self, auto):
-        with auto.model.trace(PROMPT, **auto.inputs(), **KWARGS):
-            denoised = auto.model.unet.output[0].save()
-        assert auto.meta_class == "StableDiffusionPipeline"
-        assert type(auto.model.pipeline).__name__ == auto.concrete
-        assert denoised.shape[0] == 2  # classifier-free guidance doubles the batch
-
-    @torch.no_grad()
-    def test_the_task_class_holds_the_same_components(self, auto):
-        # The envoy tree is built once, off the meta pipeline, and re-pointed at
-        # the dispatched one. A task class that took a different set of components
-        # would leave envoys pointing at meta modules the real run never calls.
-        auto.model.dispatch()
-        assert set(auto.model.pipeline.components) == auto.meta_components
-
-    @torch.no_grad()
-    def test_an_intervention_changes_the_task_output(self, auto):
-        with auto.model.trace(PROMPT, **auto.inputs(), **KWARGS):
-            base = auto.model.output.save()
-        with auto.model.trace(PROMPT, **auto.inputs(), **KWARGS):
-            auto.model.unet.output[0][:] = 0
-            zeroed = auto.model.output.save()
-        assert not numpy.allclose(base.images[0], zeroed.images[0])
+class TestTask:
+    @pytest.mark.parametrize(
+        "task,loaded",
+        [
+            ("text-to-image", "StableDiffusionPipeline"),
+            ("image-to-image", "StableDiffusionImg2ImgPipeline"),
+            ("inpainting", "StableDiffusionInpaintPipeline"),
+        ],
+    )
+    def test_dispatch_loads_the_task_class(self, task, loaded):
+        model = DiffusionModel(REPO, task=task, dispatch=True, safety_checker=None)
+        assert type(model.pipeline).__name__ == loaded
 
     @torch.no_grad()
     @pytest.mark.parametrize("repo,denoiser", ARCHITECTURES, ids=["flux", "sd3", "sdxl"])
-    def test_image_to_image_picks_the_class_for_each_architecture(self, repo, denoiser):
-        # The point of an Auto class over a concrete one: the same line reaches the
-        # image-to-image task on Flux, SD3 and SDXL, whose task classes differ.
-        from diffusers import AutoPipelineForImage2Image
-
-        model = DiffusionModel(repo, automodel=AutoPipelineForImage2Image)
+    def test_image_to_image_keeps_the_declared_components(self, repo, denoiser):
+        model = DiffusionModel(repo, task="image-to-image")
         components = set(model.pipeline.components)
         with model.trace(PROMPT, image=_grey(), strength=0.6, **KWARGS):
             denoised = getattr(model, denoiser).output[0].save()
@@ -335,15 +233,30 @@ class TestAutoPipelines:
         assert set(model.pipeline.components) == components
         assert isinstance(denoised, torch.Tensor)
 
+    def test_an_unknown_task_raises(self):
+        with pytest.raises(ValueError, match="image-to-image"):
+            DiffusionModel(REPO, task="img2img")
+
+    def test_set_env_switches_the_task_and_back(self):
+        server = DiffusionModel(REPO, dispatch=True, safety_checker=None)
+        loaded = server.pipeline
+
+        client = DiffusionModel(REPO, task="inpainting")
+        server._remoteable_set_env(client._remoteable_get_env())
+        assert type(server.pipeline).__name__ == "StableDiffusionInpaintPipeline"
+        for name, component in loaded.components.items():
+            shared = server.pipeline.components[name] is component
+            assert shared == (name != "scheduler")
+
+        server._remoteable_set_env({"task": None})
+        assert server.pipeline is loaded
+
 
 class TestTheTaskInputsReachTheModel:
     """The image and the mask change the result.
 
-    Everything else about these pipelines can pass while the task input is
-    ignored: the class name is right, the denoiser carries both guidance rows, the
-    components match, and an intervention still changes the output, because the
-    intervention is what changed it. These are the assertions that fail if
-    `image=` or `mask_image=` never reaches the model.
+    The class can be right while the task input is ignored. These are the
+    assertions that fail if `image=` or `mask_image=` never reaches the model.
 
     The seed is pinned around each run so the input is the only thing that
     differs. The margins are small because the checkpoint is tiny and randomly
@@ -353,10 +266,7 @@ class TestTheTaskInputsReachTheModel:
 
     @torch.no_grad()
     def test_image_to_image_depends_on_the_image(self):
-        from diffusers import AutoPipelineForImage2Image
-
-        model = DiffusionModel(REPO, automodel=AutoPipelineForImage2Image,
-                               dispatch=True, safety_checker=None)
+        model = DiffusionModel(REPO, task="image-to-image", safety_checker=None)
 
         results = []
         for colour in ((0, 0, 0), (255, 255, 255)):
@@ -369,10 +279,7 @@ class TestTheTaskInputsReachTheModel:
 
     @torch.no_grad()
     def test_inpainting_depends_on_the_mask(self):
-        from diffusers import AutoPipelineForInpainting
-
-        model = DiffusionModel(REPO, automodel=AutoPipelineForInpainting,
-                               dispatch=True, safety_checker=None)
+        model = DiffusionModel(REPO, task="inpainting", safety_checker=None)
 
         results = []
         for box in ((0, 0, 32, 32), (32, 32, 64, 64)):
@@ -384,138 +291,88 @@ class TestTheTaskInputsReachTheModel:
         assert not numpy.allclose(*results)
 
 
-class TestText2Audio:
-    """`AutoPipelineForText2Audio`, the fourth Auto class and the odd one.
+class TestLoadKwargs:
+    @pytest.mark.parametrize(
+        "kwargs,expected",
+        [
+            ({"dtype": "bfloat16"}, torch.bfloat16),
+            ({"torch_dtype": "torch.float16"}, torch.float16),
+        ],
+    )
+    def test_dtype(self, kwargs, expected):
+        model = DiffusionModel(REPO, dispatch=True, **kwargs)
+        assert model.unet.dtype == expected
 
-    There is no end-to-end test. The only tiny text-to-audio checkpoint on the Hub
-    (`dn6/dummy-audioldm2`, 8MB) does not load in this environment — its T5
-    tokenizer is a sentencepiece model that transformers 5 routes to a tiktoken
-    reader that rejects it — and AudioLDM2 itself calls
-    `GPT2Model._update_model_kwargs_for_generation`, removed in transformers 5, so
-    the pipeline does not run under plain diffusers either. Loaded by hand from a
-    patched copy it does reach nnsight intact: the tree carries the pipeline's
-    `unet` (an `AudioLDM2UNet2DConditionModel`), which traces and takes an
-    intervention. Its lazy path is unreachable for a separate reason — CLAP's
-    encoder calls `.item()` in its constructor, which a meta tensor refuses — so an
-    audio pipeline needs `dispatch=True` whatever `automodel=` says.
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    @pytest.mark.parametrize("loaded", [False, True], ids=["repo", "pipeline"])
+    def test_device_places_every_component(self, loaded):
+        import diffusers
 
-    What holds without a checkpoint is below.
-    """
+        source = diffusers.DiffusionPipeline.from_pretrained(REPO) if loaded else REPO
+        model = DiffusionModel(source, dispatch=True, device=0)
+        assert {p.device for p in model._module.parameters()} == {torch.device("cuda:0")}
 
-    def test_it_has_no_entry_for_an_image_architecture(self):
-        # The refusal can only arrive at dispatch: the lazy build never consults
-        # the mapping, it falls back to the class the repo declares.
-        from diffusers import AutoPipelineForText2Audio
+    def test_the_lazy_build_fetches_with_the_hub_kwargs(self, tmp_path):
+        DiffusionModel(REPO, cache_dir=str(tmp_path))
+        assert any(tmp_path.rglob("model_index.json"))
+        fetched = {path.parent.name for path in tmp_path.rglob("*.json")}
+        components = {"unet", "vae", "text_encoder", "tokenizer", "scheduler", "feature_extractor"}
+        assert components <= fetched
 
-        model = DiffusionModel(REPO, automodel=AutoPipelineForText2Audio,
-                               safety_checker=None)
-        assert type(model.pipeline).__name__ == "StableDiffusionPipeline"
-        with pytest.raises(ValueError, match="can't find a pipeline"):
-            model.dispatch()
+    def test_a_component_kwarg_is_used_by_the_lazy_build(self):
+        model = DiffusionModel(REPO, text_encoder=None)
+        lazy = set(model._module._modules)
+        model.dispatch()
+        assert set(model._module._modules) == lazy
 
-    def test_it_can_only_ever_pick_the_class_the_repo_declares(self):
-        # Where the image mappings hold a different class per task, every
-        # text-to-audio architecture has exactly one pipeline. So this Auto class
-        # resolves to the declared class and never changes the task — which makes
-        # the meta build's fallback to that class exactly right rather than merely
-        # component-compatible.
-        from diffusers.pipelines.auto_pipeline import (
-            AUTO_TEXT2AUDIO_PIPELINES_MAPPING,
-            _get_task_class,
-        )
+    def test_a_loaded_pipeline_is_wrapped(self):
+        import diffusers
 
-        for pipeline_cls in AUTO_TEXT2AUDIO_PIPELINES_MAPPING.values():
-            assert (
-                _get_task_class(AUTO_TEXT2AUDIO_PIPELINES_MAPPING, pipeline_cls.__name__)
-                is pipeline_cls
-            )
+        pipeline = diffusers.DiffusionPipeline.from_pretrained(REPO)
+        model = DiffusionModel(pipeline)
+        assert model.pipeline is pipeline and model.unet._module is pipeline.unet
+        assert model.repo_id == REPO
 
+    def test_a_loaded_pipeline_takes_the_task(self):
+        import diffusers
 
-class TestAutomodelErrors:
-    """What a name or class that can't load looks like, and when it is raised.
-
-    The lazy build sees only what it can construct, so anything the *loader* has to
-    judge — an Auto class with no entry, a class that isn't a pipeline at all —
-    surfaces at dispatch rather than at construction.
-    """
-
-    def test_a_name_that_is_not_in_diffusers(self):
-        with pytest.raises(AttributeError, match="NoSuchPipeline"):
-            DiffusionModel(REPO, automodel="NoSuchPipeline")
-
-    def test_a_class_needing_components_the_repo_has_not_got(self):
-        # Asked for a concrete class, the meta build assembles *that* class from
-        # the repo's declared components, so a mismatch is caught while building.
-        with pytest.raises(TypeError, match="text_encoder_2"):
-            DiffusionModel(REPO, automodel="StableDiffusionXLPipeline")
-
-    def test_a_class_that_is_not_a_pipeline_survives_the_meta_build(self):
-        # The meta guard only asks whether the class can assemble a pipeline, and
-        # ignores it when it can't — so a non-pipeline is not refused, it is
-        # deferred to `from_pretrained`, where the message is about a missing
-        # config file rather than about `automodel=`.
-        model = DiffusionModel(REPO, automodel="UNet2DConditionModel")
-        assert type(model.pipeline).__name__ == "StableDiffusionPipeline"
-        with pytest.raises(OSError):
-            model.dispatch()
-
-
-class TestAutomodelInteractions:
-    """`automodel=` against the rest of DiffusionModel: renaming, single-component
-    traces, batched invokes and the remote round trip."""
-
-    @torch.no_grad()
-    def test_rename_reaches_the_task_pipeline_s_denoiser(self):
-        from diffusers import AutoPipelineForImage2Image
-
-        model = DiffusionModel(REPO, automodel=AutoPipelineForImage2Image,
-                               rename={"unet": "denoiser"}, safety_checker=None)
-        with model.trace(PROMPT, image=_grey(), strength=0.6, **KWARGS):
-            denoised = model.denoiser.output[0].save()
+        pipeline = diffusers.DiffusionPipeline.from_pretrained(REPO)
+        model = DiffusionModel(pipeline, task="image-to-image")
         assert type(model.pipeline).__name__ == "StableDiffusionImg2ImgPipeline"
-        assert isinstance(denoised, torch.Tensor) and denoised.ndim == 4
+        assert model._module.loaded is pipeline
 
+    def test_diffusers_below_the_floor_is_refused(self, monkeypatch):
+        import diffusers
+
+        monkeypatch.setattr(diffusers, "__version__", "0.39.1")
+        with pytest.raises(RuntimeError, match="0.40.0"):
+            DiffusionModel(REPO)
+
+
+class TestQuantization:
     @torch.no_grad()
-    def test_a_single_component_trace_after_an_auto_load(self):
-        # The denoiser is the same module whichever task class holds it, so
-        # tracing that envoy on its own is unaffected by the class swap.
-        from diffusers import AutoPipelineForImage2Image
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    def test_a_name_quantizes_every_component_but_the_vae(self):
+        model = DiffusionModel(REPO, dispatch=True, dtype="nf4")
 
-        model = DiffusionModel(REPO, automodel=AutoPipelineForImage2Image,
-                               dispatch=True, safety_checker=None)
-        sample, timestep, enc = denoiser_inputs(model)
-        with model.unet.trace(sample, timestep, encoder_hidden_states=enc):
-            out = model.unet.output.save()
-        assert out.sample.shape == sample.shape
+        def linears(envoy):
+            return {type(m).__name__ for m in envoy._module.modules() if isinstance(m, torch.nn.Linear)}
 
-    @torch.no_grad()
-    def test_batched_invokes_narrow_the_denoiser(self):
-        # DiffusionBatcher's guidance-doubled layout is the denoiser's, not the
-        # pipeline's, so it holds for an image-to-image run too — with one edit
-        # confined to its own invoke's rows.
-        from diffusers import AutoPipelineForImage2Image
+        assert linears(model.unet) == linears(model.text_encoder) == {"Linear4bit"}
+        assert linears(model.vae) == {"Linear"}
+        with model.trace(PROMPT, **KWARGS):
+            latents = model.unet.output[0].save()
+        assert latents.dtype == torch.bfloat16
 
-        model = DiffusionModel(REPO, automodel=AutoPipelineForImage2Image,
-                               dispatch=True, safety_checker=None)
-        with model.trace(image=_grey(), strength=0.6, **KWARGS) as tracer:
-            with tracer.invoke("a cat"):
-                model.unet.output[0][:] = 0
-            with tracer.invoke("a dog"):
-                dog = model.unet.output[0].save()
-        assert dog.shape[0] == 2
-        assert bool((dog != 0).any())
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    def test_a_name_loads_with_a_device_map(self):
+        # How an NDIF server loads a deployment across cards.
+        model = DiffusionModel(REPO, dispatch=True, dtype="nf4", device_map="balanced")
+        assert model.pipeline.hf_device_map
 
-    @torch.no_grad()
-    def test_the_trace_round_trips_through_serialization(self):
-        # `automodel` lands in __getstate__'s state, so it has to be picklable —
-        # a diffusers class is, being module-level.
-        from diffusers import AutoPipelineForImage2Image
-
-        model = DiffusionModel(REPO, automodel=AutoPipelineForImage2Image,
-                               dispatch=True, safety_checker=None)
-        with model.trace(PROMPT, image=_grey(), strength=0.6, remote="local", **KWARGS):
-            denoised = model.unet.output[0].save()
-        assert isinstance(denoised, torch.Tensor) and denoised.shape[0] == 2
+    def test_fp8_is_refused(self):
+        with pytest.raises(ValueError, match="no backend"):
+            DiffusionModel(REPO, dispatch=True, dtype="fp8")
 
 
 class TestSeed:
@@ -548,23 +405,6 @@ class TestSeed:
         assert np.allclose(out.images, again.images)
 
 
-class TestDiffusionBatcher:
-    def test_zero_dim_tensor_is_served_whole_to_each_invoke(self) -> None:
-        batcher = DiffusionBatcher(nnsight.NNsight(torch.nn.Identity()))
-        first = batcher.add("a cat")
-        second = batcher.add("a dog")
-        scalar = torch.tensor(3.0)
-        assert batcher.narrow((scalar,), first)[0] is scalar
-        assert batcher.narrow((scalar,), second)[0] is scalar
-
-    def test_zero_dim_tensor_assignment_replaces_it(self) -> None:
-        batcher = DiffusionBatcher(nnsight.NNsight(torch.nn.Identity()))
-        group = batcher.add("a cat")
-        batcher.add("a dog")
-        edited = torch.tensor(7.0)
-        assert batcher.widen((torch.tensor(3.0),), group, (edited,))[0] is edited
-
-
 class TestBatching:
     @torch.no_grad()
     def test_multi_prompt_narrows_unet(self, sd):
@@ -589,6 +429,16 @@ class TestBatching:
         assert a.shape[0] == 4 and b.shape[0] == 4
 
     @torch.no_grad()
+    def test_num_images_per_prompt_given_in_the_invokes_scales_rows(self, sd):
+        with sd.generate(**KWARGS) as tracer:
+            with tracer.invoke("a cat", num_images_per_prompt=2):
+                # An assignment is written back, which a read alone would not cover.
+                sd.unet.output = (torch.zeros_like(sd.unet.output[0]),)
+            with tracer.invoke("a dog", num_images_per_prompt=2):
+                b = sd.unet.output[0].save()
+        assert b.shape[0] == 4
+
+    @torch.no_grad()
     def test_batched_edit_is_isolated(self, sd):
         # Zeroing one invoke's denoiser rows must not touch the other's.
         with sd.generate(**KWARGS) as tracer:
@@ -597,6 +447,64 @@ class TestBatching:
             with tracer.invoke("a dog"):
                 dog = sd.unet.output[0].save()
         assert bool((dog != 0).any())
+
+    @torch.no_grad()
+    def test_each_invoke_encodes_its_own_negative_prompt(self, sd):
+        # The text encoder's second call encodes the negative prompts.
+        with sd.generate(**KWARGS) as tracer:
+            with tracer.invoke("a cat", negative_prompt="blurry"):
+                for step in tracer.iter[1]:
+                    cat = sd.text_encoder.input.save()
+            with tracer.invoke(["a dog", "a fox"], negative_prompt="dark"):
+                for step in tracer.iter[1]:
+                    pair = sd.text_encoder.input.save()
+        assert torch.equal(pair[0], pair[1])
+        assert not torch.equal(cat[0], pair[0])
+
+    @torch.no_grad()
+    def test_prompt_embeds_reach_their_own_rows(self, sd):
+        dim = sd.unet.config.cross_attention_dim
+        embeds = torch.randn(2, 4, dim)
+        attn = sd.unet.mid_block.attentions[0].transformer_blocks[0].attn2
+        with sd.generate(**KWARGS) as tracer:
+            with tracer.invoke(prompt_embeds=torch.randn(1, 4, dim)):
+                pass
+            with tracer.invoke(prompt_embeds=embeds):
+                seen = attn.inputs[1]["encoder_hidden_states"].save()
+        # Under guidance an invoke's unconditional rows come before its prompts'.
+        assert torch.equal(seen[2:], embeds)
+
+    def test_prompt_in_some_invokes_only_raises(self, sd):
+        dim = sd.unet.config.cross_attention_dim
+        with pytest.raises(ValueError, match="'prompt'"):
+            with sd.generate(**KWARGS) as tracer:
+                with tracer.invoke("a cat"):
+                    pass
+                with tracer.invoke(prompt_embeds=torch.randn(1, 4, dim)):
+                    pass
+
+    def test_a_list_without_one_entry_per_prompt_raises(self, sd):
+        with pytest.raises(ValueError, match="'negative_prompt'"):
+            with sd.generate(**KWARGS) as tracer:
+                with tracer.invoke("a cat", negative_prompt=["n1", "n2"]):
+                    pass
+                with tracer.invoke(["a dog", "a fox"], negative_prompt=["z"]):
+                    pass
+
+    @torch.no_grad()
+    def test_assigning_a_tensor_in_no_batch_layout_replaces_it(self, sd):
+        # The position embedding is [1, seq, dim] whatever the batch size.
+        embeddings = sd.text_encoder.embeddings
+        with sd.generate(**KWARGS) as tracer:
+            with tracer.invoke("a cat"):
+                tokens = embeddings.token_embedding.output.save()
+                embeddings.position_embedding.output = torch.zeros_like(
+                    embeddings.position_embedding.output
+                )
+                summed = embeddings.output.save()
+            with tracer.invoke("a dog"):
+                pass
+        assert torch.equal(summed, tokens)
 
 
 # ---------------------------------------------------------------------------
@@ -676,8 +584,8 @@ class TestRemoteSimulation:
 
     def test_pipeline_is_a_persistent_object(self, sd):
         sd.dispatch()
-        state = sd.__getstate__()
-        assert state["pipeline"]._persistent_id == "Pipeline"
+        sd.__getstate__()
+        assert sd.pipeline._persistent_id == "Pipeline"
         assert sd._remoteable_persistent_objects()["Pipeline"] is sd.pipeline
 
     @torch.no_grad()
@@ -687,50 +595,14 @@ class TestRemoteSimulation:
         assert isinstance(unet_out, torch.Tensor) and unet_out.shape[0] == 2
 
 
-class TestComponentResolution:
-    """The meta build resolves component classes across libraries and framework
-    variants (regression for pipeline-subpackage and Flax/TF handling)."""
-
-    def test_diffusers_and_transformers_libraries(self):
-        import diffusers
-        import transformers
-
-        assert (
-            _resolve_component_class("diffusers", "UNet2DConditionModel")
-            is diffusers.UNet2DConditionModel
-        )
-        assert (
-            _resolve_component_class("transformers", "CLIPTextModel")
-            is transformers.CLIPTextModel
-        )
-
-    def test_pipeline_subpackage_library(self):
-        # A component recorded as e.g. ["stable_diffusion", "..."] — the library is a
-        # diffusers pipeline subpackage, not a top-level importable module.
-        from diffusers.pipelines.stable_diffusion import StableDiffusionSafetyChecker
-
-        assert (
-            _resolve_component_class("stable_diffusion", "StableDiffusionSafetyChecker")
-            is StableDiffusionSafetyChecker
-        )
-
-    def test_flax_and_tf_names_resolve_to_pytorch(self):
-        import diffusers
-        import transformers
-
-        assert (
-            _resolve_component_class("diffusers", "FlaxUNet2DConditionModel")
-            is diffusers.UNet2DConditionModel
-        )
-        assert (
-            _resolve_component_class("transformers", "TFCLIPTextModel")
-            is transformers.CLIPTextModel
-        )
-
-    def test_unresolvable_returns_none(self):
-        assert _resolve_component_class(None, None) is None
-        assert _resolve_component_class("diffusers", "NoSuchClass") is None
-        assert _resolve_component_class("no_such_subpackage", "Whatever") is None
+class TestCheckpointSize:
+    def test_the_size_counts_every_component(self):
+        # The Hub's parameter count for this repo is its transformer's alone.
+        model = DiffusionModel("hf-internal-testing/tiny-flux-pipe")
+        module = model._module
+        elements = sum(t.nelement() for t in (*module.parameters(), *module.buffers()))
+        info = DiffusionModel.describe_checkpoint(model.to_model_key(), "float32")
+        assert info.size_bytes == 4 * elements
 
 
 class TestArchitectures:

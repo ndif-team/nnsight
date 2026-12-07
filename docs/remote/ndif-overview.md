@@ -112,4 +112,4 @@ A passing `remote="local"` run is strong evidence the real `remote=True` run wil
 - [remote-trace.md](./remote-trace.md) — first remote run and the request lifecycle.
 - [api-key-and-config.md](./api-key-and-config.md) — auth and config.
 - [non-blocking-jobs.md](./non-blocking-jobs.md), [remote-async.md](./remote-async.md) — submit and poll, or await from an event loop.
-- https://discuss.ndif.us/ — service forum and outage announcements.
+- https://discord.gg/6uFJmCSwW7 — Discord: questions and outage reports.

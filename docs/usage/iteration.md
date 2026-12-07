@@ -50,6 +50,7 @@ The selector is a slice, an int, or a list; only the loop header changes:
 with model.generate("Hello", max_new_tokens=5, do_sample=False) as tracer:
     out = nnsight.save([])
     for step in tracer.iter[1:3]:      # steps 1 and 2
+    # for step in tracer.iter[0:5:2]:      steps 0, 2 and 4
     # for step in tracer.iter[0]:          only the prefill step
     # for step in tracer.iter[[0, 2, 4]]:  those steps only
         out.append(model.lm_head.output)
@@ -57,7 +58,8 @@ with model.generate("Hello", max_new_tokens=5, do_sample=False) as tracer:
 
 `step` is a plain int, so `if step == 2:` inside the body targets one step of a
 wider loop. Negative steps raise `ValueError` (`tracer.iter step cannot be
-negative: -1`); there is no "last step" shorthand.
+negative: -1`); there is no "last step" shorthand. A slice's step must be
+positive.
 
 `with tracer.iter[...]:` (the block form) is deprecated
 (`NNsightDeprecationWarning`); unlike the loop it silently truncates an over-run

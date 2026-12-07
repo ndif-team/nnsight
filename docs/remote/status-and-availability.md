@@ -87,4 +87,4 @@ Both functions query `{CONFIG.API.HOST}/status`, so they follow a custom host �
 
 - [api-key-and-config.md](./api-key-and-config.md) — `CONFIG.API.HOST`.
 - [ndif-overview.md](./ndif-overview.md) — job status values once a request is submitted.
-- https://discuss.ndif.us/ — outage reports.
+- https://discord.gg/6uFJmCSwW7 — outage reports.
