@@ -78,7 +78,7 @@ Available on `model` and every wrapped submodule (`model.transformer.h[0].mlp`, 
 | `envoy.get` | `envoy.get("transformer.h.0.mlp")` | Fetch a descendant envoy by dotted path. |
 | `envoy.modules` | `envoy.modules(include_fn=None, names=False)` | List all descendant envoys (optionally filtered / with paths). |
 | `envoy.named_modules` | `envoy.named_modules(include_fn=None)` | `modules(names=True)` — `(path, envoy)` pairs. Paths carry the root's name (`model.transformer.h.0`); `get()` and `VLLM(taps=...)` take them without it. |
-| `envoy.to` / `.cpu` / `.cuda` | `envoy.to(device)` | Move the underlying module; returns the envoy. |
+| `envoy.to` / `.cpu` / `.cuda` | `envoy.to(device)`, `envoy.to(dtype=...)` | Move or cast the underlying module, with `torch.nn.Module.to`'s arguments; returns the envoy. |
 | `envoy.clear_edits` | `envoy.clear_edits()` | Drop all edits accumulated by `edit(inplace=True)`. |
 | `envoy[i]` / `for c in envoy` / `len(envoy)` | — | Index / iterate direct children (e.g. a `ModuleList`'s blocks). |
 | `envoy.source.<op>_<n>` | e.g. `.source.relu_0`, `.source.h_0` | A `SourceEnvoy` for the n-th call of `<op>` (or assignment to `<name>`, whose `.output` is the assigned value); same `.input`/`.output`/`.skip`/`.source` interface. `print(envoy.source)` lists them; naming in [source.md](../usage/source.md#operation-naming). |
