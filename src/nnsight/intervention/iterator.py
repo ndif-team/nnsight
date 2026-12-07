@@ -100,20 +100,17 @@ class Iterations(Tracer):
         stride: int = 1,
     ) -> None:
         super().__init__()
-        stride = index(stride)
-        if stride == 0:
-            raise ValueError("tracer.iter slice step cannot be zero")
-        if stride < 0:
-            raise ValueError("tracer.iter slice step cannot be negative")
         self.start = start
         self.stop = stop
         self.steps = steps
         self.stride = stride
 
     def __getitem__(self, key: slice | int | list[int]) -> Iterations:
-        """Select occurrences via slices, an integer, or an explicit list."""
+        """Select occurrences via ``[:n]`` / ``[a:b]`` / ``[a:b:c]`` / ``[i]`` / ``[[i, j, ...]]``."""
         if isinstance(key, slice):
             stride = 1 if key.step is None else index(key.step)
+            if stride < 1:
+                raise ValueError(f"tracer.iter slice step must be positive: {stride}")
             return Iterations(key.start or 0, key.stop, stride=stride)
         if isinstance(key, (list, tuple)):
             return Iterations(steps=list(key))
