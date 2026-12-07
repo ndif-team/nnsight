@@ -58,22 +58,24 @@ untouched.
 
 ### narrow — scoping a read to a block's rows
 
-`Batcher.narrow(value, group)` (`batching.py`) walks `value` and serves 0-d
-tensors whole, since they have no batch axis. It delegates other tensors to
+`Batcher.narrow(value, group)` (`batching.py`) walks `value` and slices every
+batched tensor in it down to the group's rows, delegating each tensor to
 `_narrow_tensor` — the per-tensor method a layout subclass overrides:
 
 ```python
 def _narrow_tensor(self, tensor, group):
     start, size = group
-    if tensor.shape[0] == self.total:  # only actually-batched tensors
+    if tensor.shape[0] == self.total:      # only actually-batched tensors
         return tensor.narrow(0, start, size)
     return tensor
 ```
 
-In the base layout, tensors whose leading dim differs from `total` (the combined
-batch size) also pass through untouched. `narrow` returns `value` unchanged
-when not batching or for a groupless (empty) invoke. It is called from
-`Mediator.handle` for every `Event.VALUE` (`interleaver.py`).
+A tensor is treated as batched only when its leading dim equals `total` (the
+combined batch size), so a tensor whose dim 0 is sequence length or hidden size
+passes through untouched. A 0-d tensor has no dim 0, so `narrow` serves it whole
+and `widen` replaces it without calling the per-tensor methods. `narrow` returns
+`value` unchanged when not batching or for a groupless (empty) invoke. It is called
+from `Mediator.handle` for every `Event.VALUE` (`interleaver.py`).
 
 The slice is stamped `_nnsight_batch = True`. A `.backward()` gradient hook uses
 that marker to tell a batch slice from a user-made view: the slice isn't in the loss
@@ -84,8 +86,8 @@ storage-owning base that is (`intervention/backward.py`).
 
 `Batcher.widen(full, group, edited)` (`batching.py`) walks `full` and `edited` in
 parallel — through lists, tuples, namedtuples and dicts, preserving the container
-type. An edit to a 0-d tensor replaces it outright. Other tensor pairs go to
-`_widen_tensor`, the per-tensor method a layout subclass overrides:
+type — and hands each batched tensor pair to `_widen_tensor`, the per-tensor method
+a layout subclass overrides:
 
 ```python
 pre  = full.narrow(0, 0, start)

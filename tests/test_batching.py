@@ -12,16 +12,12 @@ import sys
 import textwrap
 import weakref
 from collections import OrderedDict, namedtuple
-from importlib.util import module_from_spec, spec_from_file_location
-from pathlib import Path
-from types import ModuleType
 
 import pytest
 import torch
 import torch.nn as nn
 
 import nnsight
-from nnsight import modeling
 from nnsight.intervention.envoy import Envoy
 from nnsight.modeling.transformers import TransformersModel
 
@@ -963,16 +959,6 @@ class TestCppBacktraceGuard:
             )
 
 
-def _load_vllm_batching() -> ModuleType:
-    # Importing the package would also import the optional vLLM engine.
-    path = Path(modeling.__file__).with_name("vllm") / "batching.py"
-    spec = spec_from_file_location("nnsight.modeling.vllm.batching", path)
-    assert spec is not None and spec.loader is not None
-    module = module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 class TestVLLMBatcherTokenAxis:
     """``VLLMBatcher`` narrows and widens on whichever axis carries tokens.
 
@@ -990,7 +976,9 @@ class TestVLLMBatcherTokenAxis:
 
     @staticmethod
     def _batcher(total=8):
-        batcher = _load_vllm_batching().VLLMBatcher(None)
+        from nnsight.modeling.vllm.batching import VLLMBatcher
+
+        batcher = VLLMBatcher(None)
         batcher.total = total
         return batcher
 
@@ -1063,12 +1051,13 @@ class TestVLLMBatcherCloneReads:
 
     @staticmethod
     def _batcher(monkeypatch, value, total=8):
-        batching = _load_vllm_batching()
+        from nnsight.modeling.vllm.batching import CLONE_READS, VLLMBatcher
+
         if value is None:
-            monkeypatch.delenv(batching.CLONE_READS, raising=False)
+            monkeypatch.delenv(CLONE_READS, raising=False)
         else:
-            monkeypatch.setenv(batching.CLONE_READS, value)
-        batcher = batching.VLLMBatcher(None)
+            monkeypatch.setenv(CLONE_READS, value)
+        batcher = VLLMBatcher(None)
         batcher.total = total
         return batcher
 

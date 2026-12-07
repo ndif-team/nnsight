@@ -108,9 +108,10 @@ class Batcher:
     def narrow(self, value: Any, group: BatchGroup) -> Any:
         """Slice every batched tensor in ``value`` down to ``group``'s rows.
 
-        A 0-d tensor has no batch axis and is served whole. Delegate other tensors
-        to the model's layout. Return the whole value when not actually batching
-        or for a groupless (empty) invoke.
+        A tensor is batched only when its leading dim equals [`total`][nnsight.intervention.batching.Batcher.total] (the
+        combined batch size), so non-batched tensors pass through untouched. A 0-d
+        tensor has no leading dim and is served whole. Returns the whole value when
+        not actually batching or for a groupless (empty) invoke.
         """
         if not self.batching or group is None:
             return value
@@ -144,7 +145,7 @@ class Batcher:
 
         Walks ``full`` and ``edited`` in parallel; for each batched tensor in
         ``full`` writes the corresponding ``edited`` tensor into the group's rows via
-        `_widen_tensor`. A 0-d tensor is replaced outright. Return ``edited``
+        `_widen_tensor`. A 0-d tensor is replaced outright. Returns ``edited``
         unchanged when not batching or for a groupless invoke.
         """
         if not self.batching or group is None:
