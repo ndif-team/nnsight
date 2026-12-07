@@ -31,9 +31,10 @@ Three ways in, and the difference matters:
   text — so it takes what that pipeline takes — and returns what the pipeline
   postprocesses to (decoded text, labels, ...).
 
-Some inputs can't be padded into a batch at all — a raw feature tensor, or a
-multimodal encoding — so a lone invoke carries them straight to the model, and
-asking to batch several of them is refused rather than silently mangled.
+Some inputs have no token ids to count rows by — a raw feature tensor, an
+encoding of ``pixel_values`` alone — so a lone invoke carries them straight to
+the model, and asking to batch several of them is refused rather than silently
+mangled.
 
 A chunked task splits one input into several encodings, each forwarded on its
 own: ``token-classification`` past the model's length limit, one entailment pair

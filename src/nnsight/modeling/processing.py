@@ -8,9 +8,9 @@ the one set of model inputs its forward runs on:
 * `preprocess_invoke` routes one invoke: through the task's processor or its
   ``Pipeline.preprocess`` for text and media, through `encode_pretokenized`
   for token ids and encodings (merged into one by `as_encoding`), or straight
-  to the model for an input that is not known to be per-row.
+  to the model for an input with no tokens to count its rows by.
 * `collate` pads the rows of all invokes into one batch. The text fields are
-  named, with their padding, in `ROW_FIELDS`.
+  named, with their padding, in `ROW_FIELDS`; images follow their rows.
 * `supply_position_ids` keeps a left-padded row's tokens at their own positions.
 
 `batch_size` counts the rows an invoke contributes, with the same splitting
@@ -33,14 +33,14 @@ from torch._guards import detect_fake_mode
 # The per-row model inputs of a text forward, and what a row is padded with
 # when another in the batch is wider (``None``: the tokenizer's pad token).
 # These are split per row, padded and batched; an invoke's other keywords are
-# forward arguments, handed over as they are. An encoding carrying a tensor
-# outside this table (pixel_values, input_features, cache_position, ...) is
-# not known to be per-row, so it is passed through whole, on its own.
+# forward arguments, handed over as they are, but for a tensor outside this
+# table (pixel_values, image_grid_thw, ...): see `concat`.
 ROW_FIELDS = {
     "input_ids": None,
     "inputs_embeds": 0.0,
     "attention_mask": 0,
     "token_type_ids": 0,
+    "mm_token_type_ids": 0,
     "position_ids": 0,
     "special_tokens_mask": 1,
     "global_attention_mask": 0,
@@ -259,31 +259,17 @@ def batch_forward(model, invokes: list) -> tuple:
 def preprocess_invoke(model, data: Any, kwargs: dict) -> tuple:
     """One invoke -> (list of per-row model-input dicts, forward kwargs).
 
-    An input not known to be per-row — written in processor terms, a raw
-    feature tensor, an encoding with a tensor outside `ROW_FIELDS`, a
-    dual-encoder task's paired rows — goes to the model on its own, and comes
-    back as ``(None, (args, kwargs))``: the whole model call.
+    An input with no tokens to count its rows by — a raw feature tensor, an
+    encoding without ``input_ids``, a dual-encoder task's paired rows — goes
+    to the model on its own, and comes back as ``(None, (args, kwargs))``:
+    the whole model call.
     """
-    media = as_processor_encoding(model, data, kwargs)
-    if media is not None:
-        return None, ((), media)
     if isinstance(data, torch.Tensor) and data.is_floating_point():
         return None, ((data,), kwargs)  # raw features
-    # The three ways of writing model inputs are one encoding from here on,
-    # so they cannot be routed differently.
-    encoding = as_encoding(data, kwargs)
-    if encoding is not None and (
-        input_key(encoding) is None or has_nontext_keys(encoding)
-    ):
-        # Passed through whole. Ids written as lists (or without a batch
-        # dimension) are made the tensors a forward takes first.
-        if input_key(encoding) is not None and not all(
-            isinstance(value, torch.Tensor) and value.dim() > 1
-            for key, value in encoding.items()
-            if key in ROW_FIELDS and value is not None
-        ):
-            rows, forward = encode_pretokenized(encoding)
-            encoding = {**collate(model, rows), **forward}
+    # The ways of writing model inputs are one encoding from here on, so they
+    # cannot be routed differently.
+    encoding = as_processor_encoding(model, data, kwargs) or as_encoding(data, kwargs)
+    if encoding is not None and input_key(encoding) is None:
         return None, ((), encoding)
     if model.task in UNTRACEABLE_TASKS:
         raise NotImplementedError(UNTRACEABLE_TASKS[model.task])
@@ -429,13 +415,11 @@ def as_processor_encoding(model, data: Any, kwargs: dict) -> Optional[dict]:
 def collate(model, items: list) -> dict:
     """Pad per-row encodings into one batch of model-input tensors.
 
-    A row that leaves out a field another row has gets its `default`. The
+    A row that leaves out a text field another row has gets its `default`. The
     fields of `ROW_FIELDS` are batched here: rows of one shape are
     concatenated, and narrower rows are padded with the field's own value —
     on the side the tokenizer pads on, or on the right for a field with a
-    length of its own (`TARGET_FIELDS`). Anything else a row carries
-    (a pipeline's image or audio features) goes to the pipeline's
-    ``pad_collate_fn``, which knows the feature extractor's padding.
+    length of its own (`TARGET_FIELDS`). Anything else goes to `concat`.
     """
     # Drop the pipeline's non-tensor bookkeeping (e.g. prompt_text) up front.
     items = [
@@ -449,7 +433,11 @@ def collate(model, items: list) -> dict:
         targets = targets | {"labels"}
     keys = dict.fromkeys(key for item in items for key in item)
     items = [
-        {key: item[key] if key in item else default(key, item, items, targets) for key in keys}
+        {
+            key: item[key] if key in item else default(key, item, items, targets)
+            for key in keys
+            if key in item or key in ROW_FIELDS
+        }
         for item in items
     ]
 
@@ -460,30 +448,56 @@ def collate(model, items: list) -> dict:
         or "right"
     )
     encoding = {}
-    others = [
-        {k: v for k, v in item.items() if k not in ROW_FIELDS} for item in items
-    ]
-    if others[0]:
+    for key in keys:
+        rows = [item[key] for item in items if key in item]
+        if key in ROW_FIELDS:
+            encoding[key] = pad(model, key, rows, side == "left" and key not in targets)
+        else:
+            encoding[key] = concat(model, key, rows)
+    return encoding
+
+
+def concat(model, key: str, tensors: list) -> torch.Tensor:
+    """Concatenate a field outside `ROW_FIELDS` across the invokes that carry it.
+
+    Each tensor is one invoke's images in its processor's layout, an entry per
+    image or the patches of every image on one axis, so they concatenate along
+    the first axis in row order, and an invoke without one adds none. Tensors
+    of different shapes need a padding only the pipeline's ``pad_collate_fn``
+    knows: it pads one-row tensors along the second axis (audio, per-token
+    fields), reads only the first row of any other, and refuses ``pixel_values``.
+    """
+    tensors = [tensor.to(tensors[0].device) for tensor in tensors]
+    if len({tensor.shape[1:] for tensor in tensors}) == 1:
+        return torch.cat(tensors)
+    if all(len(tensor) == 1 for tensor in tensors):
         from transformers.pipelines.base import pad_collate_fn
 
-        encoding.update(pad_collate_fn(model.tokenizer, feature)(others))
-    for key in keys:
-        if key in ROW_FIELDS:
-            rows = [item[key] for item in items]
-            encoding[key] = pad(model, key, rows, side == "left" and key not in targets)
-    return encoding
+        pipeline_collate = pad_collate_fn(
+            model.tokenizer, model.feature_extractor or model.image_processor
+        )
+        try:
+            return pipeline_collate([{key: tensor} for tensor in tensors])[key]
+        except RuntimeError:
+            pass
+    raise ValueError(
+        f"Can't batch `{key}`: the invokes' tensors have shapes "
+        f"{', '.join(str(tuple(tensor.shape)) for tensor in tensors)}, which "
+        "don't concatenate along the first axis. Run the processor once over "
+        "these inputs and pass its encoding in one invoke."
+    )
 
 
 def default(key: str, item: dict, items: list, targets: frozenset) -> torch.Tensor:
     """The value of ``key`` for a row that leaves it out, so it batches with ``items``.
 
-    Segment zero, positions counted from the row's first token, and a label
-    the loss ignores. A field with no default (a decoder input, a float
-    label) has to be passed by every invoke or none.
+    Segment zero, a text token's type, positions counted from the row's first
+    token, and a label the loss ignores. A field with no default (a decoder
+    input, a float label) has to be passed by every invoke or none.
     """
     present = [other[key] for other in items if key in other]
     ids = item.get("input_ids", item.get("inputs_embeds"))
-    if ids is not None and key == "token_type_ids":
+    if ids is not None and key in ("token_type_ids", "mm_token_type_ids"):
         return torch.zeros(ids.shape[:2], dtype=torch.long)
     if ids is not None and key == "position_ids":
         return positions(item.get("attention_mask", torch.ones(ids.shape[:2])))
@@ -571,18 +585,6 @@ def is_task_input(data: Any) -> bool:
     )
 
 
-def has_nontext_keys(encoding: Any) -> bool:
-    """Whether an encoding carries a tensor beyond the text fields of `ROW_FIELDS`.
-
-    Tensors only: a flag riding along (``output_hidden_states=True``) is a
-    forward argument, and says nothing about what the input is.
-    """
-    return any(
-        key not in ROW_FIELDS and isinstance(value, torch.Tensor)
-        for key, value in dict(encoding).items()
-    )
-
-
 def input_key(encoding: Mapping) -> Optional[str]:
     """Which field names the tokens, ``input_ids`` or ``inputs_embeds``; ``None`` for neither."""
     for key in ("input_ids", "inputs_embeds"):
@@ -622,10 +624,11 @@ def as_encoding(data: Any, kwargs: dict) -> Optional[dict]:
 
 
 def encode_pretokenized(encoding: dict) -> tuple:
-    """A text encoding -> (one model-input dict per row, forward kwargs).
+    """An encoding -> (one model-input dict per row, forward kwargs).
 
     Its `ROW_FIELDS` are split into rows, each keeping a leading batch
-    dimension of 1 for `collate`; the rest are forward arguments.
+    dimension of 1 for `collate`. Any other tensor with an axis stays whole
+    on the first row (see `concat`); the rest are forward arguments.
     """
     fields = {
         key: value
@@ -637,6 +640,8 @@ def encode_pretokenized(encoding: dict) -> tuple:
     source = input_key(fields)
     inputs, batched = split(source, fields.pop(source))
     items = [{source: row} for row in inputs]
+    for key in [k for k, v in forward.items() if isinstance(v, torch.Tensor) and v.dim()]:
+        items[0][key] = forward.pop(key)
     # No mask to assume beside a key-value cache: it would have to cover the
     # cached tokens too, and the model builds that one itself.
     if "attention_mask" not in fields and encoding.get("past_key_values") is None:
