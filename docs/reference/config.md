@@ -35,7 +35,7 @@ from nnsight import CONFIG
 
 CONFIG.APP.DEBUG = True                       # this process only
 CONFIG.save()                                 # persist current values to the user file
-CONFIG.set_default_api_key("YOUR_NDIF_KEY")   # set APIKEY and save in one call
+CONFIG.set_default_api_key("YOUR_NDIF_KEY")   # set APIKEY and write only the key to the user file
 ```
 
 ## `CONFIG.API.*`

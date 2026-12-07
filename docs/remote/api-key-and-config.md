@@ -25,7 +25,7 @@ Config is layered: shipped defaults < user config file < environment (`Config` i
 ```python
 from nnsight import CONFIG
 
-CONFIG.set_default_api_key("YOUR_API_KEY")   # sets CONFIG.API.APIKEY and saves the user config file
+CONFIG.set_default_api_key("YOUR_API_KEY")   # sets CONFIG.API.APIKEY and writes the key to the user config file
 ```
 
 Or, HuggingFace-style, use `login` — it prompts for the key with `getpass` (never echoed), verifies it against the service (best-effort: the key is still saved, with a note, if the service can't be reached or doesn't recognize it), and persists it:

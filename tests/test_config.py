@@ -89,3 +89,19 @@ class TestSetDefaultApiKey:
 
         # A fresh load picks the key back up from the persisted file.
         assert Config.load().API.APIKEY == "saved-key"
+
+    def test_writes_only_the_key(self, monkeypatch, tmp_path):
+        # NDIF_HOST, NNSIGHT_DEBUG and `-v` apply to the process that sees them:
+        # saving the key leaves them, and the shipped defaults, out of the file.
+        path = tmp_path / "config.yaml"
+        path.write_text(yaml.safe_dump({"API": {"HOST": "http://file-host"}}))
+        monkeypatch.setenv("NNSIGHT_CONFIG", str(path))
+        monkeypatch.setenv("NDIF_HOST", "http://env-host")
+        monkeypatch.setenv("NNSIGHT_DEBUG", "1")
+        monkeypatch.setattr(sys, "argv", ["script.py", "-v"])
+
+        Config.load().set_default_api_key("saved-key")
+
+        assert yaml.safe_load(path.read_text()) == {
+            "API": {"HOST": "http://file-host", "APIKEY": "saved-key"}
+        }
