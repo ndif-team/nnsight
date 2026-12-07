@@ -72,9 +72,10 @@ def _narrow_tensor(self, tensor, group):
 
 A tensor is treated as batched only when its leading dim equals `total` (the
 combined batch size), so a tensor whose dim 0 is sequence length or hidden size
-passes through untouched. `narrow` returns `value` unchanged when not batching or
-for a groupless (empty) invoke. It is called from `Mediator.handle` for every
-`Event.VALUE` (`interleaver.py`).
+passes through untouched. A 0-d tensor has no dim 0, so `narrow` serves it whole
+and `widen` replaces it without calling the per-tensor methods. `narrow` returns
+`value` unchanged when not batching or for a groupless (empty) invoke. It is called
+from `Mediator.handle` for every `Event.VALUE` (`interleaver.py`).
 
 The slice is stamped `_nnsight_batch = True`. A `.backward()` gradient hook uses
 that marker to tell a batch slice from a user-made view: the slice isn't in the loss
