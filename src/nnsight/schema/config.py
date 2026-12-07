@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import yaml
-from pydantic import BaseModel, PrivateAttr
+from pydantic import BaseModel
 
 
 class ApiConfig(BaseModel):
@@ -102,12 +102,6 @@ class Config(BaseModel):
     API: ApiConfig = ApiConfig()
     APP: AppConfig = AppConfig()
 
-    # What the environment and command line overrode at load, as
-    # ``{(section, field): (value from the files, override)}``. `save` writes the
-    # file value back for these, so a one-off ``NDIF_HOST`` or ``-v`` doesn't
-    # become the user file's setting for every later session.
-    _overrides: dict = PrivateAttr(default_factory=dict)
-
     @classmethod
     def load(cls) -> Config:
         # shipped defaults < user file < environment
@@ -127,67 +121,53 @@ class Config(BaseModel):
         # name (leaving any key from the config files in place if neither is set).
         api_key = os.environ.get("NDIF_API_KEY")
         if api_key:
-            self._override("API", "APIKEY", api_key)
+            self.API.APIKEY = api_key
         elif self.API.APIKEY is None:
-            secret = _colab_userdata("NDIF_API_KEY")
-            if secret:
-                self._override("API", "APIKEY", secret)
+            self.API.APIKEY = _colab_userdata("NDIF_API_KEY")
 
         host = os.environ.get("NDIF_HOST")
         if host:
-            self._override("API", "HOST", host)
+            self.API.HOST = host
 
         if os.environ.get("NNSIGHT_DEBUG"):
-            self._override("APP", "DEBUG", True)
+            self.APP.DEBUG = True
 
         # Default-on guard; set NNSIGHT_DISABLE_CPP_BACKTRACE to a falsy value to
         # keep torch's C++ backtrace capture (and the greenlet segfault risk).
         cpp_backtrace = os.environ.get("NNSIGHT_DISABLE_CPP_BACKTRACE")
         if cpp_backtrace is not None:
-            disable = cpp_backtrace.strip().lower() not in (
+            self.APP.DISABLE_CPP_BACKTRACE = cpp_backtrace.strip().lower() not in (
                 "0",
                 "false",
                 "no",
                 "off",
                 "",
             )
-            self._override("APP", "DISABLE_CPP_BACKTRACE", disable)
 
     def _from_cli(self) -> None:
         # `-v`/`--verbose` on the launching command turns on debug mode (verbose
         # remote logging and full, unfiltered tracebacks).
         if "-v" in sys.argv or "--verbose" in sys.argv:
-            self._override("APP", "DEBUG", True)
-
-    def _override(self, section: str, field: str, value: Any) -> None:
-        """Set ``section.field`` for this process only, remembering the file value."""
-        model = getattr(self, section)
-        before = self._overrides.get((section, field), (getattr(model, field),))[0]
-        self._overrides[(section, field)] = (before, value)
-        setattr(model, field, value)
+            self.APP.DEBUG = True
 
     def save(self) -> None:
-        """Persist the current config to the user config file (created if needed).
-
-        A value the environment or command line set at load (``NDIF_HOST``,
-        ``NDIF_API_KEY``, ``NNSIGHT_DEBUG``, ``-v``, ...) is written as the value
-        it overrode, unless it has been changed since: those apply to the
-        process that saw them, and the file sits below them in precedence.
-        """
-        data = self.model_dump()
-        for (section, field), (before, override) in self._overrides.items():
-            if data[section][field] == override:
-                data[section][field] = before
+        """Persist the current config to the user config file (created if needed)."""
         path = _user_config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(yaml.safe_dump(data))
+        path.write_text(yaml.safe_dump(self.model_dump()))
 
     def set_default_api_key(self, api_key: str) -> None:
-        """Set the NDIF API key and persist it to the user config file."""
+        """Set the NDIF API key and write it to the user config file.
+
+        Only the key is written. `save` would also write what the environment or
+        command line set for this run (``NDIF_HOST``, ``-v``).
+        """
         self.API.APIKEY = api_key
-        # Saved even when it equals an NDIF_API_KEY the environment set.
-        self._overrides.pop(("API", "APIKEY"), None)
-        self.save()
+        path = _user_config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            yaml.safe_dump(_merge(_read_yaml(path), {"API": {"APIKEY": api_key}}))
+        )
 
 
 CONFIG = Config.load()

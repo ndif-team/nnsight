@@ -28,14 +28,14 @@ Load order (`Config.load`), later wins:
 2. **User file** — `~/.config/nnsight/config.yaml` (or `$XDG_CONFIG_HOME/nnsight/config.yaml`, or the path in `$NNSIGHT_CONFIG`), merged over the defaults.
 3. **Environment** — `NDIF_API_KEY`, `NDIF_HOST`, `NNSIGHT_DEBUG`, `NNSIGHT_DISABLE_CPP_BACKTRACE` (see below). In Colab, a `NDIF_API_KEY` notebook secret is a fallback when no env var and no file key is set.
 
-`CONFIG.save()` writes the current values to the **user** file (creating it if needed) — never to the shipped one. A value only the environment or `-v` supplied is written as the file value it overrode, so it stays a setting for that run only.
+`CONFIG.save()` writes the current values to the **user** file (creating it if needed) — never to the shipped one.
 
 ```python
 from nnsight import CONFIG
 
 CONFIG.APP.DEBUG = True                       # this process only
 CONFIG.save()                                 # persist current values to the user file
-CONFIG.set_default_api_key("YOUR_NDIF_KEY")   # set APIKEY and save in one call
+CONFIG.set_default_api_key("YOUR_NDIF_KEY")   # set APIKEY and write only the key to the user file
 ```
 
 ## `CONFIG.API.*`
