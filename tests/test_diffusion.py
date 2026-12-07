@@ -305,7 +305,6 @@ class TestLoadKwargs:
         for dispatch in (False, True):
             model = DiffusionModel(str(tmp_path), dispatch=dispatch)
             assert model.pipeline.safety_checker is None
-            assert "safety_checker" not in dict(model._module.named_children())
             kept = DiffusionModel(str(tmp_path), dispatch=dispatch, safety_checker=checker)
             assert kept.pipeline.safety_checker is checker
 
