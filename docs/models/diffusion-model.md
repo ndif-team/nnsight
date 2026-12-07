@@ -43,7 +43,8 @@ DiffusionModel(
 | `dispatch` | `True` loads real weights via `from_pretrained` during `__init__`. `False` (default) builds a meta pipeline: each `nn.Module` component from its config on the `meta` device, light components (schedulers, tokenizers) loaded normally (`_build_component`). |
 | `rename` | Module-path aliases, e.g. `{"unet": "denoiser"}`. |
 | `dtype`, `device` | See [Precision and placement](#precision-and-placement). |
-| `device_map`, `variant`, `safety_checker=None`, ... | Forwarded to `from_pretrained`. The lazy build reads every config with `cache_dir`, `token`, `local_files_only` and `force_download`, and a kwarg naming a component is used there too: `unet=my_unet` in place of building it, `None` to leave it out (`text_encoder_3=None`). |
+| `safety_checker` | A checker to run on the output images. Without it none is loaded, even where the repo declares one, so images come back unfiltered. A loaded pipeline keeps its own. |
+| `device_map`, `variant`, ... | Forwarded to `from_pretrained`. The lazy build reads every config with `cache_dir`, `token`, `local_files_only` and `force_download`, and a kwarg naming a component is used there too: `unet=my_unet` in place of building it, `None` to leave it out (`text_encoder_3=None`). |
 
 ### A different task from the same weights
 

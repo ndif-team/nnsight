@@ -176,6 +176,7 @@ class DiffusionModel(HuggingFaceModel):
             device; ``dtype=`` (or ``torch_dtype=``) also takes a dtype name or a
             quantization name (``"nf4"``, ``"int8"``, ...). ``rename=`` exposes
             components under different envoy names (e.g. ``{"unet": "denoiser"}``);
+            ``safety_checker=`` keeps a checker, which is otherwise not loaded;
             ``dispatch=True`` loads real weights immediately instead of building
             lazily on the meta device.
 
@@ -222,6 +223,17 @@ class DiffusionModel(HuggingFaceModel):
             return diffusers.DiffusionPipeline
         return getattr(diffusers, _TASKS[task])
 
+    @staticmethod
+    def _checker_off(pipeline_cls: type) -> dict:
+        """The keywords that build ``pipeline_cls`` without its safety checker.
+
+        None for a class that takes no ``requires_safety_checker``: a Cosmos
+        pipeline builds a checker when it is given none.
+        """
+        if "requires_safety_checker" in inspect.signature(pipeline_cls.__init__).parameters:
+            return {"safety_checker": None, "requires_safety_checker": False}
+        return {}
+
     # -- loading -------------------------------------------------------------
 
     def _meta_pipeline(self, repo_id: str, **kwargs: Any) -> "DiffusionPipeline":
@@ -243,6 +255,7 @@ class DiffusionModel(HuggingFaceModel):
         # The declared class whatever the task: an Auto class cannot be
         # constructed, and every task's class takes the same components.
         pipeline_cls = getattr(diffusers, config["_class_name"])
+        kwargs = {**self._checker_off(pipeline_cls), **kwargs}
 
         # Every constructor argument, from the config or as passed: the split
         # `from_pretrained` makes.
@@ -291,6 +304,8 @@ class DiffusionModel(HuggingFaceModel):
         if fmt is QUANTIZATIONS["fp8"]:
             raise ValueError("diffusers has no backend for dtype='fp8'; use 'nf4' or 'int8'.")
         kwargs = resolve_load_kwargs(kwargs)
+        index = diffusers.DiffusionPipeline.load_config(repo_id, revision=self.revision, **kwargs)
+        kwargs = {**self._checker_off(getattr(diffusers, index["_class_name"])), **kwargs}
         if fmt is not None:
             # diffusers' `from_pretrained` refuses any config but a pipeline-level one.
             config = kwargs["quantization_config"]
@@ -301,9 +316,7 @@ class DiffusionModel(HuggingFaceModel):
                 # quantized model refuses. The other conditions keep diffusers from warning.
                 components_to_quantize=[
                     name
-                    for name, spec in diffusers.DiffusionPipeline.load_config(
-                        repo_id, revision=self.revision, **kwargs
-                    ).items()
+                    for name, spec in index.items()
                     if isinstance(spec, list) and spec[0] and name not in kwargs and name != "vae"
                 ],
             )

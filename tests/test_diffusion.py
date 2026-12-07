@@ -11,6 +11,8 @@ declares, the load kwargs, and quantization names in ``dtype=``.
 """
 
 
+import logging
+
 import nnsight
 import pytest
 import torch
@@ -292,6 +294,26 @@ class TestTheTaskInputsReachTheModel:
 
 
 class TestLoadKwargs:
+    def test_the_safety_checker_is_off_unless_passed(self, tmp_path):
+        from diffusers.pipelines.stable_diffusion.safety_checker import StableDiffusionSafetyChecker
+        from transformers import CLIPConfig
+
+        tiny = {"hidden_size": 32, "intermediate_size": 37, "num_attention_heads": 4, "num_hidden_layers": 2}
+        checker = StableDiffusionSafetyChecker(CLIPConfig(text_config=tiny, vision_config=tiny, projection_dim=32))
+        StableDiffusionPipeline.from_pretrained(REPO, safety_checker=checker).save_pretrained(tmp_path)
+
+        for dispatch in (False, True):
+            model = DiffusionModel(str(tmp_path), dispatch=dispatch)
+            assert model.pipeline.safety_checker is None
+            assert "safety_checker" not in dict(model._module.named_children())
+            kept = DiffusionModel(str(tmp_path), dispatch=dispatch, safety_checker=checker)
+            assert kept.pipeline.safety_checker is checker
+
+    def test_a_pipeline_that_takes_no_checker_gets_no_keyword(self, caplog, monkeypatch):
+        monkeypatch.setattr(logging.getLogger("diffusers"), "propagate", True)
+        DiffusionModel("hf-internal-testing/tiny-sdxl-pipe", dispatch=True)
+        assert "not expected" not in caplog.text
+
     @pytest.mark.parametrize(
         "kwargs,expected",
         [
