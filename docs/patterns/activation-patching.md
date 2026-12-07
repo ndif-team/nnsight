@@ -146,11 +146,11 @@ token after the subjects. Separate traces keep both sequences unpadded.
 ```python
 from nnsight import save
 
-clean = "The capital of Germany is"
-corrupt = "The capital of the United States is"
-clean_ids, clean_subject = positions_for(model.tokenizer, clean, "Germany")
+clean_prompt = "The capital of Germany is"
+corrupt_prompt = "The capital of the United States is"
+clean_ids, clean_subject = positions_for(model.tokenizer, clean_prompt, "Germany")
 corrupt_ids, corrupt_subject = positions_for(
-    model.tokenizer, corrupt, "the United States"
+    model.tokenizer, corrupt_prompt, "the United States"
 )
 pairs, clean_skipped, corrupt_skipped = align_prompt_ids(clean_ids, corrupt_ids)
 print("skipped token ranges", clean_skipped, corrupt_skipped)
