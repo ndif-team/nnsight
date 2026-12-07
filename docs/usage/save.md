@@ -12,8 +12,6 @@ Variables assigned inside a tracing context (`model.trace`, `model.generate`, `m
 
 Using an unsaved name after the block raises `NameError: name 'hidden' is not defined` (`UnboundLocalError` inside a function) — the fix is a save inside the block.
 
-A function can declare a module variable with `global` before entering a trace. Assigning a saved value to that name inside the trace updates the module variable.
-
 ## Canonical pattern
 
 ```python

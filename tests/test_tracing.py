@@ -646,6 +646,7 @@ class TestNesting:
         monkeypatch.setitem(globals(), "_saved_output", None)
         monkeypatch.setitem(globals(), "_unsaved_output", None)
         monkeypatch.setitem(globals(), "_shadowed_output", None)
+        monkeypatch.setitem(globals(), "_declared_in_block", None)
 
         def capture():
             global _saved_output, _unsaved_output
@@ -656,6 +657,8 @@ class TestNesting:
                 _unsaved_output = model.output + 1
                 _shadowed_output = nnsight.save(model.output + 2)
                 nonlocal_output = nnsight.save(model.output + 3)
+                global _declared_in_block
+                _declared_in_block = nnsight.save(model.output + 4)
             return _saved_output, _shadowed_output
 
         saved, shadowed = capture()
@@ -664,6 +667,7 @@ class TestNesting:
         torch.testing.assert_close(globals()["_saved_output"], value)
         torch.testing.assert_close(shadowed, value + 2)
         torch.testing.assert_close(nonlocal_output, value + 3)
+        torch.testing.assert_close(globals()["_declared_in_block"], value + 4)
         assert globals()["_unsaved_output"] is None
         assert globals()["_shadowed_output"] is None
 
