@@ -178,8 +178,8 @@ with model.trace(prompt):
 
 The quantiles are only as good as the reference set: these 53 tokens leave about
 two tokens in each tail, so nearly every firing lands in-band. Use thousands of
-tokens, and for a large corpus move each saved tensor to CPU and bring `low`/`high`
-back with `.to(act.device)` in pass 2. `torch.quantile` refuses fp16 and bf16,
+tokens, and for a large corpus move each saved tensor to CPU and bring `low`, `high`
+and `mean` back with `.to(act.device)` in pass 2. `torch.quantile` refuses fp16 and bf16,
 hence `.float()`, and wants its quantile tensor on the input's device, hence
 `new_tensor`. On gated MLPs (SwiGLU or GeGLU: Llama, Qwen, Gemma) the neuron is
 the input to the down projection, `act_fn(gate_proj(x)) * up_proj(x)`: read and
