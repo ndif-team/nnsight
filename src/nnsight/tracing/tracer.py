@@ -554,9 +554,12 @@ class Tracer:
         """Wrap the block's *body* (not the ``with`` line) in a compilable module.
 
         ``fix_missing_locations`` backfills line/column info so the synthesized
-        module can be compiled.
+        module can be compiled. A ``global`` statement in the body is left out: it
+        means nothing in a module, and its assignment would bypass the block's
+        [`Scope`][nnsight.tracing.util.Scope].
         """
-        module = ast.Module(body=node.body, type_ignores=[])
+        body = [statement for statement in node.body if not isinstance(statement, ast.Global)]
+        module = ast.Module(body=body, type_ignores=[])
         ast.fix_missing_locations(module)
         return module
 
