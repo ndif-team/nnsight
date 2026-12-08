@@ -1077,6 +1077,34 @@ def test_vectorized_is_refused_with_batched_or_serve():
         VLLM.edit(SimpleNamespace(), vectorized=True, batched=True)
 
 
+def test_a_singleton_group_runs_per_request_calls_without_vmap(monkeypatch):
+    import nnsight.modeling.vllm.vectorized as vectorized
+
+    def fail_vmap(*args, **kwargs):
+        raise AssertionError("vmap should not be called for a singleton group")
+
+    monkeypatch.setattr(vectorized, "vmap", fail_vmap)
+    batch = SimpleNamespace(size=1, spans=[(0, 3)], token_to_req=torch.zeros(3, dtype=torch.long), ends=torch.tensor([2]))
+    raw = torch.randn(3, D)
+    tokens = Tokens(raw.clone(), batch)
+    last = tokens[-1:]
+    cond = last.float().norm(dim=-1, keepdim=True) > 0.0
+    mixed = torch.where(cond, last + 1.0, last)
+    top = mixed.topk(2, dim=-1)
+    last += 2.0
+
+    ref = raw.clone()
+    ref_last = ref[-1:]
+    ref_mixed = torch.where(ref_last.float().norm(dim=-1, keepdim=True) > 0.0, ref_last + 1.0, ref_last)
+    ref_top = ref_mixed.topk(2, dim=-1)
+    ref[-1:] += 2.0
+
+    assert torch.equal(split(mixed, batch)[0], ref_mixed)
+    got_top = split(top, batch)[0]
+    assert torch.equal(got_top.values, ref_top.values) and torch.equal(got_top.indices, ref_top.indices)
+    assert torch.equal(tokens.physical, ref)
+
+
 def test_every_place_nnsight_acts_for_the_running_block_has_a_decision():
     # A new entry point fails here until someone decides what a vectorized block gets there.
     import pathlib

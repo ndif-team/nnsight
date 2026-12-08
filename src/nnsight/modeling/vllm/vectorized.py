@@ -642,14 +642,34 @@ def _inplace(name: str) -> bool:
     return name.endswith("_") and not name.endswith("__")
 
 
+def _unsqueeze0(value: Any) -> Any:
+    """Add a leading size-1 request axis to every tensor in ``value``."""
+    if isinstance(value, torch.Tensor):
+        return value.unsqueeze(0)
+    if isinstance(value, tuple) and hasattr(value, "_fields"):
+        return type(value)(*(_unsqueeze0(item) for item in value))
+    if isinstance(value, (list, tuple)):
+        return type(value)(_unsqueeze0(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _unsqueeze0(item) for key, item in value.items()}
+    return value
+
+
 def _each(func: Callable, name: str, args: tuple, kwargs: dict) -> Any:
-    """A call on `Requests` values: ``torch.vmap`` of it over the requests."""
+    """A call on `Requests` values: direct on a singleton group, ``torch.vmap`` over multiple requests."""
     found = _values((args, kwargs))
     batch, target = found[0].batch, found[0]
     slots = iter(range(len(found)))
     args, kwargs = _map((args, kwargs), lambda value: _Slot(next(slots)))
 
     def run(tensors: list) -> Any:
+        # A singleton group needs no functorch tracing; calling `func` on the
+        # single request directly avoids per-op `vmap` overhead under high
+        # program heterogeneity (G ~ B).
+        if len(tensors[0]) == 1:
+            single = [tensor[0] for tensor in tensors]
+            out = func(*_fill(args, single), **_fill(kwargs, single))
+            return None if _inplace(name) else _unsqueeze0(out)
         try:
             return vmap(lambda *given: func(*_fill(args, given), **_fill(kwargs, given)))(*tensors)
         except Exception as error:
