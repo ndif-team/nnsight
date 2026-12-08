@@ -19,10 +19,12 @@ onto its own tokens within it.
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import contextlib
 import os
 import re
+import threading
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -34,6 +36,13 @@ from ..mixins.remotable import Remotable
 
 if TYPE_CHECKING:
     from torch.nn import Module
+
+
+class _Engine:
+    """Stands in a pickled model for its engine, which is resolved by persistent id."""
+
+    def __init__(self) -> None:
+        self._persistent_id = "Engine"
 
 
 class VLLM(Remotable):
@@ -168,6 +177,10 @@ class VLLM(Remotable):
         kwargs.setdefault("envoys", parallel_envoys())
 
         super().__init__(*args, **kwargs)
+
+        # Threads tracing one async engine build their workers on its
+        # interleaver, a trace at a time (see `_threaded`).
+        self.interleaver.building = threading.Lock()
 
     @staticmethod
     def _init_distributed() -> None:
@@ -631,6 +644,7 @@ class VLLM(Remotable):
             self._async_engine
             and kwargs.get("backend") is None
             and not kwargs.get("remote")
+            and not self._threaded()
         ):
             from .async_backend import AsyncVLLMBackend
 
@@ -888,31 +902,88 @@ class VLLM(Remotable):
         because nothing else will: the streaming backend runs only for traces
         nnsight itself submitted, so without this a registered block's values
         would have no way onto these outputs.
+
+        ``params`` and ``lora_request`` are one for every prompt, or a list with
+        one per prompt.
         """
-        import asyncio
         import uuid
+
+        from vllm.sampling_params import RequestOutputKind
 
         from .engines.engine import acollect, attach
 
         engine = self.vllm_entrypoint
         if not isinstance(prompts, (list, tuple)):
             prompts = [prompts]
+        if not isinstance(params, list):
+            params = [params] * len(prompts)
+        if not isinstance(lora_request, list):
+            lora_request = [lora_request] * len(prompts)
 
-        async def run(prompt: Any) -> Any:
+        async def run(prompt: Any, param: Any, adapter: Any) -> Any:
             request_id = uuid.uuid4().hex
+            # As the synchronous engine does. Streamed, the last output lacks
+            # the sampled sequences (`n`) that ended before the final step.
+            param.output_kind = RequestOutputKind.FINAL_ONLY
             output = None
-            async for output in engine.generate(
-                prompt, params, request_id, lora_request=lora_request
-            ):
-                pass
-            if output is None:
-                return None
-            entry = await acollect(engine, request_id, output)
-            if entry is not None:
-                attach(output, entry)
-            return output
+            collected = False
+            try:
+                async for output in engine.generate(
+                    prompt, param, request_id, lora_request=adapter
+                ):
+                    pass
+                if output is None:
+                    return None
+                entry = await acollect(engine, request_id, output)
+                collected = True
+                if entry is not None:
+                    attach(output, entry)
+                return output
+            finally:
+                # Cancelled part-way: vLLM aborts the request, and the collect
+                # is what frees its worker.
+                if not collected:
+                    with contextlib.suppress(Exception):  # an engine that died
+                        await asyncio.shield(acollect(engine, request_id))
 
-        return list(await asyncio.gather(*(run(prompt) for prompt in prompts)))
+        return list(
+            await asyncio.gather(
+                *(run(*request) for request in zip(prompts, params, lora_request))
+            )
+        )
+
+    def _threaded(self) -> bool:
+        """Whether the caller is on another thread than the async engine's loop.
+
+        A stream cannot be consumed there, so a trace runs to completion as on a
+        synchronous engine. Its requests join whatever the engine is batching,
+        which is how several threads share one engine.
+        """
+        # The engine answers on the loop it was built in, where this task runs.
+        handler = getattr(self.vllm_entrypoint, "output_handler", None)
+        if handler is None or not handler.get_loop().is_running():
+            return False
+        try:
+            return asyncio.get_running_loop() is not handler.get_loop()
+        except RuntimeError:
+            return True
+
+    def _wait(self, coroutine: Any) -> Any:
+        """Run ``coroutine`` on the engine's loop and wait for it on this thread."""
+        future = asyncio.run_coroutine_threadsafe(
+            coroutine, self.vllm_entrypoint.output_handler.get_loop()
+        )
+        done = threading.Event()
+        future.add_done_callback(lambda _: done.set())
+        try:
+            # In short waits, so an exception raised in this thread from
+            # another one (`PyThreadState_SetAsyncExc`) lands.
+            while not done.wait(0.1):
+                pass
+        except BaseException:
+            future.cancel()
+            raise
+        return future.result()
 
     def _call(
         self, prompts: list, params: list, lora_requests: list, **kwargs: Any
@@ -1105,15 +1176,31 @@ class VLLM(Remotable):
     def _remoteable_from_model_key(cls, model_key: str, **kwargs: Any) -> "VLLM":
         return cls(model_key, **kwargs)
 
+    @classmethod
+    def _remoteable_describe_checkpoint(cls, model_key: str, dtype: str) -> Any:
+        """Describe the repo from the Hub, as a HuggingFace model is.
+
+        The base default builds the meta tree to count it, which needs vLLM, and
+        a server sizing a model to place it need not have vLLM installed.
+        """
+        import json
+
+        from ..huggingface import HuggingFaceModel
+
+        return HuggingFaceModel._remoteable_describe_checkpoint(
+            json.dumps({"repo_id": model_key}), dtype
+        )
+
     def _remoteable_persistent_objects(self) -> dict:
         objects = super()._remoteable_persistent_objects()
         objects["Tokenizer"] = self.tokenizer
+        objects["Engine"] = self.vllm_entrypoint
         return objects
 
     def __getstate__(self) -> dict:
         state = super().__getstate__()
-        # The engine is a live process handle; the far side has its own.
-        state["vllm_entrypoint"] = None
+        # The engine is a live process handle; the far side has its own, or none.
+        state["vllm_entrypoint"] = _Engine()
         if self.tokenizer is not None:
             self.tokenizer._persistent_id = "Tokenizer"
         return state
