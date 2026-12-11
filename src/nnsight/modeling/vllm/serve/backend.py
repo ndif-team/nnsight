@@ -78,7 +78,7 @@ class LocalServeBackend(Backend):
             response = client.post(
                 f"{self.host}/v1/nnsight/generate",
                 content=blob,
-                headers=http.headers(self.api_key),
+                headers=http.headers(self.api_key, self.model.owner),
             )
         http.check(response)
 

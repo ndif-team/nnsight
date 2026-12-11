@@ -69,6 +69,7 @@ class NNsightGPUWorker(Worker):
         name: str | None = None,
         batched: bool = False,
         vectorized: bool = False,
+        aliases: dict | None = None,
     ) -> None:
         """Install a block this worker runs for every request (``collective_rpc``).
 
@@ -77,12 +78,16 @@ class NNsightGPUWorker(Worker):
         does too, for a block written for one request.
         """
         return self.model_runner.nnsight_register(
-            registration_id, payload, name=name, batched=batched, vectorized=vectorized
+            registration_id, payload, name=name, batched=batched, vectorized=vectorized, aliases=aliases
         )
 
     def nnsight_attach(self, name: str, payload: bytes, rows: str | None) -> None:
         """Add a module to this worker's model tree (``collective_rpc``)."""
         return self.model_runner.nnsight_attach(name, payload, rows)
+
+    def nnsight_detach(self, name: str) -> None:
+        """Take a module `nnsight_attach` added out of this worker's model tree (``collective_rpc``)."""
+        return self.model_runner.nnsight_detach(name)
 
     def nnsight_clear_registered(self, registration_id: str) -> None:
         """Remove a registration from this worker (``collective_rpc``)."""

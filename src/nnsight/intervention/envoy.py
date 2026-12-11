@@ -320,6 +320,22 @@ class Envoy:
         self._module.add_module(name, module)
         return self._wrap_envoy(name, module)
 
+    def _remove_envoy(self, name: str) -> torch.nn.Module:
+        """Undo `_add_envoy`: the submodule leaves ``self._module`` and its envoys leave the tree."""
+        if self.interleaver.shared:
+            raise AttributeError(
+                f"Cannot detach {name!r} from {self.path!r}; this envoy tree is shared "
+                "by every request this engine serves"
+            )
+        envoy = self._child_map.pop(name)
+        self._children.remove(envoy)
+        for part in envoy.modules():
+            if self.interleaver.envoys.get(id(part._module)) is part:
+                del self.interleaver.envoys[id(part._module)]
+        object.__delattr__(self, name)
+        module = self._module._modules.pop(name)
+        return module
+
     def _resolve_envoy_class(self, module: torch.nn.Module, path: str) -> type["Envoy"]:
         """The [`Envoy`][nnsight.intervention.envoy.Envoy] class to wrap ``module`` (at ``path``) with.
 

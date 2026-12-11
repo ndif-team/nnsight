@@ -168,3 +168,26 @@ def test_a_module_serialized_with_another_tree_is_sent_with_its_weights(qwen_ref
         ours, stream = _read(qwen_ref, "carried_dictionary")
         ours, stream = ours.save(), stream.save()
     _close(ours.float().cpu(), module(stream.float().cpu()), 1e-3)
+
+
+@torch.no_grad()
+def test_a_detached_module_leaves_the_engine_and_the_name_is_free_again(qwen_ref):
+    width = qwen_ref.model.norm.weight.shape[0]
+    old = qwen_ref.attach("short_lived", torch.nn.Linear(width, 2, dtype=torch.bfloat16))
+    qwen_ref.detach("short_lived")
+    assert not hasattr(qwen_ref, "short_lived")
+    # The old envoy travels by its path, which the engine no longer holds.
+    with pytest.raises(Exception, match="short_lived"):
+        with qwen_ref.trace(PROMPTS[0], **SAMPLING):
+            out = qwen_ref.model.layers[3].output
+            scores = old((out[0] + out[1])[-1:]).save()
+    replacement = torch.nn.Linear(width, 2, dtype=torch.bfloat16)
+    qwen_ref.attach("short_lived", replacement)
+    try:
+        with qwen_ref.trace(PROMPTS[0], **SAMPLING):
+            out = qwen_ref.model.layers[3].output
+            stream = (out[0] + out[1])[-1:].clone().save()
+            scores = qwen_ref.short_lived(stream).save()
+        assert torch.allclose(scores.float().cpu(), replacement(stream.cpu()).float(), atol=1e-2)
+    finally:
+        qwen_ref.detach("short_lived")

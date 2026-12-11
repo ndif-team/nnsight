@@ -18,8 +18,15 @@ in the worker processes.
 from __future__ import annotations
 
 import asyncio
+import base64
+import copy
+import hashlib
+import hmac
+import json
 import logging
 import pickle
+import secrets
+import time
 import uuid
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -43,6 +50,111 @@ _model: Optional["VLLM"] = None
 # Strong references to fire-and-forget worker-cleanup tasks, so the loop doesn't
 # garbage-collect them mid-flight (asyncio tracks tasks weakly).
 _cleanups: set = set()
+
+# Owners. Every request carries an owner key (``nnsight-owner``, `VLLM.owner`),
+# and an edit or module a client installs belongs to its key: only requests with
+# that key run the edit or reach the module, and only that key may remove it.
+# A request with the operator's ``--admin-key`` as its API key acts as the
+# operator, whose edits and modules are published: shared by every owner and
+# never expired. An owner the server has not heard from for `_owner_ttl`
+# seconds loses its edits and modules.
+_admin_key: Optional[str] = None
+_owner_ttl: float = 300.0
+_seen: dict[str, float] = {}  # owner -> when it was last heard from
+_held: dict[str, tuple[Optional[str], str]] = {}  # held name -> (owner or None if published, name it was attached as)
+_published: dict[str, bytes] = {}  # published module name -> its structure, on the meta device
+# Signs the export records a trace returns, so a record edited by a client is not read.
+_secret: bytes = secrets.token_bytes(32)
+
+
+def configure(admin_key: Optional[str] = None, owner_ttl: float = 300.0) -> None:
+    """Set the operator's key and how long an owner may go unheard before its objects are removed."""
+    global _admin_key, _owner_ttl
+    _admin_key, _owner_ttl = admin_key, owner_ttl
+
+
+def _caller(request: Request) -> Optional[str]:
+    """The owner a request acts for: ``None`` for the operator, else its owner key."""
+    if _admin_key is not None and request.headers.get("ndif-api-key") == _admin_key:
+        return None
+    owner = request.headers.get("nnsight-owner")
+    if not owner:
+        raise HTTPException(status_code=400, detail="send an nnsight-owner header (VLLM.owner)")
+    _seen[owner] = time.monotonic()
+    return owner
+
+
+def _aliases(owner: Optional[str]) -> dict:
+    """The names ``owner`` attached modules under -> the names the engine holds them under."""
+    return {name: held for held, (by, name) in _held.items() if by == owner and held != name}
+
+
+def _may_change(caller: Optional[str], owner: Optional[str], what: str) -> None:
+    """Refuse a change to an object the caller does not own; the operator may change any."""
+    if caller is not None and caller != owner:
+        raise HTTPException(status_code=403, detail=f"{what} belongs to another owner")
+
+
+def _signature(record: dict) -> str:
+    body = json.dumps({key: value for key, value in record.items() if key != "sig"}, sort_keys=True, default=str)
+    return hmac.new(_secret, body.encode(), hashlib.sha256).hexdigest()
+
+
+def _sign(value: Any, owner: Optional[str]) -> None:
+    """Stamp every export record in ``value`` with ``owner`` and the server's signature, in place."""
+    from vllm.outputs import CompletionOutput, RequestOutput
+
+    if isinstance(value, dict):
+        if "dtype" in value and "shape" in value and ("file" in value or "key" in value):
+            value["owner"] = owner
+            value["sig"] = _signature(value)
+            return
+        for item in value.values():
+            _sign(item, owner)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _sign(item, owner)
+    elif isinstance(value, (RequestOutput, CompletionOutput)):
+        # Set by the engine only on an output whose request saved something.
+        _sign(getattr(value, "saves", None), owner)
+        if isinstance(value, RequestOutput):
+            _sign(value.outputs, owner)
+
+
+async def expire(before: float) -> None:
+    """Remove the edits and modules of every owner last heard from before ``before``."""
+    model = _model
+    gone = {owner for owner, seen in _seen.items() if seen < before}
+    if not gone or model is None or model.vllm_entrypoint is None:
+        return
+    for owner in gone:
+        del _seen[owner]
+    # Edits first: one may call a module about to go.
+    for registration in list(model._installed_edits):
+        if registration.owner in gone:
+            try:
+                await registration.aclear()
+            except Exception:
+                logger.exception("Failed to clear expired edit %s", registration.id)
+    for held, (owner, _) in list(_held.items()):
+        if owner in gone:
+            try:
+                await model.adetach(held)
+            except Exception:
+                logger.exception("Failed to detach expired module %s", held)
+            del _held[held]
+
+
+async def _expire_forever() -> None:
+    while True:
+        await asyncio.sleep(_owner_ttl / 4)
+        await expire(time.monotonic() - _owner_ttl)
+
+
+@app.on_event("startup")
+async def _start_expiry() -> None:
+    task = asyncio.ensure_future(_expire_forever())
+    _cleanups.add(task)
 
 
 def _payload(saves: dict, error: Optional[dict]) -> Response:
@@ -73,6 +185,20 @@ async def health() -> dict:
     return {"status": "ok"}
 
 
+@app.post("/v1/nnsight/owner/heartbeat")
+async def heartbeat(request: Request) -> dict:
+    """Mark the caller's owner key as alive; reply how long it may go unheard."""
+    _caller(request)
+    return {"ttl": _owner_ttl}
+
+
+@app.post("/v1/nnsight/published")
+async def published() -> dict:
+    """The operator's published modules, by name, as base64 pickles of their structure on the meta device."""
+    _ready()
+    return {"modules": {name: base64.b64encode(payload).decode() for name, payload in _published.items()}}
+
+
 @app.post("/v1/nnsight/register/{registration_id}")
 async def register(
     registration_id: str, request: Request, name: Optional[str] = None, form: str = "auto"
@@ -97,12 +223,15 @@ async def register(
     from ..registration import FORMS, Registration
 
     model = _ready()
+    caller = _caller(request)
     if form not in FORMS:
         raise HTTPException(status_code=400, detail=f"form={form!r} is not one of {sorted(FORMS)}")
 
     # No prefix-caching check: every request this server runs is a trace, which
     # recomputes its whole prompt under a salt of its own (`VLLM._salted`).
     registration = Registration(model, registration_id, name=name, form=form)
+    registration.owner = caller
+    registration.aliases = _aliases(caller)
     try:
         refusal = await registration.aput(await request.body())
     except Exception as exception:
@@ -112,11 +241,13 @@ async def register(
 
 
 @app.post("/v1/nnsight/register/{registration_id}/clear")
-async def clear_registration(registration_id: str) -> dict:
+async def clear_registration(registration_id: str, request: Request) -> dict:
     """Stop running an installed block. Unknown ids are a no-op, so clearing twice is safe."""
     model = _ready()
+    caller = _caller(request)
     for registration in list(model._installed_edits):
         if registration.id == registration_id:
+            _may_change(caller, registration.owner, f"edit {registration_id}")
             await registration.aclear()
     return {"status": "ok", "id": registration_id}
 
@@ -126,19 +257,43 @@ async def attach(name: str, request: Request, rows: Optional[str] = None) -> dic
     """Add a module to this server's model as ``model.<name>`` (`VLLM.aattach`).
 
     Body: the module as ``model.attach(..., serve=url)`` serialized it on the
-    client, weights included. Response: ``{"error": <deferred or None>}``, the
-    error being what stopped the attach (a name already taken, a bad ``rows``).
+    client, weights included. The operator's module is published as ``name``;
+    an owner's is held under ``name`` and a random suffix, so owners never
+    collide and none can reach another's by guessing. Response: ``{"name":
+    <the name it is held under>, "error": <deferred or None>}``, the error
+    being what stopped the attach (a name already taken, a bad ``rows``).
     """
     from ....intervention.errors import capture_exception
-    from ....intervention.serialization import loads
+    from ....intervention.serialization import dumps, loads
 
     model = _ready()
+    caller = _caller(request)
+    held = name if caller is None else f"{name}_{secrets.token_hex(8)}"
     try:
-        await model.aattach(name, loads(await request.body()), rows)
+        module = loads(await request.body())
+        structure = dumps(copy.deepcopy(module).to("meta")) if caller is None else None
+        await model.aattach(held, module, rows)
     except Exception as exception:
-        logger.exception("Failed to attach %s", name)
-        return {"error": capture_exception(exception)}
-    return {"error": None}
+        logger.exception("Failed to attach %s", held)
+        return {"name": held, "error": capture_exception(exception)}
+    _held[held] = (caller, name)
+    if structure is not None:
+        _published[held] = structure
+    return {"name": held, "error": None}
+
+
+@app.post("/v1/nnsight/attach/{name}/detach")
+async def detach(name: str, request: Request) -> dict:
+    """Take out a module attached as ``name`` (the name it is held under)."""
+    model = _ready()
+    caller = _caller(request)
+    if name not in _held:
+        raise HTTPException(status_code=404, detail=f"no module is attached as {name!r}")
+    _may_change(caller, _held[name][0], f"module {name!r}")
+    await model.adetach(name)
+    del _held[name]
+    _published.pop(name, None)
+    return {"status": "ok"}
 
 
 @app.post("/v1/nnsight/export/flush")
@@ -146,6 +301,36 @@ async def export_flush() -> dict:
     """Return once every tensor a block exported is in its file on this host (`VLLM.aexport_flush`)."""
     await _ready().aexport_flush()
     return {"status": "ok"}
+
+
+@app.post("/v1/nnsight/export/read")
+async def export_read(request: Request) -> Response:
+    """Read the tensor an export record points at, for the owner it was returned to.
+
+    Body: the record as JSON, as a trace on this server returned it. Only a
+    record carrying this server's signature over its fields, the owner's
+    included, is read, and only for that owner: a record edited to name another
+    offset, file or key is refused. Response: a wire frame of ``{"value":
+    tensor, "error": <deferred or None>}``.
+    """
+    from ....intervention.errors import capture_exception
+    from ..store import read
+
+    model = _ready()
+    caller = _caller(request)
+    where = json.loads(await request.body())
+    if not hmac.compare_digest(str(where.get("sig")), _signature(where)):
+        raise HTTPException(status_code=403, detail="this record does not carry this server's signature")
+    _may_change(caller, where["owner"], "this export")
+    record = {key: value for key, value in where.items() if key not in ("sig", "owner")}
+    try:
+        value = await asyncio.to_thread(read, record, model._export_dir)
+    except Exception as exception:
+        return Response(
+            content=frame(*pack({"value": None, "error": capture_exception(exception)})),
+            media_type="application/octet-stream",
+        )
+    return Response(content=frame(*pack({"value": value, "error": None})), media_type="application/octet-stream")
 
 
 @app.post("/v1/nnsight/generate")
@@ -164,8 +349,14 @@ async def generate(request: Request) -> Response:
     client re-raises the exception with its original type name and traceback.
     """
     from ....intervention.errors import capture_exception
+    from ..registration import bind_edits
 
     model = _ready()
+    owner = _caller(request)
+    # The edits this owner's requests run: its own and the operator's.
+    visible = [edit for edit in model._installed_edits if edit.owner is None or edit.owner == owner]
+    names = {edit.name for edit in visible if edit.name is not None}
+    aliases = _aliases(owner)
 
     try:
         prompts, params, lora_requests = pickle.loads(await request.body())
@@ -178,6 +369,17 @@ async def generate(request: Request) -> Response:
     async def run_invoke(prompt: Any, param: Any, lora_request: Any) -> Optional[dict]:
         request_id = str(uuid.uuid4())
         collected = False
+        wanted = (param.extra_args or {}).get("nnsight_edits")
+        unknown = [name for name in wanted or () if name not in names]
+        if unknown:
+            raise ValueError(
+                f"edits={list(wanted)!r} names {unknown!r}, but no edit is installed under that "
+                f"name for this owner or the operator (installed: {sorted(names)!r})."
+            )
+        # Which edits run is fixed here, from this owner's view, not left to the
+        # worker, which would run every unnamed edit on the engine.
+        prompt, param = bind_edits(prompt, param, visible)
+        param.extra_args["nnsight_aliases"] = aliases
         try:
             # The last streamed output is the finished ``RequestOutput``; the
             # worker cannot build it and needs it to serve ``tracer.result``, so
@@ -236,4 +438,6 @@ async def generate(request: Request) -> Response:
             first_error = error
 
     # The client raises before binding, so send no saves.
-    return _payload({} if first_error else merge_run_saves(runs), first_error)
+    saves = {} if first_error else merge_run_saves(runs)
+    _sign(saves, owner)
+    return _payload(saves, first_error)

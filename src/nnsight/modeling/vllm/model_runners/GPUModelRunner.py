@@ -24,6 +24,7 @@ thread too, between steps, which is what lets it resume a worker to serve
 
 from __future__ import annotations
 
+import collections
 import copy
 import re
 import warnings
@@ -141,6 +142,31 @@ def _error(mediator: Any) -> dict | None:
     return None if mediator.exception is None else capture_exception(mediator.exception)
 
 
+def owned(persistent_objects: dict, root: Any, aliases: Optional[dict]) -> Any:
+    """``persistent_objects`` as one nnsight-serve owner's blocks see them.
+
+    ``aliases`` maps the name an owner attached a module under to the name the
+    engine holds it under (``probe`` -> ``probe_<suffix>``; see the server's
+    attach route). A block that writes ``model.probe``, or that sent an envoy
+    or module under ``model.probe`` by path, reaches the held module. The root
+    is a shallow view of the model's envoy with those names added, so the
+    model's own envoy is left as every other request sees it.
+    """
+    if not aliases:
+        return persistent_objects
+    view = object.__new__(type(root))
+    view.__dict__.update(root.__dict__)
+    overlay = {f"Envoy:{root.path}": view}
+    for name, held in aliases.items():
+        envoy = root.__dict__[held]
+        view.__dict__[name] = envoy
+        for part in envoy.modules():
+            path = f"{root.path}.{name}{part.path[len(envoy.path):]}"
+            overlay[f"Envoy:{path}"] = part
+            overlay[f"Module:{path}"] = part._module
+    return collections.ChainMap(overlay, persistent_objects)
+
+
 class Requests:
     """The workers riding this engine's in-flight requests.
 
@@ -189,6 +215,8 @@ class Requests:
         #: Told each worker of a new request, with its request id and its place among the request's workers.
         self.enrol = enrol
         self.requests: dict[str, Request] = {}
+        # The model's root envoy, for `owned`; set by the runner.
+        self.root: Any = None
         self.templates: dict[str, Any] = {}
         self.names: dict[str, str | None] = {}
         # Batched edits (see `..batched`): registration id -> request id -> the
@@ -224,14 +252,17 @@ class Requests:
         name: str | None = None,
         batched: bool = False,
         vectorized: bool = False,
+        aliases: Optional[dict] = None,
     ) -> None:
         """Take a block the engine should run for every request from now on.
 
         ``batched`` runs it once per step over its requests (see ``..batched``)
         rather than once per request. ``vectorized`` does too, for a block
-        written for one request (see ``..vectorized``).
+        written for one request (see ``..vectorized``). ``aliases`` are its
+        owner's attached names (see `owned`).
         """
-        self.templates[registration_id] = loads(payload, persistent_objects=persistent_objects)
+        objects = owned(persistent_objects, self.root, aliases)
+        self.templates[registration_id] = loads(payload, persistent_objects=objects)
         self.names[registration_id] = name
         if batched or vectorized:
             self.state[registration_id] = {}
@@ -322,7 +353,8 @@ class Requests:
                 request.copies[registration_id] = copy
             if "nnsight_mediator" in extra_args:
                 try:
-                    request.mediator = loads(extra_args["nnsight_mediator"], persistent_objects=persistent_objects)
+                    objects = owned(persistent_objects, self.root, extra_args.get("nnsight_aliases"))
+                    request.mediator = loads(extra_args["nnsight_mediator"], persistent_objects=objects)
                 except Exception as exception:
                     request.error = capture_exception(exception)
             # Which request a worker rides and which of its workers it is: the
@@ -789,6 +821,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
             serve=self._serve_groups if self.nnsight_pp else None,
             reports=self._reports_saves if self.nnsight_pp else None,
         )
+        self.nnsight_requests.root = self.nnsight_model
         self._pipeline_scheduled: list = []
         self._pipeline_sent: dict = {}
         # Whether this stage named itself a waiter in the step's forward (a stage
@@ -1397,6 +1430,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
         name: str | None = None,
         batched: bool = False,
         vectorized: bool = False,
+        aliases: dict | None = None,
     ) -> None:
         """Keep a block and run it for every request from now on.
 
@@ -1406,10 +1440,17 @@ class NNsightGPUModelRunner(GPUModelRunner):
         need. ``name`` is what requests may address it by (``edits=[...]``);
         ``batched`` runs it once per step over its requests (see ``..batched``),
         and ``vectorized`` does too for a block written for one request (see
-        ``..vectorized``).
+        ``..vectorized``). ``aliases`` are its nnsight-serve owner's attached
+        names (see `owned`).
         """
         self.nnsight_requests.register(
-            registration_id, payload, self.nnsight_persistent_objects, name=name, batched=batched, vectorized=vectorized
+            registration_id,
+            payload,
+            self.nnsight_persistent_objects,
+            name=name,
+            batched=batched,
+            vectorized=vectorized,
+            aliases=aliases,
         )
 
     def nnsight_attach(self, name: str, payload: bytes, rows: str | None) -> None:
@@ -1442,6 +1483,28 @@ class NNsightGPUModelRunner(GPUModelRunner):
             interleaver.tokenwise.add(module)
         if rows is not None and coalescer is not None:
             coalescer.register(module, rows)
+
+    def nnsight_detach(self, name: str) -> None:
+        """Take ``model.<name>`` out of the tree, undoing `nnsight_attach` (`VLLM.detach`).
+
+        A request already running holds the module it unpickled; one submitted
+        later names a path no longer in the persistent objects, and fails.
+        """
+        interleaver = self.nnsight_model.interleaver
+        envoy = getattr(self.nnsight_model, name)
+        parts = list(envoy.modules())
+        interleaver.shared = False
+        try:
+            self.nnsight_model._remove_envoy(name)
+        finally:
+            interleaver.shared = True
+        coalescer = interleaver.coalescer
+        for part in parts:
+            self.nnsight_persistent_objects.pop(f"Module:{part.path}", None)
+            self.nnsight_persistent_objects.pop(f"Envoy:{part.path}", None)
+            interleaver.tokenwise.discard(part._module)
+            if coalescer is not None:
+                coalescer.registered.pop(part._module, None)
 
     def nnsight_clear_registered(self, registration_id: str) -> None:
         """Stop running a block and drop what it has not handed back."""

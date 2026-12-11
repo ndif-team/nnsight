@@ -329,14 +329,17 @@ def test_the_worker_forwards_batched_to_its_runner():
     calls = []
     worker = NNsightGPUWorker.__new__(NNsightGPUWorker)
     worker.model_runner = SimpleNamespace(nnsight_register=lambda *args, **kwargs: calls.append((args, kwargs)))
-    # As `Registration` calls it over collective_rpc: positional, batched then vectorized last.
+    # As `Registration` calls it over collective_rpc: positional, batched, vectorized, then aliases.
     worker.nnsight_register("registration-1", b"payload", "steer", True)
     worker.nnsight_register("registration-2", b"payload")
-    worker.nnsight_register("registration-3", b"payload", None, False, True)
+    worker.nnsight_register("registration-3", b"payload", None, False, True, {"sae": "sae_1f"})
     assert calls == [
-        (("registration-1", b"payload"), {"name": "steer", "batched": True, "vectorized": False}),
-        (("registration-2", b"payload"), {"name": None, "batched": False, "vectorized": False}),
-        (("registration-3", b"payload"), {"name": None, "batched": False, "vectorized": True}),
+        (("registration-1", b"payload"), {"name": "steer", "batched": True, "vectorized": False, "aliases": None}),
+        (("registration-2", b"payload"), {"name": None, "batched": False, "vectorized": False, "aliases": None}),
+        (
+            ("registration-3", b"payload"),
+            {"name": None, "batched": False, "vectorized": True, "aliases": {"sae": "sae_1f"}},
+        ),
     ]
 
 

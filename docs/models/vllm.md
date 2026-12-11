@@ -196,8 +196,9 @@ long, each request's call is made alone, and a request whose own call fails gets
 - Each worker moves the module to its device and leaves its dtype alone; the hidden states are
   the model's dtype (`rows.float()` for an fp32 probe).
 - On `mode="async"` use `await model.aattach(...)`. On an `nnsight-serve` engine pass
-  `serve=url`. There is no detach: the module stays for the engine's life, so a second client
-  cannot attach under a name the server already holds.
+  `serve=url`; see [vllm-serving.md](vllm-serving.md#owners-and-published-objects) for who sees it there.
+- `model.detach(name)` (`adetach` on async) takes the module out of the engine and the client. A
+  request already running keeps it; clear any edit that calls it first.
 - `rows="span"` needs coalescing; with `NNSIGHT_VLLM_COALESCE=0` the attach raises.
 - `sizes` is added only to a call that is parked. `model.harm_probe(stream, hook=True)` reaches
   the module as written, so pass `sizes=[len(stream)]` yourself there.

@@ -296,6 +296,11 @@ class Registration:
         self.form = form
         self.batched, self.vectorized, self._fallback = FORMS[form]
         self.cleared = False
+        # The owner key it was installed under on an nnsight-serve server; None
+        # when the operator published it, or on an engine without a server.
+        self.owner: str | None = None
+        # That owner's attached names -> the names the engine holds them under.
+        self.aliases: dict | None = None
 
     def put(self, payload: bytes) -> dict | None:
         """Install the block and, when vectorized, check it on the engine (see `check`).
@@ -337,11 +342,13 @@ class Registration:
 
     def install(self, payload: bytes) -> None:
         """Put the block on the engine. The seam a serve client replaces."""
-        rpc(self.model, "nnsight_register", self.id, payload, self.name, self.batched, self.vectorized)
+        rpc(self.model, "nnsight_register", self.id, payload, self.name, self.batched, self.vectorized, self.aliases)
 
     async def ainstall(self, payload: bytes) -> None:
         """`install`, awaited."""
-        await arpc(self.model, "nnsight_register", self.id, payload, self.name, self.batched, self.vectorized)
+        await arpc(
+            self.model, "nnsight_register", self.id, payload, self.name, self.batched, self.vectorized, self.aliases
+        )
 
     def check(self) -> dict | None:
         """Run a vectorized edit on the engine once, before any request of the user's does.
@@ -452,12 +459,14 @@ class ServeRegistration(Registration):
     def _post(self, path: str, content: bytes = b"") -> dict:
         from .serve import http
 
-        return http.post(self.host, path, content, self.api_key)
+        http.keep_alive(self.host, self.model.owner, self.api_key)
+        return http.post(self.host, path, content, self.api_key, self.model.owner)
 
     async def _apost(self, path: str, content: bytes = b"") -> dict:
         from .serve import http
 
-        return await http.apost(self.host, path, content, self.api_key)
+        http.keep_alive(self.host, self.model.owner, self.api_key)
+        return await http.apost(self.host, path, content, self.api_key, self.model.owner)
 
     def put(self, payload: bytes) -> dict | None:
         """Install on the server, which checks a vectorized edit on its engine (`Registration.put`)."""

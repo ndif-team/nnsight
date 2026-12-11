@@ -96,9 +96,13 @@ def export_dir(tmp_path_factory):
     return str(tmp_path_factory.mktemp("serve_export"))
 
 
+ADMIN = "test-admin-key"
+OWNER_TTL = 6.0
+
+
 @pytest.fixture(scope="module")
 def serve_url(export_dir):
-    yield from _launch("--export-dir", export_dir)
+    yield from _launch("--export-dir", export_dir, "--admin-key", ADMIN, "--owner-ttl", str(OWNER_TTL))
 
 
 @pytest.fixture(scope="module")
@@ -399,10 +403,14 @@ class TestServerFeatures:
     def test_an_attach_the_server_refuses_raises_on_the_client(self, serve_url):
         from nnsight.modeling.vllm import VLLM
 
-        # The name is free on each fresh client, but the server's model holds it after the first.
-        VLLM("gpt2").attach("taken_probe", torch.nn.Linear(768, 1), serve=serve_url)
-        with pytest.raises(RuntimeError, match="taken_probe"):
-            VLLM("gpt2").attach("taken_probe", torch.nn.Linear(768, 1), serve=serve_url)
+        # Published names are taken as given, so the server holds this one after the first.
+        first = VLLM("gpt2")
+        first.attach("taken_probe", torch.nn.Linear(768, 1), serve=serve_url, api_key=ADMIN)
+        try:
+            with pytest.raises(RuntimeError, match="taken_probe"):
+                VLLM("gpt2").attach("taken_probe", torch.nn.Linear(768, 1), serve=serve_url, api_key=ADMIN)
+        finally:
+            first.detach("taken_probe")
 
     @torch.no_grad()
     def test_an_export_is_readable_after_the_served_flush(self, serve_client, serve_url, ET_prompt):
@@ -413,6 +421,7 @@ class TestServerFeatures:
             kept = serve_client.transformer.h[3].output.clone().save()
         serve_client.export_flush(serve=serve_url)
         assert torch.equal(read(where), kept.cpu())
+        assert torch.equal(serve_client.export_read(where, serve_url), kept.cpu())
 
     @torch.no_grad()
     def test_a_tapped_server_serves_its_taps(self, serve_client, serve_url, tapped_url, ET_prompt):
@@ -422,3 +431,169 @@ class TestServerFeatures:
             tapped = serve_client.transformer.h[5].output.save()
         assert tapped.shape == eager.shape
         assert torch.allclose(tapped.float(), eager.float(), atol=1e-2)
+
+
+def _norm_edit(model, serve_url):
+    with model.edit(serve=serve_url) as (tracer, edit):
+        norm = model.transformer.h[5].output[-1].norm().save()
+    return edit
+
+
+def _result_saves(model, serve_url, prompt):
+    with model.trace(prompt, temperature=0.0, max_tokens=1, serve=serve_url) as tracer:
+        result = tracer.result.save()
+    # Set only on an output whose request ran a block that saved.
+    return getattr(result, "saves", {})
+
+
+class TestOwners:
+    def test_an_owners_edit_runs_only_on_its_own_requests(self, serve_url, ET_prompt):
+        from nnsight.modeling.vllm import VLLM
+
+        mine, theirs = VLLM("gpt2"), VLLM("gpt2")
+        edit = _norm_edit(mine, serve_url)
+        try:
+            assert "norm" in _result_saves(mine, serve_url, ET_prompt)
+            assert "norm" not in _result_saves(theirs, serve_url, ET_prompt)
+        finally:
+            edit.clear()
+
+    def test_a_process_sharing_the_owner_key_runs_the_owners_edits(self, serve_url, ET_prompt):
+        from nnsight.modeling.vllm import VLLM
+
+        mine, again = VLLM("gpt2"), VLLM("gpt2")
+        again.owner = mine.owner
+        edit = _norm_edit(mine, serve_url)
+        try:
+            assert "norm" in _result_saves(again, serve_url, ET_prompt)
+        finally:
+            edit.clear()
+
+    def test_another_owner_cannot_select_an_edit_by_name(self, serve_url, ET_prompt):
+        from nnsight.modeling.vllm import VLLM
+
+        mine, theirs = VLLM("gpt2"), VLLM("gpt2")
+        with mine.edit(serve=serve_url, name="private_harvest") as (tracer, edit):
+            norm = mine.transformer.h[5].output[-1].norm().save()
+        try:
+            with pytest.raises(RuntimeError, match="private_harvest"):
+                with theirs.trace(ET_prompt, max_tokens=1, edits=["private_harvest"], serve=serve_url) as tracer:
+                    result = tracer.result.save()
+        finally:
+            edit.clear()
+
+    @torch.no_grad()
+    def test_two_owners_attach_under_one_name_without_colliding(self, serve_url, ET_prompt):
+        from nnsight.modeling.vllm import VLLM
+
+        clients = [VLLM("gpt2"), VLLM("gpt2")]
+        probes = [torch.nn.Linear(768, 2), torch.nn.Linear(768, 2)]
+        for client, probe in zip(clients, probes):
+            client.attach("probe", probe, serve=serve_url)
+        try:
+            for client, probe in zip(clients, probes):
+                with client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
+                    hidden = client.transformer.h[7].output[-1:].float().save()
+                    scores = client.probe(hidden).save()
+                assert torch.allclose(scores.cpu(), probe(hidden.cpu()), atol=1e-5)
+        finally:
+            for client in clients:
+                client.detach("probe")
+
+    def test_a_detached_module_is_gone_from_the_server(self, serve_url):
+        from nnsight.modeling.vllm import VLLM
+        from nnsight.modeling.vllm.serve import http
+
+        model = VLLM("gpt2")
+        model.attach("gone_probe", torch.nn.Linear(768, 2), serve=serve_url)
+        held = model._attached["gone_probe"][0]
+        model.detach("gone_probe")
+        assert not hasattr(model, "gone_probe")
+        with pytest.raises(ConnectionError, match="404"):
+            http.post(serve_url, f"/v1/nnsight/attach/{held}/detach", owner=model.owner)
+
+    def test_an_owner_cannot_remove_another_owners_module(self, serve_url):
+        from nnsight.modeling.vllm import VLLM
+        from nnsight.modeling.vllm.serve import http
+
+        model, other = VLLM("gpt2"), VLLM("gpt2")
+        model.attach("kept_probe", torch.nn.Linear(768, 2), serve=serve_url)
+        try:
+            held = model._attached["kept_probe"][0]
+            with pytest.raises(ConnectionError, match="403"):
+                http.post(serve_url, f"/v1/nnsight/attach/{held}/detach", owner=other.owner)
+        finally:
+            model.detach("kept_probe")
+
+    def test_an_owner_unheard_for_the_ttl_loses_its_edits_and_modules(self, serve_url, ET_prompt, monkeypatch):
+        from nnsight.modeling.vllm import VLLM
+        from nnsight.modeling.vllm.serve import http
+
+        # No heartbeat: as if the client's process had exited.
+        monkeypatch.setattr(http, "keep_alive", lambda *args: None)
+        model = VLLM("gpt2")
+        model.attach("lapsed_probe", torch.nn.Linear(768, 2), serve=serve_url)
+        _norm_edit(model, serve_url)
+        held = model._attached["lapsed_probe"][0]
+        time.sleep(OWNER_TTL * 1.5)
+        assert "norm" not in _result_saves(model, serve_url, ET_prompt)
+        with pytest.raises(ConnectionError, match="404"):
+            http.post(serve_url, f"/v1/nnsight/attach/{held}/detach", owner=model.owner)
+
+    @torch.no_grad()
+    def test_a_published_module_is_shared_and_only_the_operator_removes_it(self, serve_url, ET_prompt):
+        from nnsight.modeling.vllm import VLLM
+
+        operator, user = VLLM("gpt2"), VLLM("gpt2")
+        probe = torch.nn.Linear(768, 2)
+        operator.attach("published_probe", probe, serve=serve_url, api_key=ADMIN)
+        try:
+            assert "published_probe" in user.published(serve_url)
+            with user.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
+                hidden = user.transformer.h[7].output[-1:].float().save()
+                scores = user.published_probe(hidden).save()
+            assert torch.allclose(scores.cpu(), probe(hidden.cpu()), atol=1e-5)
+            with pytest.raises(ConnectionError, match="403"):
+                user.detach("published_probe")
+        finally:
+            operator.detach("published_probe")
+
+    def test_a_published_edit_runs_for_every_owner(self, serve_url, ET_prompt):
+        from nnsight.modeling.vllm import VLLM
+
+        operator, user = VLLM("gpt2"), VLLM("gpt2")
+        with operator.edit(serve=serve_url, api_key=ADMIN) as (tracer, edit):
+            norm = operator.transformer.h[5].output[-1].norm().save()
+        try:
+            assert "norm" in _result_saves(user, serve_url, ET_prompt)
+        finally:
+            edit.clear()
+
+    @torch.no_grad()
+    def test_an_edited_or_borrowed_export_record_is_refused(self, serve_client, serve_url, ET_prompt):
+        from nnsight.modeling.vllm import VLLM
+
+        with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
+            where = serve_client.transformer.h[3].export(lambda out: out).save()
+        moved = {**where, "offset": where["offset"] + 4}
+        with pytest.raises(ConnectionError, match="403"):
+            serve_client.export_read(moved, serve_url)
+        with pytest.raises(ConnectionError, match="403"):
+            VLLM("gpt2").export_read(where, serve_url)
+
+    @torch.no_grad()
+    def test_an_owners_edit_calls_the_owners_attached_module(self, serve_url, ET_prompt):
+        from nnsight.modeling.vllm import VLLM
+
+        model = VLLM("gpt2")
+        probe = torch.nn.Linear(768, 2)
+        model.attach("edit_probe", probe, serve=serve_url)
+        with model.edit(serve=serve_url) as (tracer, edit):
+            hidden = model.transformer.h[7].output[-1:].float().save()
+            scores = model.edit_probe(hidden).save()
+        try:
+            saves = _result_saves(model, serve_url, ET_prompt)
+            assert torch.allclose(saves["scores"].cpu(), probe(saves["hidden"].cpu()), atol=1e-5)
+        finally:
+            edit.clear()
+            model.detach("edit_probe")

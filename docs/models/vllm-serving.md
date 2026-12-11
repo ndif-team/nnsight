@@ -61,7 +61,8 @@ Start a server (holds one dispatched async engine):
 nnsight-serve gpt2 --port 8000 [--api-key SECRET] [--gpu-memory-utilization 0.1]
 ```
 
-`--help` lists only the server's own options (`--host`, `--port`, `--api-key`, `--taps`); every other
+`--help` lists only the server's own options (`--host`, `--port`, `--api-key`, `--admin-key`,
+`--owner-ttl`, `--taps`); every other
 `--flag value` is forwarded to vLLM's `EngineArgs` as `flag=value` (`--max-model-len 4096`,
 `--tensor-parallel-size 2`). Three limits of that forwarding, all quiet:
 
@@ -77,15 +78,43 @@ nnsight-serve gpt2 --port 8000 [--api-key SECRET] [--gpu-memory-utilization 0.1]
 Leave prefix caching off if you will `edit(serve=...)`; see [vllm-editing.md](vllm-editing.md#when-to-edit-instead-of-trace). Poll `GET /health` for `{"status": "ok"}`
 before sending traces; the engine takes a minute or two to build. The server exposes only the
 nnsight routes (`/health`, `/v1/nnsight/generate`, `/v1/nnsight/register/{id}`, `.../clear`,
-`/v1/nnsight/attach/{name}`, `/v1/nnsight/export/flush`) —
+`/v1/nnsight/attach/{name}`, `.../detach`, `/v1/nnsight/published`, `/v1/nnsight/export/flush`,
+`/v1/nnsight/export/read`, `/v1/nnsight/owner/heartbeat`) —
 it is **not** an OpenAI-compatible server, and a "plain" request is a trace whose body saves only
 `tracer.result`. `serve=` is accepted by `trace`, `edit`, `attach` and `export_flush`; a with-less `model.generate(serve=...)`
 is not routed and would dispatch a local engine. The engine core is a child process: if the server
 is killed rather than interrupted, kill the `EngineCore` pid from its log too.
 
 A server started with `--export-dir DIR` writes `module.export()` tensors to files under `DIR` on
-its own host. `model.export_flush(serve=url)` returns once they are written; the records a trace
-saves name those files, so `store.read(record)` works from a client that sees the same filesystem.
+its own host. `model.export_flush(serve=url)` returns once they are written. A client that sees
+the same filesystem reads a record with `store.read(record)`; any other client uses
+`model.export_read(record, serve=url)`, which the server answers only for a record it signed for
+that client's owner key (below), so a record edited to another offset or file is refused with 403.
+
+### Owners and published objects
+
+Every client sends an owner key, `model.owner` (random per `VLLM` object; assign the same string
+in several processes to share their objects). An edit or a module a client installs belongs to
+its key:
+
+- Only requests with that key run the edit or reach the module. Another owner's requests do not
+  run it, and `edits=["name"]` naming it raises as for an unknown name.
+- The server holds an owner's attached module under `name` plus a random suffix, so two owners can
+  both attach `probe`; each owner's blocks reach its own as `model.probe`.
+- Only that key may clear or detach it (403 otherwise).
+- The client checks in from a daemon thread. Once the server has heard nothing from a key for
+  `--owner-ttl` seconds (default 300), it clears that key's edits and detaches its modules, so a
+  closed notebook leaves nothing running.
+
+A client whose `api_key` is the server's `--admin-key` is the operator. What it installs is
+published: an unnamed edit runs for every owner's requests, a named one can be selected by any
+owner, and a module is held under exactly `name`. Published objects never expire and only the
+operator removes them. Another client calls a published module after
+`model.published(serve=url)`, which adds its envoy (structure only, the weights stay on the
+server).
+
+These checks keep clients from interfering by accident. A block is Python run by the server, so
+a client that can send traces can still reach any object in the server's process.
 
 Then a client with **no GPU** submits traces to it:
 

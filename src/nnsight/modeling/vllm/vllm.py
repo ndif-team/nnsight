@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import json
 import keyword
 import os
 import re
@@ -126,6 +127,13 @@ class VLLM(Remotable):
         # Edits installed on the engine, so `clear_edits` can reach them; a
         # cleared one drops out (see registration.Registration.clear).
         self._installed_edits: list = []
+        # The owner key this client sends to nnsight-serve. The server runs this
+        # client's requests with the edits and modules installed under the same
+        # key (and those the operator published), and with no one else's. Set
+        # the same value in several processes to share them.
+        self.owner: str = secrets.token_hex(16)
+        # name -> (the name the engine holds it under, serve URL, api_key), per attach.
+        self._attached: dict[str, tuple[str, str | None, str | None]] = {}
 
         # A speculative step scores several draft tokens per request, so its logits
         # carry several rows per request where the runner scopes each block to one.
@@ -959,6 +967,11 @@ class VLLM(Remotable):
         Synchronous-engine only, like `edit`'s plain ``with``; use `aattach` on
         an async engine. With ``serve``, the module goes to that nnsight-serve
         engine and this model, which needs no engine of its own, gets its envoy.
+        There it is private to this client's `owner` key: the server holds it
+        under a name of its own choosing, which only this owner's requests
+        reach, and `detach`es it once the owner stops checking in. Attached
+        with the server's ``--admin-key`` as ``api_key``, it is shared under
+        ``name`` with every client instead.
 
         Args:
             name: The attribute it is reached by. Must be free on the model.
@@ -986,11 +999,13 @@ class VLLM(Remotable):
             from .registration import rpc
 
             rpc(self, "nnsight_attach", name, payload, rows)
-        else:
-            from .serve import http
+            return self._attached_as(name, name, module, None, None)
+        from .serve import http
 
-            raise_deferred(http.post(serve, _attach_path(name, rows), payload, api_key)["error"])
-        return self._add_envoy(name, module)
+        http.keep_alive(serve, self.owner, api_key)
+        reply = http.post(serve, _attach_path(name, rows), payload, api_key, self.owner)
+        raise_deferred(reply["error"])
+        return self._attached_as(name, reply["name"], module, serve, api_key)
 
     async def aattach(
         self,
@@ -1006,11 +1021,77 @@ class VLLM(Remotable):
             from .registration import arpc
 
             await arpc(self, "nnsight_attach", name, payload, rows)
+            return self._attached_as(name, name, module, None, None)
+        from .serve import http
+
+        http.keep_alive(serve, self.owner, api_key)
+        reply = await http.apost(serve, _attach_path(name, rows), payload, api_key, self.owner)
+        raise_deferred(reply["error"])
+        return self._attached_as(name, reply["name"], module, serve, api_key)
+
+    def _attached_as(self, name: str, held: str, module: torch.nn.Module, serve: str | None, api_key: str | None) -> Any:
+        """Add ``model.<name>`` for a module the engine holds as ``held``.
+
+        An nnsight-serve server holds an owner's module under a name of its own
+        and maps ``name`` to it for that owner's blocks (`GPUModelRunner.owned`).
+        """
+        self._attached[name] = (held, serve, api_key)
+        return self._add_envoy(name, module)
+
+    def published(self, serve: str, api_key: str | None = None) -> list[str]:
+        """Add the envoys of the modules an nnsight-serve operator published, and return their names.
+
+        A published module is shared by every client of the server; a block
+        calls it as ``model.<name>`` once this has run. Only its structure
+        comes here, on the meta device: the weights stay on the server.
+        """
+        import base64
+
+        from ...intervention.serialization import loads
+        from .serve import http
+
+        modules = http.post(serve, "/v1/nnsight/published", api_key=api_key, owner=self.owner)["modules"]
+        added = []
+        for name, payload in modules.items():
+            if name not in self._attached:
+                self._attached_as(name, name, loads(base64.b64decode(payload)), serve, api_key)
+                added.append(name)
+        return added
+
+    def detach(self, name: str) -> None:
+        """Take out a module `attach` added, on the engine and here.
+
+        A request already running keeps the module it started with; a request
+        submitted after this cannot reach it. Clear any edit that calls the
+        module first: from then on its calls fail.
+        """
+        held, serve, api_key = self._attached[name]
+        if serve is None:
+            from .registration import rpc
+
+            rpc(self, "nnsight_detach", held)
         else:
             from .serve import http
 
-            raise_deferred((await http.apost(serve, _attach_path(name, rows), payload, api_key))["error"])
-        return self._add_envoy(name, module)
+            http.post(serve, f"/v1/nnsight/attach/{held}/detach", api_key=api_key, owner=self.owner)
+        self._detached(name)
+
+    async def adetach(self, name: str) -> None:
+        """`detach`, awaited: the async engine's form."""
+        held, serve, api_key = self._attached[name]
+        if serve is None:
+            from .registration import arpc
+
+            await arpc(self, "nnsight_detach", held)
+        else:
+            from .serve import http
+
+            await http.apost(serve, f"/v1/nnsight/attach/{held}/detach", api_key=api_key, owner=self.owner)
+        self._detached(name)
+
+    def _detached(self, name: str) -> None:
+        del self._attached[name]
+        self._remove_envoy(name)
 
     def _attachable(self, name: str, module: torch.nn.Module, rows: str | None, serve: str | None = None) -> bytes:
         """Check an `attach` call and serialize its module for the workers."""
@@ -1201,6 +1282,29 @@ class VLLM(Remotable):
             await http.apost(serve, "/v1/nnsight/export/flush", api_key=api_key)
             return
         await self.vllm_entrypoint.collective_rpc("nnsight_export_flush")
+
+    def export_read(self, where: dict, serve: str, api_key: str | None = None) -> Any:
+        """The tensor an export record from an nnsight-serve trace points at, read by that server.
+
+        For a client that cannot open the server's files. The server reads
+        only a record it signed for this client's `owner`, so a record edited
+        to point elsewhere is refused.
+        """
+        import httpx
+
+        from .serve import http
+        from .wire import unframe
+
+        with httpx.Client(timeout=http.timeout()) as client:
+            response = client.post(
+                f"{serve.rstrip('/')}/v1/nnsight/export/read",
+                content=json.dumps(where).encode(),
+                headers=http.headers(api_key, self.owner),
+            )
+        http.check(response)
+        result = unframe(bytearray(response.content), device="cpu")
+        raise_deferred(result["error"])
+        return result["value"]
 
     def _abort_unfinished(self) -> None:
         """Abort what a run that raised part-way left in the synchronous engine.

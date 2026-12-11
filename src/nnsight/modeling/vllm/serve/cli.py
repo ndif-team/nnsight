@@ -1,6 +1,7 @@
 """``nnsight-serve`` — start a local HTTP server backed by a vLLM engine.
 
     nnsight-serve <model> [--host HOST] [--port PORT] [--api-key KEY]
+                  [--admin-key KEY] [--owner-ttl SECONDS]
                   [--taps PATTERN [PATTERN ...]] [vLLM args...]
 
 Examples::
@@ -12,6 +13,11 @@ Examples::
 ``--taps`` builds a CUDA-graph engine that serves only those locations (the
 ``taps=`` of [`VLLM`][nnsight.modeling.vllm.vllm.VLLM]); without it the engine
 runs eagerly and serves every location.
+
+Edits and modules a client installs are private to its owner key and removed
+once the server has not heard from that key for ``--owner-ttl`` seconds. A
+client sending ``--admin-key`` as its API key is the operator: what it
+installs is published to every client and stays until it removes it.
 
 The host defaults to ``127.0.0.1`` — the server runs serialized client code, so it
 is loopback-only unless ``--host 0.0.0.0`` is passed deliberately.
@@ -45,6 +51,11 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="Bind address")
     parser.add_argument("--port", type=int, default=6677, help="Port")
     parser.add_argument("--api-key", default=None, help="Require this API key")
+    parser.add_argument("--admin-key", default=None, help="The operator's API key; what it installs is shared")
+    parser.add_argument(
+        "--owner-ttl", type=float, default=300.0,
+        help="Seconds an owner may go unheard before its edits and modules are removed",
+    )
     parser.add_argument(
         "--taps", nargs="+", default=(), metavar="PATTERN",
         help="Locations a CUDA-graph engine serves; without it the engine runs eagerly",
@@ -58,13 +69,14 @@ def main() -> None:
         print("  WARNING: server is network-accessible; it runs client-sent code.")
 
     from ..vllm import VLLM
-    from .server import app, set_model
+    from .server import app, configure, set_model
 
     model = VLLM(args.model, mode="async", dispatch=True, taps=args.taps, **vllm_kwargs)
     set_model(model)
+    configure(admin_key=args.admin_key, owner_ttl=args.owner_ttl)
 
     if args.api_key:
-        _add_api_key_middleware(app, args.api_key)
+        _add_api_key_middleware(app, {args.api_key, args.admin_key} - {None})
 
     import uvicorn
 
@@ -102,14 +114,14 @@ def _coerce(value: str) -> object:
     return value
 
 
-def _add_api_key_middleware(app, expected_key: str) -> None:
+def _add_api_key_middleware(app, expected_keys: set) -> None:
     from starlette.responses import JSONResponse
 
     @app.middleware("http")
     async def check_api_key(request, call_next):
         # /health stays open, so a liveness probe needs no secret.
         if request.url.path != "/health" and (
-            request.headers.get("ndif-api-key", "") != expected_key
+            request.headers.get("ndif-api-key", "") not in expected_keys
         ):
             return JSONResponse(status_code=401, content={"detail": "Invalid API key"})
         return await call_next(request)
