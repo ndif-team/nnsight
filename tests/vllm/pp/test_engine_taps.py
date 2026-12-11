@@ -3,7 +3,7 @@
 A stage before the last waits for the backward exchange only on a step where
 one of its workers needs a later stage's value of it. These run the three
 kinds of worker that make it wait (a vectorized edit's first run, a
-per-request trace, a ``batched=True`` edit) on an engine whose forward
+per-request trace, a ``_form="batched"`` edit) on an engine whose forward
 dictionary comes out of a replayed graph.
 """
 
@@ -43,7 +43,7 @@ def test_vectorized_edits_installed_one_after_another_save_every_step(tapped):
     early, late = model.model.layers[EARLY], model.model.layers[LATE]
     probe = torch.randn(model.model.config.hidden_size)
     try:
-        with model.edit(name="steer", vectorized=True) as (tracer, _):
+        with model.edit(name="steer", _form="vectorized") as (tracer, _):
             for _ in tracer.all():
                 score = (early.output[0][-1:].float() @ probe.to(early.output[0].device))[0]
                 hidden = late.output[0]
@@ -52,7 +52,7 @@ def test_vectorized_edits_installed_one_after_another_save_every_step(tapped):
         assert len(steered.outputs[0].token_ids) == 6
         model.clear_edits()
 
-        with model.edit(name="logits", vectorized=True) as (tracer, _):
+        with model.edit(name="logits", _form="vectorized") as (tracer, _):
             rows = nnsight.save([])
             for _ in tracer.all():
                 score = (early.output[0][-1:].float() @ probe.to(early.output[0].device))[0]
@@ -99,7 +99,7 @@ def test_a_batched_edit_carries_its_state_from_the_later_stage_into_the_next_ste
     early, late = model.model.layers[EARLY], model.model.layers[LATE]
     try:
         for name, carry in (("watch", False), ("carry", True)):
-            with model.edit(name=name, batched=True) as (tracer, _):
+            with model.edit(name=name, _form="batched") as (tracer, _):
                 batch = tracer.batch
                 hidden = early.output[0]
                 for i, request_id in enumerate(batch.req_ids):

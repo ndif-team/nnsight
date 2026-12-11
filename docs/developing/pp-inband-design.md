@@ -67,12 +67,12 @@ Only a stage that needs the payload waits for it. When a stage before the
 last ends its forward of a step, it checks whether any of its workers is
 parked on a later stage's value of a step it has run
 (`_stage_needs_backward`): a per-request trace that read a later layer, a
-`batched=True` edit, or a `vectorized=True` edit whose first clean run has
+`_form="batched"` edit, or a vectorized edit whose first clean run has
 not yet settled whether the block loops (`Requests.learned`). If one is, it
 adds its rank to a `WAITERS` list in the forward dictionary, which each stage
 passes on. The last stage sends the payload point to point over `Link`'s
 gloo threads (`send_backward`, `recv_backward`) to the stages on that list
-and to no others. A `vectorized=True` edit's worker runs one step of a block
+and to no others. A vectorized edit's worker runs one step of a block
 written for one request, and the last stage reports its saves, so once its
 looping is settled an earlier stage unwinds its parked copy without the
 later stages' values. Each `ROUND` mark carries the request's step count
@@ -219,12 +219,12 @@ cost of the transport itself, see "Costs and limits".
   (see "Backward") is not overlapped with the steps after it: the waiting
   stage's CPU stops in `recv_backward` until the last stage has sampled,
   instead of preparing its next step. A step with no waiting stage (unhooked
-  traffic, an edit whose reads stay on one stage, a `vectorized=True` edit
+  traffic, an edit whose reads stay on one stage, a vectorized edit
   after its first clean run) exchanges nothing backward. Per decode step on
   Qwen2.5-0.5B at PP=2 (vLLM 0.33, two H100s, multiprocess executor, 64
   greedy tokens, median of 5 calls after a warmup, two engine boots each):
   plain generation of 4 prompts 10.0 ms, of 1 prompt 9.5 to 9.8 ms; a
-  `vectorized=True` edit that reads layer 2 and writes layer 20, after its
+  vectorized edit that reads layer 2 and writes layer 20, after its
   first run, over 4 prompts 27.3 to 28.6 ms; a per-request trace that reads
   layer 20 every step, which makes stage 0 wait on every step, 23.0 to
   23.6 ms.

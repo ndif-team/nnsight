@@ -75,39 +75,49 @@ async def health() -> dict:
 
 @app.post("/v1/nnsight/register/{registration_id}")
 async def register(
-    registration_id: str, request: Request, name: Optional[str] = None
+    registration_id: str, request: Request, name: Optional[str] = None, form: str = "auto"
 ) -> dict:
     """Install a block on this server's engine, to run for every request it handles.
 
     Body: the serialized block ``model.edit(serve=url)`` prepared on the client.
-    The client has no engine to ``collective_rpc`` into, so the install comes
-    over HTTP and this hands it to every rank — the same call the in-process form
-    makes. What the block saves rides the output of the request it ran on, so a
-    serve client reads it through ``tracer.result``. ``?name=`` is the name
-    requests may address the edit by (``trace(..., edits=[name])``); without it
-    the edit runs for every request.
+    The client has no engine, so the install comes over HTTP and runs here as
+    the in-process form runs it (`Registration.aput`): on every rank, and for a
+    vectorized edit followed by the check on this engine, which falls back to
+    once per request for a block outside the form. What the block saves rides
+    the output of the request it ran on, so a serve client reads it through
+    ``tracer.result``. ``?name=`` is the name requests may address the edit by
+    (``trace(..., edits=[name])``); without it the edit runs for every request.
+    ``?form=`` is a key of `FORMS`.
+
+    Response: ``{"vectorized": bool, "refusal": <deferred or None>, "error":
+    <deferred or None>}``, ``refusal`` being the `NotVectorizable` error an
+    ``auto`` edit fell back on and ``error`` what stopped the install.
     """
+    from ....intervention.errors import capture_exception
+    from ..registration import FORMS, Registration
+
     model = _ready()
+    if form not in FORMS:
+        raise HTTPException(status_code=400, detail=f"form={form!r} is not one of {sorted(FORMS)}")
 
     # No prefix-caching check: every request this server runs is a trace, which
     # recomputes its whole prompt under a salt of its own (`VLLM._salted`).
-    payload = await request.body()
+    registration = Registration(model, registration_id, name=name, form=form)
     try:
-        await model.vllm_entrypoint.collective_rpc(
-            "nnsight_register", args=(registration_id, payload, name)
-        )
+        refusal = await registration.aput(await request.body())
     except Exception as exception:
         logger.exception("Failed to install edit %s", registration_id)
-        raise HTTPException(status_code=400, detail=str(exception))
-    return {"status": "ok", "id": registration_id, "name": name}
+        return {"vectorized": False, "refusal": None, "error": capture_exception(exception)}
+    return {"vectorized": registration.vectorized, "refusal": refusal, "error": None}
 
 
 @app.post("/v1/nnsight/register/{registration_id}/clear")
 async def clear_registration(registration_id: str) -> dict:
     """Stop running an installed block. Unknown ids are a no-op, so clearing twice is safe."""
-    await _ready().vllm_entrypoint.collective_rpc(
-        "nnsight_clear_registered", args=(registration_id,)
-    )
+    model = _ready()
+    for registration in list(model._installed_edits):
+        if registration.id == registration_id:
+            await registration.aclear()
     return {"status": "ok", "id": registration_id}
 
 

@@ -1,4 +1,4 @@
-"""``model.edit(vectorized=True)``: a block in the fixed form gives every request what it gets alone.
+"""Vectorized edits (``model.edit()``'s default form): a block in the fixed form gives every request what it gets alone.
 
 Each test installs the same source twice on the engine of
 ``test_batched_edit``: once as an ordinary edit (a worker per request) and once
@@ -8,7 +8,9 @@ finishes early, and one schedule admits a request mid-way.
 
 import itertools
 import re
+import warnings
 from collections import namedtuple
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -234,7 +236,7 @@ def test_a_block_outside_the_form_is_refused_and_says_why(monkeypatch, name):
     source, message = REFUSED[name]
     ((_, errors, _),) = run(monkeypatch, source, modes=(True,), expect_error=True, **constants())
     for rid, messages in errors.items():
-        assert messages and message in messages[0] and "without vectorized=True" in messages[0], (rid, messages)
+        assert messages and message in messages[0] and "a vectorized edit does not accept it" in messages[0], (rid, messages)
 
 
 def test_a_module_value_that_is_not_one_row_per_token_is_refused():
@@ -641,8 +643,8 @@ def test_install_check_runs_the_edit_alone_and_past_an_end_of_sequence_token():
         submitted.append(bind_edits(prompts[0], params, [unrelated, edit])[1])
         return [SimpleNamespace(nnsight_error=None) for _ in prompts]
 
-    edit = Registration(SimpleNamespace(generate=generate), "vectorized", vectorized=True)
-    edit.check()
+    edit = Registration(SimpleNamespace(generate=generate), "vectorized", form="vectorized")
+    assert edit.check() is None
     (params,) = submitted
     assert params.extra_args["nnsight_registrations"] == ["vectorized"]
     assert params.ignore_eos and params.max_tokens == 2
@@ -965,8 +967,8 @@ def test_a_vectorized_edit_on_a_live_engine_matches_per_request(vllm_gpt2_uncach
         return outputs, [list(output.outputs[0].token_ids) for output in outputs]
 
     runs = []
-    for vectorized in (False, True):
-        with model.edit(vectorized=vectorized) as (tracer, edit):
+    for form in ("request", "vectorized"):
+        with model.edit(_form=form) as (tracer, edit):
             last = nnsight.save([])
             for step in tracer.all():
                 h = model.transformer.h[5].output
@@ -997,9 +999,9 @@ def test_head_reshape_topk_and_mean_ablation_on_a_live_engine_match_per_request(
         return outputs, [list(output.outputs[0].token_ids) for output in outputs]
 
     runs = []
-    for vectorized in (False, True):
+    for form in ("request", "vectorized"):
         # Installing runs `Registration.check` on the engine; a refused block raises here.
-        with model.edit(vectorized=vectorized) as (tracer, edit):
+        with model.edit(_form=form) as (tracer, edit):
             top = nnsight.save([])
             for step in tracer.all():
                 h = model.transformer.h[5].output
@@ -1026,7 +1028,7 @@ def test_head_reshape_topk_and_mean_ablation_on_a_live_engine_match_per_request(
 def test_a_block_outside_the_form_is_refused_when_installed_and_taken_off(vllm_gpt2_uncached):
     model = vllm_gpt2_uncached
     with pytest.raises(RuntimeError, match="NotVectorizable: A Python value"):
-        with model.edit(vectorized=True) as (tracer, edit):
+        with model.edit(_form="vectorized") as (tracer, edit):
             for step in tracer.all():
                 h = model.transformer.h[5].output
                 if h[-1].sum() > 0:
@@ -1035,13 +1037,58 @@ def test_a_block_outside_the_form_is_refused_when_installed_and_taken_off(vllm_g
 
 
 @torch.no_grad()
+def test_a_block_outside_the_form_runs_once_per_request_and_matches_a_per_request_edit(vllm_gpt2_uncached):
+    model = vllm_gpt2_uncached
+    prompts = ["The Eiffel Tower is in", "Hello", "A long time ago in a galaxy far away"]
+
+    def generate():
+        outputs = model.generate(prompts, max_tokens=3, temperature=0.0, ignore_eos=True)
+        return [list(output.outputs[0].token_ids) for output in outputs], [output.saves["norms"] for output in outputs]
+
+    runs = []
+    for form in ("request", "auto"):
+        with pytest.warns(UserWarning, match="once per request.*A Python value") if form == "auto" else nullcontext():
+            with model.edit(_form=form) as (tracer, edit):
+                norms = nnsight.save([])
+                for step in tracer.all():
+                    h = model.transformer.h[5].output
+                    if h[-1].norm() > 0:  # a Python branch on a request's value
+                        h[:] = h * 0.5
+                    norms.append(h[-1].norm())
+        try:
+            assert not edit.cleared and not edit.vectorized and edit in model._installed_edits
+            runs.append(generate())
+        finally:
+            edit.clear()
+    (ref_tokens, ref_norms), (tokens, norms) = runs
+    assert tokens == ref_tokens
+    for ref, out in zip(ref_norms, norms):
+        assert len(out) == 3 and torch.allclose(torch.stack(ref).float(), torch.stack(out).float())
+
+
+@torch.no_grad()
+def test_a_block_in_the_form_is_installed_vectorized_by_default(vllm_gpt2_uncached):
+    model = vllm_gpt2_uncached
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with model.edit() as (tracer, edit):
+            for step in tracer.all():
+                h = model.transformer.h[5].output
+                h[:] = h * 0.5
+    try:
+        assert edit.vectorized and edit in model._installed_edits
+    finally:
+        edit.clear()
+
+
+@torch.no_grad()
 def test_installing_runs_the_edit_alone_beside_an_installed_edit_that_fails_on_its_prompts(vllm_gpt2_uncached):
     model = vllm_gpt2_uncached
-    with model.edit() as (tracer, unrelated):
+    with model.edit(_form="request") as (tracer, unrelated):
         third = model.transformer.h[0].output[2]  # a one-token prompt has no third token
     try:
         h, step = torch.zeros(1), 99  # names the block binds before it reads them
-        with model.edit(vectorized=True) as (tracer, edit):
+        with model.edit(_form="vectorized") as (tracer, edit):
             for step in tracer.all():
                 h = model.transformer.h[5].output
                 h[:] = h * 0.5
@@ -1068,13 +1115,11 @@ def test_a_stage_that_does_not_report_sends_no_registered_saves(monkeypatch, vec
     assert sent(lambda worker: False) == {}
 
 
-def test_vectorized_is_refused_with_batched_or_serve():
+def test_an_unknown_form_is_refused():
     from nnsight.modeling.vllm import VLLM
 
-    with pytest.raises(NotImplementedError, match="serve="):
-        VLLM.edit(SimpleNamespace(), vectorized=True, serve="http://localhost:1")
-    with pytest.raises(ValueError, match="not both"):
-        VLLM.edit(SimpleNamespace(), vectorized=True, batched=True)
+    with pytest.raises(ValueError, match="_form='lifted'"):
+        VLLM.edit(SimpleNamespace(), _form="lifted")
 
 
 def test_a_singleton_group_runs_per_request_calls_without_vmap(monkeypatch):

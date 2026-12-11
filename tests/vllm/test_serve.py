@@ -309,6 +309,32 @@ class TestServeEdit:
         assert "hidden" not in getattr(result, "saves", {})
 
     @torch.no_grad()
+    def test_the_server_vectorizes_an_edit_in_the_form(self, serve_client, serve_url, ET_prompt):
+        with serve_client.edit(serve=serve_url) as (tracer, edit):
+            norm = serve_client.transformer.h[5].output[-1].norm().save()
+        try:
+            assert edit.vectorized
+            with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url) as tracer:
+                result = tracer.result.save()
+            assert result.saves["norm"] > 0
+        finally:
+            edit.clear()
+
+    @torch.no_grad()
+    def test_the_server_runs_an_edit_outside_the_form_once_per_request(self, serve_client, serve_url, ET_prompt):
+        with pytest.warns(UserWarning, match="once per request.*A Python value"):
+            with serve_client.edit(serve=serve_url) as (tracer, edit):
+                hidden = serve_client.transformer.h[5].output
+                norm = (hidden[-1].norm() if hidden[-1].norm() > 0 else hidden[0].norm()).save()
+        try:
+            assert not edit.vectorized
+            with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url) as tracer:
+                result = tracer.result.save()
+            assert result.saves["norm"] > 0
+        finally:
+            edit.clear()
+
+    @torch.no_grad()
     def test_the_client_stays_gpuless(self, serve_client, serve_url):
         # Installing must not dispatch an engine on the client — it has no weights.
         with serve_client.edit(serve=serve_url) as (tracer, edit):

@@ -175,7 +175,8 @@ class TestAnEditThatRaises:
                                                      ET_prompt):
         model = vllm_gpt2_uncached
 
-        with model.edit() as (tracer, edit):
+        # Once per request with no check: the default form's install check would refuse it.
+        with model.edit(_form="request") as (tracer, edit):
             hidden = model.transformer.h[5].output.save()
             raise ValueError("boom, every request")
         try:
@@ -191,6 +192,15 @@ class TestAnEditThatRaises:
         after = model.generate([ET_prompt], max_tokens=2, temperature=0.0,
                                ignore_eos=True)
         assert after[0].outputs[0].token_ids
+
+    @torch.no_grad()
+    def test_by_default_it_is_refused_when_installed_and_taken_off(self, vllm_gpt2_uncached):
+        model = vllm_gpt2_uncached
+        with pytest.raises(RuntimeError, match="ValueError: boom, every request"):
+            with model.edit() as (tracer, edit):
+                hidden = model.transformer.h[5].output.save()
+                raise ValueError("boom, every request")
+        assert edit.cleared and edit not in model._installed_edits
 
     @torch.no_grad()
     def test_an_edits_stop_does_not_hide_the_traces_error(self, vllm_gpt2_uncached,

@@ -944,7 +944,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
         which the last stage reports. A stage before the last needs the later
         stages' values for it only until a run has settled whether the block
         loops (`Requests.learned`); after that its parked copy is unwound
-        quietly. A ``batched=True`` worker keeps ``tracer.batch.state`` across
+        quietly. A ``_form="batched"`` worker keeps ``tracer.batch.state`` across
         steps, so it is always handed them.
         """
         if not self.nnsight_pp or get_pp_group().is_last_rank:

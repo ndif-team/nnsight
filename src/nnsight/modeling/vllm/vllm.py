@@ -760,8 +760,7 @@ class VLLM(Remotable):
         serve: str | None = None,
         api_key: str | None = None,
         backend: Any = None,
-        batched: bool = False,
-        vectorized: bool = False,
+        _form: str = "auto",
     ) -> Any:
         """Install a block on the engine, to run for every request it handles.
 
@@ -779,6 +778,13 @@ class VLLM(Remotable):
         The block is written like a trace body against the same envoy tree. It
         belongs to no particular request, so there is nothing to
         ``tracer.invoke(...)``.
+
+        Installing it runs it alone on three short prompts. A block in the
+        vectorized form (see [`nnsight.modeling.vllm.vectorized`][nnsight.modeling.vllm.vectorized])
+        then runs once per engine step for every request running it; any other
+        block runs once per request and takes any Python, with a warning naming
+        the line outside the form. Either way the block reads and writes the same
+        values; the form changes only how many times it runs.
 
         Args:
             name: What requests may address this edit by. A request that passes
@@ -808,27 +814,13 @@ class VLLM(Remotable):
                 process's own engine.
             api_key: Sent as the ``ndif-api-key`` header alongside ``serve``.
             backend: Optional backend for the underlying trace.
-            batched: Run the block once per engine step over every request
-                running it, instead of once per request. The block sees the
-                group's tokens as one tensor, reaches each request's through
-                ``tracer.batch`` (`BatchContext`: ``ends``, ``spans``,
-                ``token_to_req``, ``state``), and sends values home through
-                ``tracer.batch.save``/``append``/``save_spans``, one per request;
-                ``.save()`` has no request to go to there. The body runs once
-                per step, so it follows generation without ``tracer.iter``.
-                A request that also runs a trace or another edit gets a worker
-                of its own for it. See [`nnsight.modeling.vllm.batched`][nnsight.modeling.vllm.batched].
-            vectorized: Run a block written for one request, in a fixed form,
-                once per engine step for every request running it. The block
-                reads and writes as an ordinary edit does; a choice per request
-                is written ``torch.where(condition, a, b)``, and it keeps no
-                Python state from one step to the next. Installing it runs it
-                alone on three short prompts, and a block outside the form is
-                taken off the engine and the ``with`` exit raises a
-                ``RuntimeError`` naming `NotVectorizable`; without this option it runs
-                once per request and takes any Python. Without
-                ``tracer.all()`` it runs a request's first step only. See
-                [`nnsight.modeling.vllm.vectorized`][nnsight.modeling.vllm.vectorized].
+            _form: For measuring the forms apart, a key of
+                [`FORMS`][nnsight.modeling.vllm.registration.FORMS]: ``"auto"``
+                (the default, above), ``"request"`` (once per request, no check),
+                ``"vectorized"`` (a block outside the form raises a
+                ``RuntimeError`` naming `NotVectorizable` at the ``with`` exit), or
+                ``"batched"`` (a block written over the whole step's group through
+                ``tracer.batch``; see [`nnsight.modeling.vllm.batched`][nnsight.modeling.vllm.batched]).
 
         Returns:
             ``(tracer, edit)`` — the tracer, whose ``iter``/``all`` is what lets
@@ -861,7 +853,7 @@ class VLLM(Remotable):
                 >>> outputs = model.generate(prompts, max_tokens=5, edits=["probe"])  # doctest: +SKIP
                 >>> outputs[0].saves["score"]     # the probe ran; the steer did not
         """
-        from .registration import RegisteringTracer
+        from .registration import FORMS, RegisteringTracer
 
         if not inplace:
             raise ValueError(
@@ -871,12 +863,8 @@ class VLLM(Remotable):
             )
         if name is not None and not isinstance(name, str):
             raise TypeError(f"edit name must be a string, got {type(name).__name__}")
-        if (batched or vectorized) and serve is not None:
-            raise NotImplementedError(
-                "batched=True and vectorized=True install through this process's engine; serve= does not carry them yet"
-            )
-        if batched and vectorized:
-            raise ValueError("an edit is batched (written over the group) or vectorized (written for one request), not both")
+        if _form not in FORMS:
+            raise ValueError(f"_form={_form!r} is not one of {sorted(FORMS)}")
         return RegisteringTracer(
             self,
             backend=backend,
@@ -884,8 +872,7 @@ class VLLM(Remotable):
             api_key=api_key,
             name=name,
             cache=cache,
-            batched=batched,
-            vectorized=vectorized,
+            form=_form,
         )
 
     @staticmethod

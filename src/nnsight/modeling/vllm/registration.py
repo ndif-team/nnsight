@@ -84,6 +84,36 @@ if TYPE_CHECKING:
 #: Prompts `Registration.check` runs a vectorized edit on: unequal lengths, so one step holds requests of different sizes.
 _CHECK_PROMPTS = ["a", "a b c d", "a b c d e f g"]
 
+#: How an edit runs, `VLLM.edit`'s private ``_form``, as ``(batched, vectorized, fallback)``.
+#: ``auto`` (the default) runs the block vectorized when it is in the fixed form and
+#: once per request otherwise; the other three force one way, for measuring them apart.
+FORMS = {
+    "auto": (False, True, True),
+    "request": (False, False, False),
+    "vectorized": (False, True, False),
+    "batched": (True, False, False),
+}
+
+
+def _refusal(outputs: Any) -> dict | None:
+    """The `NotVectorizable` error among a check's outputs, raising any other error they carry."""
+    for output in outputs:
+        # Set by the engine only on a request whose blocks left a save or an error.
+        error = getattr(output, "nnsight_error", None)
+        if error and error["type_name"] == "NotVectorizable":
+            return error
+        raise_deferred(error)
+    return None
+
+
+def _warn_per_request(error: dict) -> None:
+    """Say that an edit fell back to running once per request, and which line made it."""
+    warnings.warn(
+        f"this edit runs once per request, because it is outside the vectorized form: {error['message']}\n"
+        f"{error['traceback']}",
+        stacklevel=3,
+    )
+
 
 def bind_edits(prompt: Any, params: Any, installed: list["Registration"]) -> tuple[Any, Any]:
     """Fix which installed edits a request runs, and salt its prefix-cache hashes by them.
@@ -243,10 +273,12 @@ class Registration:
             and every unnamed one; a request that asks for none runs them all.
         cache: Whether a request running this edit shares prefix-cached blocks
             with other requests running the same edits (see `bind_edits`).
+        form: How the engine runs it, a key of `FORMS`.
         batched: Whether the engine runs it once per step over its requests
             rather than once per request (see ``batched``).
         vectorized: Whether it is a block written for one request that the
             engine runs once per step over its requests (see ``vectorized``).
+            Set to ``False`` when an ``auto`` edit falls back to once per request.
     """
 
     def __init__(
@@ -255,15 +287,52 @@ class Registration:
         id: str,
         name: str | None = None,
         cache: bool = True,
-        batched: bool = False,
-        vectorized: bool = False,
+        form: str = "auto",
     ) -> None:
         self.model = model
         self.id = id
         self.name = name
         self.cache = cache
-        self.batched = batched
-        self.vectorized = vectorized
+        self.form = form
+        self.batched, self.vectorized, self._fallback = FORMS[form]
+        self.cleared = False
+
+    def put(self, payload: bytes) -> dict | None:
+        """Install the block and, when vectorized, check it on the engine (see `check`).
+
+        A block outside the vectorized form is installed again to run once per
+        request when the form is ``auto``, and refused otherwise. Returns the
+        refusal it fell back on, or ``None``.
+        """
+        self.install(payload)
+        self.model._installed_edits.append(self)
+        if not self.vectorized:
+            return None
+        refusal = self.check()
+        if refusal is not None:
+            self._per_request(refusal)
+            self.install(payload)
+            self.model._installed_edits.append(self)
+        return refusal
+
+    async def aput(self, payload: bytes) -> dict | None:
+        """`put`, awaited."""
+        await self.ainstall(payload)
+        self.model._installed_edits.append(self)
+        if not self.vectorized:
+            return None
+        refusal = await self.acheck()
+        if refusal is not None:
+            self._per_request(refusal)
+            await self.ainstall(payload)
+            self.model._installed_edits.append(self)
+        return refusal
+
+    def _per_request(self, refusal: dict) -> None:
+        """Turn a refused vectorized edit, already taken off the engine, into a once-per-request one."""
+        if not self._fallback:
+            raise_deferred(refusal)
+        self.vectorized = False
         self.cleared = False
 
     def install(self, payload: bytes) -> None:
@@ -274,7 +343,7 @@ class Registration:
         """`install`, awaited."""
         await arpc(self.model, "nnsight_register", self.id, payload, self.name, self.batched, self.vectorized)
 
-    def check(self) -> None:
+    def check(self) -> dict | None:
         """Run a vectorized edit on the engine once, before any request of the user's does.
 
         Three prompts of different lengths, two tokens each (``ignore_eos``,
@@ -282,26 +351,29 @@ class Registration:
         a decode step with requests of unequal length in one worker. They run
         this edit alone, so the other installed edits neither run on them nor
         fail this one. A block in the fixed form is straight-line code, so this
-        run makes every call any later run makes; a block outside the form is
-        refused here, the edit is taken off the engine again, and the refusal
-        is raised where the edit was written.
+        run makes every call any later run makes. A block outside the form is
+        taken off the engine again and its `NotVectorizable` error returned;
+        any other error takes it off and is raised where the edit was written.
         """
         try:
-            for output in self.model.generate(_CHECK_PROMPTS, **self._check_params()):
-                # Set by the engine only on a request whose blocks left a save or an error.
-                raise_deferred(getattr(output, "nnsight_error", None))
+            refusal = _refusal(self.model.generate(_CHECK_PROMPTS, **self._check_params()))
         except Exception:
             self.clear()
             raise
+        if refusal is not None:
+            self.clear()
+        return refusal
 
-    async def acheck(self) -> None:
+    async def acheck(self) -> dict | None:
         """`check`, awaited."""
         try:
-            for output in await self.model.generate(_CHECK_PROMPTS, **self._check_params()):
-                raise_deferred(getattr(output, "nnsight_error", None))  # set only on a request that left something, as in `check`
+            refusal = _refusal(await self.model.generate(_CHECK_PROMPTS, **self._check_params()))
         except Exception:
             await self.aclear()
             raise
+        if refusal is not None:
+            await self.aclear()
+        return refusal
 
     def _check_params(self) -> dict:
         """The sampling settings of `check`'s requests; the ids they carry are the edits they run (see `bind_edits`)."""
@@ -362,53 +434,63 @@ class ServeRegistration(Registration):
         host: str,
         api_key: str | None = None,
         name: str | None = None,
+        form: str = "auto",
     ) -> None:
-        super().__init__(model, id, name=name)
+        super().__init__(model, id, name=name, form=form)
         self.host = host.rstrip("/")
         self.api_key = api_key
 
     def _register_path(self) -> str:
-        """The install route, carrying the name as a query parameter when there is one."""
-        from urllib.parse import quote
+        """The install route, carrying the form, and the name when there is one, as query parameters."""
+        from urllib.parse import urlencode
 
-        path = f"/v1/nnsight/register/{self.id}"
+        query = {"form": self.form}
         if self.name is not None:
-            path += f"?name={quote(self.name, safe='')}"
-        return path
+            query["name"] = self.name
+        return f"/v1/nnsight/register/{self.id}?{urlencode(query)}"
 
-    def _post(self, path: str, content: bytes = b"") -> None:
+    def _post(self, path: str, content: bytes = b"") -> dict:
         import httpx
 
         from .serve import http
 
         with httpx.Client(timeout=http.timeout()) as client:
-            http.check(
-                client.post(
-                    f"{self.host}{path}",
-                    content=content,
-                    headers=http.headers(self.api_key),
-                )
+            response = client.post(
+                f"{self.host}{path}",
+                content=content,
+                headers=http.headers(self.api_key),
             )
+        http.check(response)
+        return response.json()
 
-    async def _apost(self, path: str, content: bytes = b"") -> None:
+    async def _apost(self, path: str, content: bytes = b"") -> dict:
         import httpx
 
         from .serve import http
 
         async with httpx.AsyncClient(timeout=http.timeout()) as client:
-            http.check(
-                await client.post(
-                    f"{self.host}{path}",
-                    content=content,
-                    headers=http.headers(self.api_key),
-                )
+            response = await client.post(
+                f"{self.host}{path}",
+                content=content,
+                headers=http.headers(self.api_key),
             )
+        http.check(response)
+        return response.json()
 
-    def install(self, payload: bytes) -> None:
-        self._post(self._register_path(), payload)
+    def put(self, payload: bytes) -> dict | None:
+        """Install on the server, which checks a vectorized edit on its engine (`Registration.put`)."""
+        return self._settled(self._post(self._register_path(), payload))
 
-    async def ainstall(self, payload: bytes) -> None:
-        await self._apost(self._register_path(), payload)
+    async def aput(self, payload: bytes) -> dict | None:
+        """`put`, awaited."""
+        return self._settled(await self._apost(self._register_path(), payload))
+
+    def _settled(self, reply: dict) -> dict | None:
+        """Raise the server's install error, or record the install and return the refusal it fell back on."""
+        raise_deferred(reply["error"])
+        self.vectorized = reply["vectorized"]
+        self.model._installed_edits.append(self)
+        return reply["refusal"]
 
     def uninstall(self) -> None:
         self._post(f"/v1/nnsight/register/{self.id}/clear")
@@ -442,13 +524,11 @@ class RegisteringTracer(VLLMTracer):
         api_key: str | None = None,
         name: str | None = None,
         cache: bool = True,
-        batched: bool = False,
-        vectorized: bool = False,
+        form: str = "auto",
     ) -> None:
         super().__init__(model, "__call__", backend=backend)
-        # One worker per step over the requests, not one per request. See `VLLM.edit`.
-        self._batched = batched
-        self._vectorized = vectorized
+        # How the engine runs the block, a key of `FORMS`. See `VLLM.edit`.
+        self._form = form
         self._model = model
         # Where the block goes: this process's engine, or an nnsight-serve one.
         self._serve = serve
@@ -470,11 +550,9 @@ class RegisteringTracer(VLLMTracer):
         id = f"registration-{uuid.uuid4().hex}"
         if self._serve is not None:
             return ServeRegistration(
-                self._model, id, self._serve, api_key=self._api_key, name=self._name
+                self._model, id, self._serve, api_key=self._api_key, name=self._name, form=self._form
             )
-        return Registration(
-            self._model, id, name=self._name, cache=self._cache, batched=self._batched, vectorized=self._vectorized
-        )
+        return Registration(self._model, id, name=self._name, cache=self._cache, form=self._form)
 
     def __enter__(self) -> tuple["RegisteringTracer", Registration]:
         """Enter the block, binding the tracer and the handle that ends it.
@@ -516,11 +594,10 @@ class RegisteringTracer(VLLMTracer):
     def __exit__(self, *exception: Any) -> bool:
         handled = super().__exit__(*exception)
         if self._payload is not None:
-            self.registration.install(self._payload)
-            self._payload = None
-            self._model._installed_edits.append(self.registration)
-            if self._vectorized:
-                self.registration.check()
+            payload, self._payload = self._payload, None
+            refusal = self.registration.put(payload)
+            if refusal is not None:
+                _warn_per_request(refusal)
         return handled
 
     async def __aexit__(self, *exception: Any) -> bool:
@@ -532,11 +609,10 @@ class RegisteringTracer(VLLMTracer):
         """
         handled = super().__exit__(*exception)
         if self._payload is not None:
-            await self.registration.ainstall(self._payload)
-            self._payload = None
-            self._model._installed_edits.append(self.registration)
-            if self._vectorized:
-                await self.registration.acheck()
+            payload, self._payload = self._payload, None
+            refusal = await self.registration.aput(payload)
+            if refusal is not None:
+                _warn_per_request(refusal)
         return handled
 
     def execute(self, code: CodeType) -> None:

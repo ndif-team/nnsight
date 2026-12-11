@@ -115,13 +115,15 @@ class TestCollectBatching:
         assert unpacked_onto == [(None, ["alpha", "gamma"]), ("cpu", ["beta"])]
 
     def test_the_batcher_goes_with_its_engine(self):
+        # Engines other tests left alive (an async fixture's) keep their batchers.
+        others = len(_BATCHERS)
         engine = _FakeEngine()
         asyncio.run(acollect(engine, "alpha"))
         assert engine in _BATCHERS
         watched = weakref.ref(engine)
         del engine
         gc.collect()
-        assert watched() is None and len(_BATCHERS) == 0
+        assert watched() is None and len(_BATCHERS) == others
 
 
 class TestCollectFailures:

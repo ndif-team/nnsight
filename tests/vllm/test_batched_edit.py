@@ -1,4 +1,4 @@
-"""``model.edit(batched=True)``: one worker per step over the requests running an edit.
+"""``model.edit(_form="batched")``: one worker per step over the requests running an edit.
 
 CPU only, no engine. A toy flat-token model (``[total_tokens, d]``, as vLLM
 lays a step out) runs under the real ``VLLMInterleaver``/``VLLMBatcher``/
@@ -660,14 +660,7 @@ def test_tracer_batch_is_refused_outside_a_batched_edit(monkeypatch):
     engine.arrive("p", edits=["A"])
     engine.step([("p", 2)], torch.randn(2, D))
     (taken,) = engine.finish("p")["p"].harvested.values()
-    assert "model.edit(batched=True)" in taken["error"]["message"]
-
-
-def test_batched_is_refused_with_serve():
-    from nnsight.modeling.vllm import VLLM
-
-    with pytest.raises(NotImplementedError, match="serve="):
-        VLLM.edit(SimpleNamespace(), batched=True, serve="http://localhost:1")
+    assert 'model.edit(_form="batched")' in taken["error"]["message"]
 
 
 @torch.no_grad()
@@ -680,7 +673,7 @@ def test_a_batched_edit_on_a_live_engine_matches_per_request(vllm_gpt2_uncached)
         outputs = model.generate(prompts, max_tokens=steps, temperature=0.0, ignore_eos=True)
         return outputs, [list(output.outputs[0].token_ids) for output in outputs]
 
-    with model.edit() as (tracer, edit):
+    with model.edit(_form="request") as (tracer, edit):
         last, samples = nnsight.save([]), nnsight.save([])
         for step in tracer.iter[:steps]:
             h = model.transformer.h[5].output
@@ -691,7 +684,7 @@ def test_a_batched_edit_on_a_live_engine_matches_per_request(vllm_gpt2_uncached)
         reference, ref_tokens = generate()
     finally:
         edit.clear()
-    with model.edit(batched=True) as (tracer, edit):
+    with model.edit(_form="batched") as (tracer, edit):
         h = model.transformer.h[5].output
         h[:] = h * 0.5
         tracer.batch.append("last", model.transformer.h[8].output[tracer.batch.ends])

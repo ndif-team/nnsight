@@ -49,11 +49,11 @@ class VLLMTracer(InterleavingTracer):
 
     @property
     def batch(self) -> BatchContext:
-        """The requests a ``model.edit(batched=True)`` block runs over this step
+        """The requests a ``model.edit(_form="batched")`` block runs over this step
         (a [`BatchContext`][nnsight.modeling.vllm.batched.BatchContext])."""
         mediator = Mediator.current("tracer.batch")
         if not isinstance(mediator, GroupMediator):
-            raise ValueError("tracer.batch exists inside a model.edit(batched=True) block only")
+            raise ValueError('tracer.batch exists inside a model.edit(_form="batched") block only')
         return mediator.batch
 
     def prepare(self, code: CodeType) -> tuple:

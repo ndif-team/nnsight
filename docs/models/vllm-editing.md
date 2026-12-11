@@ -102,54 +102,21 @@ An error raised inside an installed block is re-raised where its values would ha
 trace's comes back as your variable), while a `model.generate(...)` output's `.saves` holds both
 with the trace's winning and `.nnsight_saves` holds the trace's alone. Different names avoid it.
 
-## Batched edits: one run per step for all requests
+## Vectorized edits: one run per step for all requests
 
-An ordinary edit runs once per request per step. `model.edit(batched=True)` runs
-the block once per engine step over every request running it: the block sees
-those requests' tokens as one tensor (`[T_g, d]`, the step's tokens of the
-group), and `tracer.batch` gives the per-request layout. Use it when the block
-is the same tensor operation on every request and the per-request runs are the
-cost.
-
-```python
-with model.edit(batched=True) as (tracer, edit):
-    hidden = model.model.layers[8].output[0]
-    hidden[:] += v                                   # every request's tokens, one add
-    last = hidden[tracer.batch.ends]                 # [B_g, d], each request's last token
-    tracer.batch.append("last", last)                # request i gets row i, once per step
-
-outputs = model.generate(prompts, max_tokens=5)
-outputs[0].saves["last"]                             # 5 rows for prompt 0
-```
-
-| `tracer.batch` | Description |
-|---|---|
-| `size`, `req_ids` | How many requests this step's group holds, and their ids in token order. |
-| `spans` | `(start, length)` of each request's tokens within the group. |
-| `ends`, `token_to_req` | int64 on the model's device: each request's last token; each token's request. |
-| `state` | Request id -> a value the block keeps for it across steps; dropped when it finishes. |
-| `save(name, t, dim=0)` | Request `i` gets row `i` of `t` as `saves[name]`. Also takes a request id -> value dict. |
-| `append(name, t, dim=0)` | Same, appended to a list, once per step. |
-| `save_spans(name, t, dim=0)` | Each request gets its own tokens of `t`. |
-| `export(envoy, select=None, rows="tokens")` | One write of the module's output for the group; returns request id -> handle. Dim 0 is the group's tokens, or one row per request with `rows="requests"`; any other shape raises `ValueError` before anything is written. |
-
-- The body runs once per step, so it follows generation without `tracer.iter`.
-- `.save()` inside a batched block has no request to go to and comes back as
-  each request's error. Send values through `tracer.batch`.
-- A request that also runs a trace or another edit runs the batched edit in a
-  worker of its own, over its own tokens, before its other workers.
-- An error in the block is the error of every request in that step's group, and of no other.
-- `serve=` does not carry `batched=True` yet (`NotImplementedError`).
-
-## Vectorized edits: a single-request block, run once per step
-
-`model.edit(vectorized=True)` takes a block written for one request, as an
-ordinary edit is, and runs it once per engine step for every request running it,
-whatever step of its own generation each request is at. Saves come back per
-request as from an ordinary edit, so there is no `tracer.batch`.
+A block written for one request runs once per engine step for every request
+running it, whatever step of its own generation each request is at, when it is
+in the form below. Installing the edit decides it: the `with` exit runs the
+block alone (no other installed edit runs) on three short prompts of different
+lengths, two tokens each. A block in the form is installed vectorized
+(`edit.vectorized` is `True`); any other block is installed to run once per
+request, which accepts any Python, with a `UserWarning` naming the line outside
+the form. Saves come back per request either way, and an error other than
+leaving the form is raised at the `with` exit, with the edit taken off the
+engine. The same holds with `serve=`: the server runs the check on its engine.
 
 ```python
-with model.edit(vectorized=True) as (tracer, edit):
+with model.edit() as (tracer, edit):
     seen = nnsight.save([])
     for step in tracer.all():
         hidden = model.model.layers[8].output[0]
@@ -187,14 +154,11 @@ The block must be straight-line code over the request's values. In the block:
 - `Envoy.export` writes once for the group and gives each request its record;
   under pipeline parallelism it takes one per-token tensor.
 
-Leaving the form raises `NotVectorizable`. When installing, the `with` exit runs
-the block alone (no other installed edit runs) on three short prompts of
-different lengths, two tokens each. A refused block
-is taken off the engine and its refusal re-raised there as a `RuntimeError`
-naming `NotVectorizable`. The same block without `vectorized=True` runs once per
-request and accepts any Python. `batched=True` together with `vectorized=True`
-raises `ValueError`, and `serve=` does not carry `vectorized=True` yet
-(`NotImplementedError`).
+To measure the forms apart, `model.edit(_form=...)` forces one: `"request"`
+(once per request, no check), `"vectorized"` (a block outside the form raises a
+`RuntimeError` naming `NotVectorizable` at the `with` exit), or `"batched"` (a
+block written over the whole step's group through `tracer.batch`; see
+`nnsight.modeling.vllm.batched`).
 
 ## On an async engine
 

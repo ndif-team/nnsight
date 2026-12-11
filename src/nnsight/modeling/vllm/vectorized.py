@@ -1,11 +1,11 @@
 """A block written for one request, in a fixed form that runs once per step for every request.
 
-``model.edit(vectorized=True)`` installs a block that reads as an ordinary
-single-request edit and runs as a batched one (see ``batched``): one worker
-per engine step over every request running the edit, whatever step of its own
-generation each is at. The form is fixed, and a block outside it is refused
-(`NotVectorizable`) the first time it runs; the same block without
-``vectorized=True`` runs once per request and accepts any Python.
+``model.edit()`` runs a block in this form, which reads as an ordinary
+single-request edit, as a batched one (see ``batched``): one worker per engine
+step over every request running the edit, whatever step of its own generation
+each is at. A block outside the form is refused (`NotVectorizable`) the first
+time it runs, when the edit is installed, and is installed again to run once
+per request, which accepts any Python.
 
 What the block holds stands for one request's value and is one tensor for all:
 
@@ -91,7 +91,7 @@ class NotVectorizable(TypeError):
 
 def _refused(what: str) -> NotVectorizable:
     """The refusal of ``what``, naming the way out: the same block run once per request."""
-    return NotVectorizable(f"{what}; a vectorized edit does not accept it; run this edit without vectorized=True, once per request")
+    return NotVectorizable(f"{what}; a vectorized edit does not accept it")
 
 
 # Operator methods under the names PyTorch tags.

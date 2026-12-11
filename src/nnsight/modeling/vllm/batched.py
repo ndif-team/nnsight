@@ -1,4 +1,8 @@
-"""One worker per step for an edit installed with ``batched=True``.
+"""One worker per step for an edit installed with ``_form="batched"``, and the group worker a vectorized edit runs on.
+
+The hand-written batched form is private: it measures the vectorized form
+against a block written over the group by hand. `nnsight.modeling.vllm.vectorized`
+runs on the `GroupMediator` defined here.
 
 An ordinary registered edit (``model.edit()``) gets a worker per request, and
 each one narrows its own span and runs its own operations, so a step of ``B``
@@ -16,7 +20,7 @@ group's tokens as one tensor and reaches the per-request layout through
 
 .. code-block:: python
 
-    with model.edit(batched=True) as (tracer, edit):
+    with model.edit(_form="batched") as (tracer, edit):
         hidden = model.model.layers[10].output[0]
         hidden[:] += vector  # every request's tokens, one add
         last = hidden[tracer.batch.ends]  # [B_g, d], each request's last token
