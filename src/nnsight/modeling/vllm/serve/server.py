@@ -63,6 +63,8 @@ _owner_ttl: float = 300.0
 _seen: dict[str, float] = {}  # owner -> when it was last heard from
 _held: dict[str, tuple[Optional[str], str]] = {}  # held name -> (owner or None if published, name it was attached as)
 _published: dict[str, bytes] = {}  # published module name -> its structure, on the meta device
+# owner -> the export records returned to it, whose space goes when it expires.
+_exports: dict[str, list[dict]] = {}
 # Signs the export records a trace returns, so a record edited by a client is not read.
 _secret: bytes = secrets.token_bytes(32)
 
@@ -106,6 +108,8 @@ def _sign(value: Any, owner: Optional[str]) -> None:
 
     if isinstance(value, dict):
         if "dtype" in value and "shape" in value and ("file" in value or "key" in value):
+            if owner is not None:
+                _exports.setdefault(owner, []).append(dict(value))
             value["owner"] = owner
             value["sig"] = _signature(value)
             return
@@ -143,6 +147,17 @@ async def expire(before: float) -> None:
             except Exception:
                 logger.exception("Failed to detach expired module %s", held)
             del _held[held]
+    # Their exports' space: after a flush, so no write into it is still pending.
+    released = [record for owner in gone for record in _exports.pop(owner, ())]
+    if released and model._export_dir is not None:
+        from ..registration import arpc
+
+        try:
+            await model.aexport_flush()
+            freed = await arpc(model, "nnsight_export_release", released)
+            logger.info("Freed %d bytes of expired exports", sum(freed))
+        except Exception:
+            logger.exception("Failed to free expired exports")
 
 
 async def _expire_forever() -> None:

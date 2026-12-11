@@ -49,7 +49,10 @@ never holds a caller.
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import errno
 import json
+import logging
 import math
 import os
 import threading
@@ -722,6 +725,84 @@ def find(key: list, directory: Optional[str] = None) -> list[dict]:
     if not found:
         raise KeyError(f"no exported tensor under {key} in {directory}; call export_flush() before reading")
     return sorted(found, key=lambda record: record.get("leaf", 0))
+
+
+def _extents(where: dict, directory: Optional[str]) -> list[tuple[str, int, int]]:
+    """``(file, offset, length)`` of the bytes a record or handle points at, as `read` finds them."""
+    if "file" in where:
+        dtype = getattr(torch, where["dtype"].removeprefix("torch."))
+        return [(where["file"], where["offset"], math.prod(where["shape"]) * torch.empty(0, dtype=dtype).element_size())]
+    found = find(where["key"], directory)
+    if "leaf" in where:
+        found = [record for record in found if record.get("leaf") == where["leaf"]]
+    if "rows" in where:  # one request's rows of a shared write
+        (path, offset, length), = _extents(found[0], directory)
+        row = length // found[0]["shape"][0] if found[0]["shape"] and found[0]["shape"][0] else 0
+        start, count = where["rows"]
+        return [(path, offset + start * row, count * row)]
+    return [extent for record in found for extent in _extents(record, directory)]
+
+
+# fallocate(2) modes: free a range inside a file, keeping its size.
+_PUNCH_HOLE = 0x02 | 0x01  # FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE
+_libc = None
+_logger = logging.getLogger("nnsight.export")
+
+
+def _punch(file: int, offset: int, length: int) -> None:
+    global _libc
+    if _libc is None:
+        _libc = ctypes.CDLL(None, use_errno=True)
+        _libc.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long]
+    if _libc.fallocate(file, _PUNCH_HOLE, offset, length) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def release(records: list[dict], directory: Optional[str] = None) -> int:
+    """Free the disk space under ``records`` in this worker's export files; return the bytes freed.
+
+    The bytes are punched out of the files (``fallocate`` with
+    ``FALLOC_FL_PUNCH_HOLE``), so every other record keeps its offset and
+    reads as before, and a released record reads as zeros. Only whole
+    filesystem blocks are freed: a block that also holds another record's
+    bytes stays. Records in files of other workers are left to those workers.
+    Call after `flush`, so no write into the ranges is still pending. On a
+    filesystem that cannot punch holes the space stays, with a warning.
+    """
+    if _store is None:
+        return 0
+    directory = directory or os.environ[EXPORT_DIR]
+    mine = set(_store.paths)
+    spans: dict[str, list[tuple[int, int]]] = {}
+    for where in records:
+        try:
+            extents = _extents(where, directory)
+        except KeyError:  # a key another worker's files hold
+            continue
+        for path, offset, length in extents:
+            if path in mine:
+                spans.setdefault(path, []).append((offset, length))
+    freed = 0
+    for path, ranges in spans.items():
+        file = os.open(path, os.O_WRONLY)
+        try:
+            for offset, length in ranges:
+                first = -(-offset // _BLOCK) * _BLOCK
+                last = (offset + length) // _BLOCK * _BLOCK
+                if last <= first:
+                    continue
+                try:
+                    _punch(file, first, last - first)
+                except OSError as error:
+                    if error.errno not in (errno.EOPNOTSUPP, errno.ENOSYS):
+                        raise
+                    _logger.warning("%s cannot punch holes (%s); released exports keep their space", path, error)
+                    return freed
+                freed += last - first
+        finally:
+            os.close(file)
+    return freed
 
 
 def read(where: dict, directory: Optional[str] = None) -> Any:

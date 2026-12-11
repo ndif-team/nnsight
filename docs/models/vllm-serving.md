@@ -104,7 +104,11 @@ its key:
 - Only that key may clear or detach it (403 otherwise).
 - The client checks in from a daemon thread. Once the server has heard nothing from a key for
   `--owner-ttl` seconds (default 300), it clears that key's edits and detaches its modules, so a
-  closed notebook leaves nothing running.
+  closed notebook leaves nothing running. It also frees the disk space of the export records it
+  returned to that key: the bytes are punched out of the shared export files (`fallocate`
+  `FALLOC_FL_PUNCH_HOLE`), so the write path is unchanged and other records keep their offsets.
+  Only whole 4 KiB blocks are freed, an export whose record the client never saved is not freed,
+  and on a filesystem that cannot punch holes the space stays, with a warning in the server log.
 
 A client whose `api_key` is the server's `--admin-key` is the operator. What it installs is
 published: an unnamed edit runs for every owner's requests, a named one can be selected by any

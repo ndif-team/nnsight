@@ -597,3 +597,29 @@ class TestOwners:
         finally:
             edit.clear()
             model.detach("edit_probe")
+
+    @torch.no_grad()
+    def test_an_expired_owners_exports_are_freed_and_others_stay(self, serve_url, ET_prompt, monkeypatch):
+        from nnsight.modeling.vllm import VLLM
+        from nnsight.modeling.vllm.serve import http
+        from nnsight.modeling.vllm.store import read
+
+        lapsed, kept = VLLM("gpt2"), VLLM("gpt2")
+        # Many rows each, so every record spans whole filesystem blocks.
+        with lapsed.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
+            gone = lapsed.transformer.h[3].export(lambda out: out.repeat(64, 1)).save()
+        with kept.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
+            stays = kept.transformer.h[3].export(lambda out: out.repeat(64, 1)).save()
+        kept.export_flush(serve=serve_url)
+        before = read(stays).clone()
+        assert read(gone).abs().sum() > 0
+        # `kept` checks in; `lapsed` sends nothing more.
+        monkeypatch.setattr(http, "keep_alive", lambda *args: None)
+        deadline = time.monotonic() + OWNER_TTL * 2
+        while time.monotonic() < deadline:
+            http.post(serve_url, "/v1/nnsight/owner/heartbeat", owner=kept.owner)
+            time.sleep(1)
+        freed = read(gone)
+        # Only whole blocks are freed; the record's first and last partial blocks may remain.
+        assert (freed == 0).float().mean() > 0.9
+        assert torch.equal(read(stays), before)
