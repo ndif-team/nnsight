@@ -6,6 +6,7 @@ HTTP. Skipped unless a GPU, ``fastapi``, and ``psutil`` are available.
 """
 
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -68,6 +69,9 @@ def _launch(*extra: str):
             *extra,
         ],
         env=env,
+        # Its own process group: an engine core reparented away from the
+        # server is still in it, so the group kill below takes it too.
+        start_new_session=True,
     )
     url = f"http://127.0.0.1:{port}"
 
@@ -83,12 +87,19 @@ def _launch(*extra: str):
             pass
         time.sleep(2)
 
-    if not ready:
+    def stop() -> None:
         _kill_tree(proc.pid)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    if not ready:
+        stop()
         pytest.skip("nnsight-serve did not become ready")
 
     yield url
-    _kill_tree(proc.pid)
+    stop()
 
 
 @pytest.fixture(scope="module")
@@ -100,9 +111,20 @@ ADMIN = "test-admin-key"
 OWNER_TTL = 6.0
 
 
-@pytest.fixture(scope="module")
-def serve_url(export_dir):
-    yield from _launch("--export-dir", export_dir, "--admin-key", ADMIN, "--owner-ttl", str(OWNER_TTL))
+LAYOUTS = {
+    "one_gpu": (),
+    "tp2": ("--tensor-parallel-size", "2"),
+    "pp2": ("--pipeline-parallel-size", "2"),
+}
+
+
+@pytest.fixture(scope="module", params=list(LAYOUTS))
+def serve_url(request, export_dir):
+    if request.param != "one_gpu" and torch.cuda.device_count() < 2:
+        pytest.skip(f"{request.param} needs two GPUs")
+    yield from _launch(
+        "--export-dir", export_dir, "--admin-key", ADMIN, "--owner-ttl", str(OWNER_TTL), *LAYOUTS[request.param]
+    )
 
 
 @pytest.fixture(scope="module")
@@ -413,18 +435,21 @@ class TestServerFeatures:
             first.detach("taken_probe")
 
     @torch.no_grad()
-    def test_an_export_is_readable_after_the_served_flush(self, serve_client, serve_url, ET_prompt):
+    def test_an_export_is_readable_after_the_served_flush(self, serve_client, serve_url, export_dir, ET_prompt):
         from nnsight.modeling.vllm.store import read
 
         with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
             where = serve_client.transformer.h[3].export(lambda out: out).save()
             kept = serve_client.transformer.h[3].output.clone().save()
         serve_client.export_flush(serve=serve_url)
-        assert torch.equal(read(where), kept.cpu())
+        # Under tensor or pipeline parallelism the record names its bytes by key, found in the directory.
+        assert torch.equal(read(where, export_dir), kept.cpu())
         assert torch.equal(serve_client.export_read(where, serve_url), kept.cpu())
 
     @torch.no_grad()
-    def test_a_tapped_server_serves_its_taps(self, serve_client, serve_url, tapped_url, ET_prompt):
+    def test_a_tapped_server_serves_its_taps(self, request, serve_client, serve_url, tapped_url, ET_prompt):
+        if request.node.callspec.params["serve_url"] != "one_gpu":
+            pytest.skip("the tapped server runs on one GPU; compared with the one-GPU eager server")
         with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
             eager = serve_client.transformer.h[5].output.save()
         with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=tapped_url):
@@ -575,7 +600,8 @@ class TestOwners:
 
         with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
             where = serve_client.transformer.h[3].export(lambda out: out).save()
-        moved = {**where, "offset": where["offset"] + 4}
+        # A record names its bytes by file and offset, or under parallelism by key.
+        moved = {**where, "offset": where["offset"] + 4} if "offset" in where else {**where, "key": [0, 0]}
         with pytest.raises(ConnectionError, match="403"):
             serve_client.export_read(moved, serve_url)
         with pytest.raises(ConnectionError, match="403"):
@@ -599,7 +625,7 @@ class TestOwners:
             model.detach("edit_probe")
 
     @torch.no_grad()
-    def test_an_expired_owners_exports_are_freed_and_others_stay(self, serve_url, ET_prompt, monkeypatch):
+    def test_an_expired_owners_exports_are_freed_and_others_stay(self, serve_url, export_dir, ET_prompt, monkeypatch):
         from nnsight.modeling.vllm import VLLM
         from nnsight.modeling.vllm.serve import http
         from nnsight.modeling.vllm.store import read
@@ -611,15 +637,15 @@ class TestOwners:
         with kept.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
             stays = kept.transformer.h[3].export(lambda out: out.repeat(64, 1)).save()
         kept.export_flush(serve=serve_url)
-        before = read(stays).clone()
-        assert read(gone).abs().sum() > 0
+        before = read(stays, export_dir).clone()
+        assert read(gone, export_dir).abs().sum() > 0
         # `kept` checks in; `lapsed` sends nothing more.
         monkeypatch.setattr(http, "keep_alive", lambda *args: None)
         deadline = time.monotonic() + OWNER_TTL * 2
         while time.monotonic() < deadline:
             http.post(serve_url, "/v1/nnsight/owner/heartbeat", owner=kept.owner)
             time.sleep(1)
-        freed = read(gone)
+        freed = read(gone, export_dir)
         # Only whole blocks are freed; the record's first and last partial blocks may remain.
         assert (freed == 0).float().mean() > 0.9
-        assert torch.equal(read(stays), before)
+        assert torch.equal(read(stays, export_dir), before)

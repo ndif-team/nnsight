@@ -107,7 +107,10 @@ def _sign(value: Any, owner: Optional[str]) -> None:
     from vllm.outputs import CompletionOutput, RequestOutput
 
     if isinstance(value, dict):
-        if "dtype" in value and "shape" in value and ("file" in value or "key" in value):
+        # A record names a file and offset; a handle names a key (a list), with
+        # its shape and dtype under tensor parallelism and alone under pipeline
+        # parallelism (`pp_interleaver`).
+        if ("file" in value and "offset" in value) or isinstance(value.get("key"), list):
             if owner is not None:
                 _exports.setdefault(owner, []).append(dict(value))
             value["owner"] = owner
