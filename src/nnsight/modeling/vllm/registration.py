@@ -450,32 +450,14 @@ class ServeRegistration(Registration):
         return f"/v1/nnsight/register/{self.id}?{urlencode(query)}"
 
     def _post(self, path: str, content: bytes = b"") -> dict:
-        import httpx
-
         from .serve import http
 
-        with httpx.Client(timeout=http.timeout()) as client:
-            response = client.post(
-                f"{self.host}{path}",
-                content=content,
-                headers=http.headers(self.api_key),
-            )
-        http.check(response)
-        return response.json()
+        return http.post(self.host, path, content, self.api_key)
 
     async def _apost(self, path: str, content: bytes = b"") -> dict:
-        import httpx
-
         from .serve import http
 
-        async with httpx.AsyncClient(timeout=http.timeout()) as client:
-            response = await client.post(
-                f"{self.host}{path}",
-                content=content,
-                headers=http.headers(self.api_key),
-            )
-        http.check(response)
-        return response.json()
+        return await http.apost(self.host, path, content, self.api_key)
 
     def put(self, payload: bytes) -> dict | None:
         """Install on the server, which checks a vectorized edit on its engine (`Registration.put`)."""

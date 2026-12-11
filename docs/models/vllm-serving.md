@@ -61,7 +61,7 @@ Start a server (holds one dispatched async engine):
 nnsight-serve gpt2 --port 8000 [--api-key SECRET] [--gpu-memory-utilization 0.1]
 ```
 
-`--help` lists only the server's own options (`--host`, `--port`, `--api-key`); every other
+`--help` lists only the server's own options (`--host`, `--port`, `--api-key`, `--taps`); every other
 `--flag value` is forwarded to vLLM's `EngineArgs` as `flag=value` (`--max-model-len 4096`,
 `--tensor-parallel-size 2`). Three limits of that forwarding, all quiet:
 
@@ -70,17 +70,22 @@ nnsight-serve gpt2 --port 8000 [--api-key SECRET] [--gpu-memory-utilization 0.1]
   server with `TypeError: EngineArgs.__init__() got an unexpected keyword argument`.
 - **Only long flags are read.** `-tp 2` prints `Ignoring unknown argument: -tp` to stderr and the
   server comes up at `tensor_parallel_size=1`. Spell it `--tensor-parallel-size 2`.
-- **A value is always a scalar**, so `taps=` has no spelling here: `--taps model.layers.*.output`
-  arrives as a string, which the engine iterates one character at a time and refuses with
-  `ValueError: Tap 'm' names no module`. Build a tapped engine in Python.
+- **A value is always a scalar.** A list-valued keyword has no spelling here; `--taps` is the
+  one list the server parses itself: `--taps "model.layers.*.output" "lm_head.output"` builds a
+  CUDA-graph engine serving those locations, as `VLLM(..., taps=[...])` does.
 
 Leave prefix caching off if you will `edit(serve=...)`; see [vllm-editing.md](vllm-editing.md#when-to-edit-instead-of-trace). Poll `GET /health` for `{"status": "ok"}`
 before sending traces; the engine takes a minute or two to build. The server exposes only the
-nnsight routes (`/health`, `/v1/nnsight/generate`, `/v1/nnsight/register/{id}`, `.../clear`) —
+nnsight routes (`/health`, `/v1/nnsight/generate`, `/v1/nnsight/register/{id}`, `.../clear`,
+`/v1/nnsight/attach/{name}`, `/v1/nnsight/export/flush`) —
 it is **not** an OpenAI-compatible server, and a "plain" request is a trace whose body saves only
-`tracer.result`. `serve=` is accepted by `trace` and `edit`; a with-less `model.generate(serve=...)`
+`tracer.result`. `serve=` is accepted by `trace`, `edit`, `attach` and `export_flush`; a with-less `model.generate(serve=...)`
 is not routed and would dispatch a local engine. The engine core is a child process: if the server
 is killed rather than interrupted, kill the `EngineCore` pid from its log too.
+
+A server started with `--export-dir DIR` writes `module.export()` tensors to files under `DIR` on
+its own host. `model.export_flush(serve=url)` returns once they are written; the records a trace
+saves name those files, so `store.read(record)` works from a client that sees the same filesystem.
 
 Then a client with **no GPU** submits traces to it:
 

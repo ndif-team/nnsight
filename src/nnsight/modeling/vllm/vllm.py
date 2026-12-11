@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 import torch
 
 from ...intervention.eproperty import eproperty
+from ...intervention.errors import raise_deferred
 from ...intervention.serialization import dumps
 from ..mixins.remotable import Remotable
 from .store import EXPORT_DIR, EXPORT_RUN
@@ -934,7 +935,14 @@ class VLLM(Remotable):
         for edit in list(self._installed_edits):
             await edit.aclear()
 
-    def attach(self, name: str, module: torch.nn.Module, rows: str | None = None) -> Any:
+    def attach(
+        self,
+        name: str,
+        module: torch.nn.Module,
+        rows: str | None = None,
+        serve: str | None = None,
+        api_key: str | None = None,
+    ) -> Any:
         """Add a module of your own to the engine's model, as ``model.<name>``.
 
         A module referenced from a block (a probe, an SAE) is copied into
@@ -949,7 +957,8 @@ class VLLM(Remotable):
             ...     score = model.probe((out[0] + out[1])[-1:].float()).save()
 
         Synchronous-engine only, like `edit`'s plain ``with``; use `aattach` on
-        an async engine. An nnsight-serve engine cannot be attached to yet.
+        an async engine. With ``serve``, the module goes to that nnsight-serve
+        engine and this model, which needs no engine of its own, gets its envoy.
 
         Args:
             name: The attribute it is reached by. Must be free on the model.
@@ -966,31 +975,51 @@ class VLLM(Remotable):
                 request's own rows; a block calls ``module(rows)`` and it is
                 run as ``module(rows, sizes=[n_1, ..., n_K])``, returning one
                 item per request.
+            serve: An nnsight-serve URL to attach the module on, as for `edit`.
+            api_key: Sent as the ``ndif-api-key`` header alongside ``serve``.
 
         Returns:
             The module's envoy, ``model.<name>``.
         """
-        from .registration import rpc
+        payload = self._attachable(name, module, rows, serve)
+        if serve is None:
+            from .registration import rpc
 
-        payload = self._attachable(name, module, rows)
-        rpc(self, "nnsight_attach", name, payload, rows)
+            rpc(self, "nnsight_attach", name, payload, rows)
+        else:
+            from .serve import http
+
+            raise_deferred(http.post(serve, _attach_path(name, rows), payload, api_key)["error"])
         return self._add_envoy(name, module)
 
-    async def aattach(self, name: str, module: torch.nn.Module, rows: str | None = None) -> Any:
+    async def aattach(
+        self,
+        name: str,
+        module: torch.nn.Module,
+        rows: str | None = None,
+        serve: str | None = None,
+        api_key: str | None = None,
+    ) -> Any:
         """`attach`, awaited: the async engine's form."""
-        from .registration import arpc
+        payload = self._attachable(name, module, rows, serve)
+        if serve is None:
+            from .registration import arpc
 
-        payload = self._attachable(name, module, rows)
-        await arpc(self, "nnsight_attach", name, payload, rows)
+            await arpc(self, "nnsight_attach", name, payload, rows)
+        else:
+            from .serve import http
+
+            raise_deferred((await http.apost(serve, _attach_path(name, rows), payload, api_key))["error"])
         return self._add_envoy(name, module)
 
-    def _attachable(self, name: str, module: torch.nn.Module, rows: str | None) -> bytes:
+    def _attachable(self, name: str, module: torch.nn.Module, rows: str | None, serve: str | None = None) -> bytes:
         """Check an `attach` call and serialize its module for the workers."""
         if rows not in (None, "token", "span"):
             raise ValueError(f"rows must be None, 'token' or 'span', got {rows!r}")
         if not isinstance(module, torch.nn.Module):
             raise TypeError(f"attach takes a torch.nn.Module, got {type(module).__name__}")
-        if not self.dispatched:
+        # A serve client has no engine to build: the server holds it.
+        if not self.dispatched and serve is None:
             self.dispatch()
         # Looked up on the class and the wrapped module: `hasattr(self, name)`
         # would run an envoy property such as `output`.
@@ -1146,11 +1175,17 @@ class VLLM(Remotable):
         self._collect(mediators, outputs)
         return outputs
 
-    def export_flush(self) -> None:
+    def export_flush(self, serve: str | None = None, api_key: str | None = None) -> None:
         """Return once every tensor a block exported is in its file (see `store.export`).
 
         The synchronous engine's form; `aexport_flush` is the async engine's.
+        With ``serve``, the files are that nnsight-serve engine's, on its host.
         """
+        if serve is not None:
+            from .serve import http
+
+            http.post(serve, "/v1/nnsight/export/flush", api_key=api_key)
+            return
         if self._async_engine:
             raise NotImplementedError(
                 "export_flush has to reach the engine's workers, and on an async engine "
@@ -1158,8 +1193,13 @@ class VLLM(Remotable):
             )
         self.vllm_entrypoint.llm_engine.collective_rpc("nnsight_export_flush")
 
-    async def aexport_flush(self) -> None:
+    async def aexport_flush(self, serve: str | None = None, api_key: str | None = None) -> None:
         """`export_flush`, awaited: the async engine's form (see `aclear_edits` for why a pair)."""
+        if serve is not None:
+            from .serve import http
+
+            await http.apost(serve, "/v1/nnsight/export/flush", api_key=api_key)
+            return
         await self.vllm_entrypoint.collective_rpc("nnsight_export_flush")
 
     def _abort_unfinished(self) -> None:
@@ -1348,3 +1388,8 @@ class VLLM(Remotable):
         # The engine is a live process handle; the far side has its own.
         state["vllm_entrypoint"] = None
         return state
+
+
+def _attach_path(name: str, rows: str | None) -> str:
+    """The nnsight-serve route that attaches a module as ``name``."""
+    return f"/v1/nnsight/attach/{name}" + (f"?rows={rows}" if rows is not None else "")

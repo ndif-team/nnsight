@@ -1,11 +1,17 @@
 """``nnsight-serve`` — start a local HTTP server backed by a vLLM engine.
 
-    nnsight-serve <model> [--host HOST] [--port PORT] [--api-key KEY] [vLLM args...]
+    nnsight-serve <model> [--host HOST] [--port PORT] [--api-key KEY]
+                  [--taps PATTERN [PATTERN ...]] [vLLM args...]
 
 Examples::
 
     nnsight-serve gpt2
     nnsight-serve Qwen/Qwen2.5-0.5B --port 6677 --tensor-parallel-size 2
+    nnsight-serve gpt2 --taps "transformer.h.*.output" "lm_head.output"
+
+``--taps`` builds a CUDA-graph engine that serves only those locations (the
+``taps=`` of [`VLLM`][nnsight.modeling.vllm.vllm.VLLM]); without it the engine
+runs eagerly and serves every location.
 
 The host defaults to ``127.0.0.1`` — the server runs serialized client code, so it
 is loopback-only unless ``--host 0.0.0.0`` is passed deliberately.
@@ -20,8 +26,8 @@ Three shapes that forwarding cannot express, each quiet at the point of use:
   and ``EngineArgs`` rejects the keyword.
 * A **short flag is dropped**, with ``Ignoring unknown argument`` on stderr and the
   engine built without it: ``-tp 2`` yields a one-rank server.
-* A **value is always a scalar**, so ``taps=`` has no spelling here. A tapped engine
-  is built in Python.
+* A **value is always a scalar**: a list-valued keyword has no spelling here,
+  ``--taps`` being the one the parser takes itself.
 """
 
 from __future__ import annotations
@@ -39,6 +45,10 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="Bind address")
     parser.add_argument("--port", type=int, default=6677, help="Port")
     parser.add_argument("--api-key", default=None, help="Require this API key")
+    parser.add_argument(
+        "--taps", nargs="+", default=(), metavar="PATTERN",
+        help="Locations a CUDA-graph engine serves; without it the engine runs eagerly",
+    )
     args, vllm_args = parser.parse_known_args()
 
     vllm_kwargs = _parse_vllm_args(vllm_args)
@@ -50,7 +60,7 @@ def main() -> None:
     from ..vllm import VLLM
     from .server import app, set_model
 
-    model = VLLM(args.model, mode="async", dispatch=True, **vllm_kwargs)
+    model = VLLM(args.model, mode="async", dispatch=True, taps=args.taps, **vllm_kwargs)
     set_model(model)
 
     if args.api_key:

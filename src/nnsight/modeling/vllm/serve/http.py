@@ -47,3 +47,23 @@ def check(response: Any) -> None:
     except Exception:
         detail = response.reason_phrase
     raise ConnectionError(f"nnsight-serve returned {response.status_code}: {detail}")
+
+
+def post(host: str, path: str, content: bytes = b"", api_key: Optional[str] = None) -> dict:
+    """POST to an nnsight-serve route and return its JSON reply."""
+    import httpx
+
+    with httpx.Client(timeout=timeout()) as client:
+        response = client.post(f"{host.rstrip('/')}{path}", content=content, headers=headers(api_key))
+    check(response)
+    return response.json()
+
+
+async def apost(host: str, path: str, content: bytes = b"", api_key: Optional[str] = None) -> dict:
+    """`post`, awaited."""
+    import httpx
+
+    async with httpx.AsyncClient(timeout=timeout()) as client:
+        response = await client.post(f"{host.rstrip('/')}{path}", content=content, headers=headers(api_key))
+    check(response)
+    return response.json()

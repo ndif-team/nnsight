@@ -43,8 +43,8 @@ def _kill_tree(pid: int) -> None:
     psutil.wait_procs(procs, timeout=10)
 
 
-@pytest.fixture(scope="module")
-def serve_url():
+def _launch(*extra: str):
+    """Start an nnsight-serve gpt2 subprocess, yield its URL, and kill it after."""
     if torch.cuda.device_count() < 1:
         pytest.skip("serve needs a GPU")
     import httpx
@@ -65,6 +65,7 @@ def serve_url():
             str(port),
             "--gpu-memory-utilization",
             "0.1",
+            *extra,
         ],
         env=env,
     )
@@ -88,6 +89,21 @@ def serve_url():
 
     yield url
     _kill_tree(proc.pid)
+
+
+@pytest.fixture(scope="module")
+def export_dir(tmp_path_factory):
+    return str(tmp_path_factory.mktemp("serve_export"))
+
+
+@pytest.fixture(scope="module")
+def serve_url(export_dir):
+    yield from _launch("--export-dir", export_dir)
+
+
+@pytest.fixture(scope="module")
+def tapped_url():
+    yield from _launch("--taps", "transformer.h.5.output", "lm_head.output")
 
 
 @pytest.fixture(scope="module")
@@ -365,3 +381,44 @@ class TestNamedEditsOverServe:
         finally:
             a.clear()
             b.clear()
+
+
+class TestServerFeatures:
+    @torch.no_grad()
+    def test_an_attached_module_is_called_on_the_server(self, serve_url, ET_prompt):
+        from nnsight.modeling.vllm import VLLM
+
+        model = VLLM("gpt2")
+        probe = torch.nn.Linear(768, 3)
+        model.attach("served_probe", probe, serve=serve_url)
+        with model.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
+            hidden = model.transformer.h[7].output[-1:].float().save()
+            scores = model.served_probe(hidden).save()
+        assert torch.allclose(scores.cpu(), probe(hidden.cpu()), atol=1e-5)
+
+    def test_an_attach_the_server_refuses_raises_on_the_client(self, serve_url):
+        from nnsight.modeling.vllm import VLLM
+
+        # The name is free on each fresh client, but the server's model holds it after the first.
+        VLLM("gpt2").attach("taken_probe", torch.nn.Linear(768, 1), serve=serve_url)
+        with pytest.raises(RuntimeError, match="taken_probe"):
+            VLLM("gpt2").attach("taken_probe", torch.nn.Linear(768, 1), serve=serve_url)
+
+    @torch.no_grad()
+    def test_an_export_is_readable_after_the_served_flush(self, serve_client, serve_url, ET_prompt):
+        from nnsight.modeling.vllm.store import read
+
+        with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
+            where = serve_client.transformer.h[3].export(lambda out: out).save()
+            kept = serve_client.transformer.h[3].output.clone().save()
+        serve_client.export_flush(serve=serve_url)
+        assert torch.equal(read(where), kept.cpu())
+
+    @torch.no_grad()
+    def test_a_tapped_server_serves_its_taps(self, serve_client, serve_url, tapped_url, ET_prompt):
+        with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
+            eager = serve_client.transformer.h[5].output.save()
+        with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=tapped_url):
+            tapped = serve_client.transformer.h[5].output.save()
+        assert tapped.shape == eager.shape
+        assert torch.allclose(tapped.float(), eager.float(), atol=1e-2)

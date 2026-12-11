@@ -121,6 +121,33 @@ async def clear_registration(registration_id: str) -> dict:
     return {"status": "ok", "id": registration_id}
 
 
+@app.post("/v1/nnsight/attach/{name}")
+async def attach(name: str, request: Request, rows: Optional[str] = None) -> dict:
+    """Add a module to this server's model as ``model.<name>`` (`VLLM.aattach`).
+
+    Body: the module as ``model.attach(..., serve=url)`` serialized it on the
+    client, weights included. Response: ``{"error": <deferred or None>}``, the
+    error being what stopped the attach (a name already taken, a bad ``rows``).
+    """
+    from ....intervention.errors import capture_exception
+    from ....intervention.serialization import loads
+
+    model = _ready()
+    try:
+        await model.aattach(name, loads(await request.body()), rows)
+    except Exception as exception:
+        logger.exception("Failed to attach %s", name)
+        return {"error": capture_exception(exception)}
+    return {"error": None}
+
+
+@app.post("/v1/nnsight/export/flush")
+async def export_flush() -> dict:
+    """Return once every tensor a block exported is in its file on this host (`VLLM.aexport_flush`)."""
+    await _ready().aexport_flush()
+    return {"status": "ok"}
+
+
 @app.post("/v1/nnsight/generate")
 async def generate(request: Request) -> Response:
     """Run a trace's requests and return their saved values.
