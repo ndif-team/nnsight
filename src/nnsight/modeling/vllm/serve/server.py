@@ -19,16 +19,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections
 import copy
 import hashlib
-import hmac
 import json
 import logging
+import os
 import pickle
+import re
 import secrets
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from vllm.sampling_params import RequestOutputKind
@@ -57,32 +59,67 @@ _cleanups: set = set()
 # A request with the operator's ``--admin-key`` as its API key acts as the
 # operator, whose edits and modules are published: shared by every owner and
 # never expired. An owner the server has not heard from for `_owner_ttl`
-# seconds loses its edits and modules.
+# seconds, with no request running, loses its edits and modules.
 _admin_key: Optional[str] = None
 _owner_ttl: float = 300.0
+_identify: Optional[Callable[[Request], Optional[str]]] = None
 _seen: dict[str, float] = {}  # owner -> when it was last heard from
+_busy: collections.Counter = collections.Counter()  # owner -> its requests running now
 _held: dict[str, tuple[Optional[str], str]] = {}  # held name -> (owner or None if published, name it was attached as)
 _published: dict[str, bytes] = {}  # published module name -> its structure, on the meta device
-# owner -> the export records returned to it, whose space goes when it expires.
-_exports: dict[str, list[dict]] = {}
-# Signs the export records a trace returns, so a record edited by a client is not read.
-_secret: bytes = secrets.token_bytes(32)
+# Held while the owner tables and the engine's modules change, so expiry and
+# the attach and detach routes never act on a half-made change.
+_lock = asyncio.Lock()
+
+# Exports. A trace's export records name bytes in the workers' local files; the
+# server hands the client a handle instead and adds the record to its owner's
+# open batch, which `_pack` writes into one object of the sink (`nnsight.sink`)
+# and then frees from the local files. A handle names its object and tensor;
+# the object's key starts with its owner's prefix (`_prefix`), which is how
+# the server tells whose it is. An object goes `_grace` seconds after its owner
+# acknowledges it, and `_expiry` seconds after it was written in any case.
+_sink: Any = None
+_grace: float = 600.0
+_expiry: float = 86400.0
+_pack_every: float = 30.0
+_batches: dict[Optional[str], dict] = {}  # owner -> {"key": object key, "records": [[name, record]]}
+_acked: dict[str, float] = {}  # object key -> when to delete it
+_packing = asyncio.Lock()
 
 
-def configure(admin_key: Optional[str] = None, owner_ttl: float = 300.0) -> None:
-    """Set the operator's key and how long an owner may go unheard before its objects are removed."""
-    global _admin_key, _owner_ttl
-    _admin_key, _owner_ttl = admin_key, owner_ttl
+def configure(
+    admin_key: Optional[str] = None,
+    owner_ttl: float = 300.0,
+    sink: Any = None,
+    grace: float = 600.0,
+    expiry: float = 86400.0,
+    identify: Optional[Callable[[Request], Optional[str]]] = None,
+) -> None:
+    """Set the operator's key, the owner TTL, where exports go and for how long, and who a request is.
+
+    ``identify(request)``, when given, names the owner a request acts for
+    (``None`` for the operator) in place of the ``nnsight-owner`` header, so a
+    deployment derives owners from its own accounts.
+    """
+    global _admin_key, _owner_ttl, _sink, _grace, _expiry, _identify
+    _admin_key, _owner_ttl, _sink, _grace, _expiry, _identify = admin_key, owner_ttl, sink, grace, expiry, identify
 
 
 def _caller(request: Request) -> Optional[str]:
     """The owner a request acts for: ``None`` for the operator, else its owner key."""
-    if _admin_key is not None and request.headers.get("ndif-api-key") == _admin_key:
-        return None
-    owner = request.headers.get("nnsight-owner")
-    if not owner:
-        raise HTTPException(status_code=400, detail="send an nnsight-owner header (VLLM.owner)")
-    _seen[owner] = time.monotonic()
+    if _identify is not None:
+        owner = _identify(request)
+    else:
+        owner = request.headers.get("nnsight-owner")
+        if _admin_key is not None and request.headers.get("ndif-api-key") == _admin_key:
+            # The operator's own process still keeps its owner key alive.
+            if owner:
+                _seen[owner] = time.monotonic()
+            return None
+        if not owner:
+            raise HTTPException(status_code=400, detail="send an nnsight-owner header (VLLM.owner)")
+    if owner is not None:
+        _seen[owner] = time.monotonic()
     return owner
 
 
@@ -97,13 +134,27 @@ def _may_change(caller: Optional[str], owner: Optional[str], what: str) -> None:
         raise HTTPException(status_code=403, detail=f"{what} belongs to another owner")
 
 
-def _signature(record: dict) -> str:
-    body = json.dumps({key: value for key, value in record.items() if key != "sig"}, sort_keys=True, default=str)
-    return hmac.new(_secret, body.encode(), hashlib.sha256).hexdigest()
+def _prefix(owner: Optional[str]) -> str:
+    """The key prefix of ``owner``'s objects: a hash, so a URL that names an object does not reveal the owner key."""
+    return "operator" if owner is None else hashlib.sha256(owner.encode()).hexdigest()[:32]
 
 
-def _sign(value: Any, owner: Optional[str]) -> None:
-    """Stamp every export record in ``value`` with ``owner`` and the server's signature, in place."""
+_KEY = re.compile(r"(operator|[0-9a-f]{32})/[0-9a-f]{32}\.safetensors")
+
+
+def _may_read(caller: Optional[str], key: str) -> None:
+    # A key of exactly the form `_issue` makes: no other path inside the sink passes.
+    if not isinstance(key, str) or not _KEY.fullmatch(key) or (caller is not None and key.split("/")[0] != _prefix(caller)):
+        raise HTTPException(status_code=403, detail="this export belongs to another owner")
+
+
+def _pending(key: str) -> str:
+    """The file that lists an open batch's records, so a restarted server still packs them."""
+    return os.path.join(_model._export_dir, "pending", key + ".jsonl")
+
+
+def _issue(value: Any, owner: Optional[str]) -> None:
+    """Replace every export record in ``value`` with a handle to it, in place, and add the record to ``owner``'s batch."""
     from vllm.outputs import CompletionOutput, RequestOutput
 
     if isinstance(value, dict):
@@ -111,68 +162,148 @@ def _sign(value: Any, owner: Optional[str]) -> None:
         # its shape and dtype under tensor parallelism and alone under pipeline
         # parallelism (`pp_interleaver`).
         if ("file" in value and "offset" in value) or isinstance(value.get("key"), list):
-            if owner is not None:
-                _exports.setdefault(owner, []).append(dict(value))
-            value["owner"] = owner
-            value["sig"] = _signature(value)
+            batch = _batches.get(owner)
+            if batch is None:
+                batch = _batches[owner] = {"key": f"{_prefix(owner)}/{uuid.uuid4().hex}.safetensors", "records": []}
+                os.makedirs(os.path.dirname(_pending(batch["key"])), exist_ok=True)
+            name = f"t{len(batch['records'])}"
+            batch["records"].append([name, dict(value)])
+            with open(_pending(batch["key"]), "a") as pending:
+                pending.write(json.dumps([name, value]) + "\n")
+            tags = {k: v for k, v in value.items() if k not in ("file", "offset", "key", "rows", "rank", "shape", "dtype")}
+            value.clear()
+            value.update({"object": batch["key"], "tensor": name, **tags})
             return
         for item in value.values():
-            _sign(item, owner)
+            _issue(item, owner)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            _sign(item, owner)
+            _issue(item, owner)
     elif isinstance(value, (RequestOutput, CompletionOutput)):
         # Set by the engine only on an output whose request saved something.
-        _sign(getattr(value, "saves", None), owner)
+        _issue(getattr(value, "saves", None), owner)
         if isinstance(value, RequestOutput):
-            _sign(value.outputs, owner)
+            _issue(value.outputs, owner)
+
+
+def _upload(key: str, records: list) -> None:
+    """Write one batch's tensors from the local files into a sink object, then free them locally."""
+    from ....sink import tensors_object
+    from ..store import free, pieces
+
+    tensors, extents = [], []
+    for name, record in records:
+        try:
+            found, many = pieces(record, _model._export_dir)
+        except (KeyError, ValueError):
+            logger.exception("Export %s of %s was never written; leaving it out", name, key)
+            continue
+        for index, (path, offset, length, shape, dtype) in enumerate(found):
+            tensors.append((f"{name}.{index}" if many else name, (path, offset, length), shape, dtype))
+            extents.append((path, offset, length))
+    stream, size = tensors_object(tensors)
+    with stream:
+        _sink.put(key, stream, size)
+    free(extents)
+    os.unlink(_pending(key))
+
+
+async def _pack(owners: Optional[list] = None) -> None:
+    """Write the open batches of ``owners`` (every owner by default) into the sink."""
+    async with _packing:
+        taken = [_batches.pop(owner) for owner in (list(_batches) if owners is None else owners) if owner in _batches]
+        if not taken:
+            return
+        # Taken before the flush: every record in them came from a finished
+        # request, whose writes the flush waits for.
+        await _model.aexport_flush()
+        for batch in taken:
+            await asyncio.to_thread(_upload, batch["key"], batch["records"])
+
+
+async def _pack_for(key: str) -> None:
+    """Pack the batch ``key`` names if it is still open."""
+    for owner, batch in list(_batches.items()):
+        if batch["key"] == key:
+            await _pack([owner])
+
+
+def _recover() -> None:
+    """Pack the batches a previous server process left open."""
+    directory = os.path.join(_model._export_dir, "pending")
+    for root, _, files in os.walk(directory):
+        for name in files:
+            path = os.path.join(root, name)
+            key = os.path.relpath(path, directory).removesuffix(".jsonl")
+            with open(path) as pending:
+                records = [json.loads(line) for line in pending if line.endswith("\n")]
+            try:
+                _upload(key, records)
+            except Exception:
+                logger.exception("Failed to pack the export batch %s left by a previous run", key)
 
 
 async def expire(before: float) -> None:
-    """Remove the edits and modules of every owner last heard from before ``before``."""
+    """Remove the edits and modules of every owner last heard from before ``before`` and running nothing."""
     model = _model
-    gone = {owner for owner, seen in _seen.items() if seen < before}
-    if not gone or model is None or model.vllm_entrypoint is None:
+    if model is None or model.vllm_entrypoint is None:
         return
-    for owner in gone:
-        del _seen[owner]
-    # Edits first: one may call a module about to go.
-    for registration in list(model._installed_edits):
-        if registration.owner in gone:
-            try:
-                await registration.aclear()
-            except Exception:
-                logger.exception("Failed to clear expired edit %s", registration.id)
-    for held, (owner, _) in list(_held.items()):
-        if owner in gone:
-            try:
-                await model.adetach(held)
-            except Exception:
-                logger.exception("Failed to detach expired module %s", held)
-            del _held[held]
-    # Their exports' space: after a flush, so no write into it is still pending.
-    released = [record for owner in gone for record in _exports.pop(owner, ())]
-    if released and model._export_dir is not None:
-        from ..registration import arpc
+    async with _lock:
+        for owner in [owner for owner, seen in _seen.items() if seen < before and not _busy[owner]]:
+            del _seen[owner]
 
-        try:
-            await model.aexport_flush()
-            freed = await arpc(model, "nnsight_export_release", released)
-            logger.info("Freed %d bytes of expired exports", sum(freed))
-        except Exception:
-            logger.exception("Failed to free expired exports")
+        def alive(owner: Optional[str]) -> bool:
+            return owner is None or owner in _seen
+
+        # Edits first: one may call a module about to go. What fails stays in
+        # the tables, so the next pass tries it again.
+        for registration in list(model._installed_edits):
+            if not alive(registration.owner):
+                try:
+                    await registration.aclear()
+                except Exception:
+                    logger.exception("Failed to clear expired edit %s", registration.id)
+        for held, (owner, _) in list(_held.items()):
+            if not alive(owner):
+                try:
+                    await model.adetach(held)
+                except Exception:
+                    logger.exception("Failed to detach expired module %s", held)
+                    continue
+                del _held[held]
 
 
-async def _expire_forever() -> None:
+async def _sweep(now: float) -> None:
+    """Delete the objects acknowledged more than `_grace` ago, and every object older than `_expiry`."""
+    for key, written in await asyncio.to_thread(_sink.listing):
+        if written < now - _expiry or _acked.get(key, now + 1) <= now:
+            await asyncio.to_thread(_sink.delete, key)
+            _acked.pop(key, None)
+
+
+async def _forever(every: float, step: Callable[[], Any]) -> None:
     while True:
-        await asyncio.sleep(_owner_ttl / 4)
-        await expire(time.monotonic() - _owner_ttl)
+        await asyncio.sleep(every)
+        try:
+            await step()
+        except Exception:
+            logger.exception("Background %s failed; trying again in %.0f s", step.__name__, every)
 
 
 @app.on_event("startup")
-async def _start_expiry() -> None:
-    task = asyncio.ensure_future(_expire_forever())
-    _cleanups.add(task)
+async def _start_background() -> None:
+    async def owners() -> None:
+        await expire(time.monotonic() - _owner_ttl)
+
+    async def sweep() -> None:
+        await _sweep(time.time())
+
+    tasks = [_forever(_owner_ttl / 4, owners)]
+    if _sink is not None:
+        await asyncio.to_thread(_recover)
+        tasks += [_forever(_pack_every, _pack), _forever(min(60.0, _grace / 4, _expiry / 4), sweep)]
+    for task in tasks:
+        _cleanups.add(asyncio.ensure_future(task))
 
 
 def _payload(saves: dict, error: Optional[dict]) -> Response:
@@ -290,11 +421,12 @@ async def attach(name: str, request: Request, rows: Optional[str] = None) -> dic
     try:
         module = loads(await request.body())
         structure = dumps(copy.deepcopy(module).to("meta")) if caller is None else None
-        await model.aattach(held, module, rows)
+        async with _lock:
+            await model.aattach(held, module, rows)
+            _held[held] = (caller, name)
     except Exception as exception:
         logger.exception("Failed to attach %s", held)
         return {"name": held, "error": capture_exception(exception)}
-    _held[held] = (caller, name)
     if structure is not None:
         _published[held] = structure
     return {"name": held, "error": None}
@@ -305,50 +437,82 @@ async def detach(name: str, request: Request) -> dict:
     """Take out a module attached as ``name`` (the name it is held under)."""
     model = _ready()
     caller = _caller(request)
-    if name not in _held:
-        raise HTTPException(status_code=404, detail=f"no module is attached as {name!r}")
-    _may_change(caller, _held[name][0], f"module {name!r}")
-    await model.adetach(name)
-    del _held[name]
-    _published.pop(name, None)
+    async with _lock:
+        if name not in _held:
+            raise HTTPException(status_code=404, detail=f"no module is attached as {name!r}")
+        _may_change(caller, _held[name][0], f"module {name!r}")
+        await model.adetach(name)
+        del _held[name]
+        _published.pop(name, None)
     return {"status": "ok"}
+
+
+def _objects(body: bytes, caller: Optional[str]) -> list[str]:
+    keys = json.loads(body)["objects"]
+    for key in keys:
+        _may_read(caller, key)
+    return keys
+
+
+def _need_sink() -> None:
+    if _sink is None:
+        raise HTTPException(status_code=404, detail="this server was started without --export-dir")
 
 
 @app.post("/v1/nnsight/export/flush")
-async def export_flush() -> dict:
-    """Return once every tensor a block exported is in its file on this host (`VLLM.aexport_flush`)."""
-    await _ready().aexport_flush()
+async def export_flush(request: Request) -> dict:
+    """Return once the caller's exports are in the sink, readable by their handles."""
+    model = _ready()
+    caller = _caller(request)
+    if _sink is None:
+        await model.aexport_flush()
+    else:
+        await _pack([caller])
     return {"status": "ok"}
 
 
-@app.post("/v1/nnsight/export/read")
-async def export_read(request: Request) -> Response:
-    """Read the tensor an export record points at, for the owner it was returned to.
+@app.post("/v1/nnsight/export/locate")
+async def export_locate(request: Request) -> dict:
+    """Where to download objects from. Body: ``{"objects": [key, ...]}``.
 
-    Body: the record as JSON, as a trace on this server returned it. Only a
-    record carrying this server's signature over its fields, the owner's
-    included, is read, and only for that owner: a record edited to name another
-    offset, file or key is refused. Response: a wire frame of ``{"value":
-    tensor, "error": <deferred or None>}``.
+    Response: ``{"urls": {key: presigned GET URL, or None to read through
+    ``/v1/nnsight/export/range``}}``. Only the objects of the caller's owner
+    are located; one still open is packed first.
     """
-    from ....intervention.errors import capture_exception
-    from ..store import read
+    _ready()
+    _need_sink()
+    keys = _objects(await request.body(), _caller(request))
+    for key in keys:
+        await _pack_for(key)
+    return {"urls": {key: _sink.url(key) for key in keys}}
 
-    model = _ready()
+
+@app.post("/v1/nnsight/export/range")
+async def export_range(request: Request) -> Response:
+    """Bytes of one object. Body: ``{"object": key, "start": int, "length": int}``."""
+    _ready()
+    _need_sink()
     caller = _caller(request)
-    where = json.loads(await request.body())
-    if not hmac.compare_digest(str(where.get("sig")), _signature(where)):
-        raise HTTPException(status_code=403, detail="this record does not carry this server's signature")
-    _may_change(caller, where["owner"], "this export")
-    record = {key: value for key, value in where.items() if key not in ("sig", "owner")}
+    body = json.loads(await request.body())
+    _may_read(caller, body["object"])
+    await _pack_for(body["object"])
     try:
-        value = await asyncio.to_thread(read, record, model._export_dir)
-    except Exception as exception:
-        return Response(
-            content=frame(*pack({"value": None, "error": capture_exception(exception)})),
-            media_type="application/octet-stream",
-        )
-    return Response(content=frame(*pack({"value": value, "error": None})), media_type="application/octet-stream")
+        data = await asyncio.to_thread(_sink.read, body["object"], int(body["start"]), int(body["length"]))
+    except KeyError:
+        raise HTTPException(status_code=410, detail="this export is gone: it expired, or was acknowledged and deleted")
+    return Response(content=data, media_type="application/octet-stream")
+
+
+@app.post("/v1/nnsight/export/ack")
+async def export_ack(request: Request) -> dict:
+    """Mark objects downloaded: each is deleted `_grace` seconds from now. Body: ``{"objects": [key, ...]}``."""
+    _ready()
+    _need_sink()
+    keys = _objects(await request.body(), _caller(request))
+    for key in keys:
+        await _pack_for(key)
+        _acked[key] = time.time() + _grace
+    return {"grace": _grace}
 
 
 @app.post("/v1/nnsight/generate")
@@ -433,7 +597,16 @@ async def generate(request: Request) -> Response:
         run_invoke(prompt, param, lora_requests[index] if lora_requests else None)
         for index, (prompt, param) in enumerate(zip(prompts, params))
     ]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    # A running request holds its owner's lease: expiry leaves its edits and modules be.
+    _busy[owner] += 1
+    try:
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        _busy[owner] -= 1
+        if not _busy[owner]:
+            del _busy[owner]
+        if owner is not None:
+            _seen[owner] = time.monotonic()
 
     # Every run's saves, in order, merged as the local push merges them. Capture any
     # exception from `run_invoke` as the deferred error alongside worker intervention
@@ -457,5 +630,6 @@ async def generate(request: Request) -> Response:
 
     # The client raises before binding, so send no saves.
     saves = {} if first_error else merge_run_saves(runs)
-    _sign(saves, owner)
+    if _sink is not None:
+        _issue(saves, owner)
     return _payload(saves, first_error)

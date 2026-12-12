@@ -54,12 +54,6 @@ class NNsightGPUWorker(Worker):
 
         flush()
 
-    def nnsight_export_release(self, records: list) -> int:
-        """Free the space of ``records`` in this worker's export files, via ``collective_rpc`` (`store.release`)."""
-        from ..store import release
-
-        return release(records)
-
     def nnsight_request_count(self) -> int:
         """How many requests this worker's runner still tracks, via ``collective_rpc``."""
         return self.model_runner.nnsight_request_count()

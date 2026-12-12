@@ -62,7 +62,8 @@ nnsight-serve gpt2 --port 8000 [--api-key SECRET] [--gpu-memory-utilization 0.1]
 ```
 
 `--help` lists only the server's own options (`--host`, `--port`, `--api-key`, `--admin-key`,
-`--owner-ttl`, `--taps`); every other
+`--owner-ttl`, `--taps`, `--export-bucket`, `--export-endpoint`, `--export-grace`,
+`--export-expiry`, `--identify`); every other
 `--flag value` is forwarded to vLLM's `EngineArgs` as `flag=value` (`--max-model-len 4096`,
 `--tensor-parallel-size 2`). Three limits of that forwarding, all quiet:
 
@@ -79,17 +80,45 @@ Leave prefix caching off if you will `edit(serve=...)`; see [vllm-editing.md](vl
 before sending traces; the engine takes a minute or two to build. The server exposes only the
 nnsight routes (`/health`, `/v1/nnsight/generate`, `/v1/nnsight/register/{id}`, `.../clear`,
 `/v1/nnsight/attach/{name}`, `.../detach`, `/v1/nnsight/published`, `/v1/nnsight/export/flush`,
-`/v1/nnsight/export/read`, `/v1/nnsight/owner/heartbeat`) —
+`/v1/nnsight/export/locate`, `/v1/nnsight/export/range`, `/v1/nnsight/export/ack`,
+`/v1/nnsight/owner/heartbeat`) —
 it is **not** an OpenAI-compatible server, and a "plain" request is a trace whose body saves only
 `tracer.result`. `serve=` is accepted by `trace`, `edit`, `attach` and `export_flush`; a with-less `model.generate(serve=...)`
 is not routed and would dispatch a local engine. The engine core is a child process: if the server
 is killed rather than interrupted, kill the `EngineCore` pid from its log too.
 
+### Exports
+
 A server started with `--export-dir DIR` writes `module.export()` tensors to files under `DIR` on
-its own host. `model.export_flush(serve=url)` returns once they are written. A client that sees
-the same filesystem reads a record with `store.read(record)`; any other client uses
-`model.export_read(record, serve=url)`, which the server answers only for a record it signed for
-that client's owner key (below), so a record edited to another offset or file is refused with 403.
+its own host, as a local engine does. A served trace returns a **handle** in place of each
+record: `{"object": key, "tensor": name, ...tags}`. The server adds the record to its owner's open
+batch and packs each batch into one object of its **sink**, then frees the packed bytes from the
+local files. `model.export_flush(serve=url)` returns once the caller's exports are packed;
+the server also packs every 30 s.
+
+- **Sink.** By default objects are files under `DIR/objects`, and the client reads them through
+  the server (`/v1/nnsight/export/range`). With `--export-bucket NAME` (and `--export-endpoint URL`
+  for MinIO or Ceph; `pip install nnsight[s3]`, credentials from boto3's usual sources) they go to
+  an S3-compatible bucket, and the client downloads them with presigned GET URLs, so the download
+  does not pass through the server. `DIR` is then only staging.
+- **Format.** An object is a safetensors file: a JSON header giving each tensor's dtype, shape and
+  byte range, with each tensor's CRC32 in `__metadata__`, then the raw bytes. Any safetensors
+  reader opens it.
+- **Reading.** `model.export_read(handle_or_list, serve=url)` asks the server where each object
+  is (`/v1/nnsight/export/locate`), reads the header and then one byte range per tensor, and
+  checks every tensor against its CRC32 (`ValueError` on a mismatch). An exported sequence reads
+  as a list.
+- **Access.** An object's key starts with a hash of its owner key; the server locates or reads
+  only the caller's own objects (403 otherwise).
+- **Lifetime.** Exports do not depend on the owner's lease: a harvest script can exit and a later
+  process with the same `model.owner` reads its exports. `model.export_ack(handles, serve=url)`
+  marks their objects downloaded; each is deleted `--export-grace` seconds later (default 600).
+  Every object is deleted `--export-expiry` seconds after it was written (default 86400) whether
+  acknowledged or not; on S3, a bucket lifecycle rule is the deployer's fallback for a server that
+  is down. A read of a deleted object fails with 410 (local sink) or `KeyError` (bucket).
+- **Restart.** An open batch is listed in `DIR/pending/`; a restarted server packs what the
+  previous one left open. Acknowledgements are kept in memory: after a restart an acknowledged
+  object stays until its expiry.
 
 ### Owners and published objects
 
@@ -102,13 +131,13 @@ its key:
 - The server holds an owner's attached module under `name` plus a random suffix, so two owners can
   both attach `probe`; each owner's blocks reach its own as `model.probe`.
 - Only that key may clear or detach it (403 otherwise).
-- The client checks in from a daemon thread. Once the server has heard nothing from a key for
-  `--owner-ttl` seconds (default 300), it clears that key's edits and detaches its modules, so a
-  closed notebook leaves nothing running. It also frees the disk space of the export records it
-  returned to that key: the bytes are punched out of the shared export files (`fallocate`
-  `FALLOC_FL_PUNCH_HOLE`), so the write path is unchanged and other records keep their offsets.
-  Only whole 4 KiB blocks are freed, an export whose record the client never saved is not freed,
-  and on a filesystem that cannot punch holes the space stays, with a warning in the server log.
+- Any served call (a trace, an edit, an attach, an export read) starts a daemon thread that checks
+  in for the key. Once the server has heard nothing from a key for `--owner-ttl` seconds
+  (default 300) and none of its requests is running, it clears that key's edits and detaches its
+  modules, so a closed notebook leaves nothing running. Its exports stay (see Exports). A clear or
+  detach that fails is tried again on the next pass.
+- A deployment with its own accounts passes `--identify MODULE:FUNCTION`: a function of the
+  request that returns its owner (`None` for the operator), used in place of the header.
 
 A client whose `api_key` is the server's `--admin-key` is the operator. What it installs is
 published: an unnamed edit runs for every owner's requests, a named one can be selected by any

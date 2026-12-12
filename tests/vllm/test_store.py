@@ -861,3 +861,9 @@ def test_sharded_requests_of_one_step_export_what_they_save(tmp_path_factory):
     for handles, tensors in zip(where, kept):
         for handle, tensor in zip(handles, tensors):
             assert handle["shape"] == list(tensor.shape) and torch.equal(read(handle), tensor.cpu())
+
+
+def test_an_export_tagged_with_a_key_is_refused():
+    # Records are found by key; one two blocks share would mix their bytes.
+    with pytest.raises(ValueError, match="key"):
+        export(torch.zeros(3), key="acts")

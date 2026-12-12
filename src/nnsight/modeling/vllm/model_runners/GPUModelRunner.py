@@ -1489,9 +1489,13 @@ class NNsightGPUModelRunner(GPUModelRunner):
 
         A request already running holds the module it unpickled; one submitted
         later names a path no longer in the persistent objects, and fails.
+        A name this rank does not hold is a no-op, so a detach that failed on
+        some ranks can be sent again.
         """
         interleaver = self.nnsight_model.interleaver
-        envoy = getattr(self.nnsight_model, name)
+        envoy = self.nnsight_model._child_map.get(name)
+        if envoy is None:
+            return
         parts = list(envoy.modules())
         interleaver.shared = False
         try:

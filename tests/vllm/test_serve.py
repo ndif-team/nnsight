@@ -109,6 +109,7 @@ def export_dir(tmp_path_factory):
 
 ADMIN = "test-admin-key"
 OWNER_TTL = 6.0
+EXPORT_GRACE = 2.0
 
 
 LAYOUTS = {
@@ -123,7 +124,20 @@ def serve_url(request, export_dir):
     if request.param != "one_gpu" and torch.cuda.device_count() < 2:
         pytest.skip(f"{request.param} needs two GPUs")
     yield from _launch(
-        "--export-dir", export_dir, "--admin-key", ADMIN, "--owner-ttl", str(OWNER_TTL), *LAYOUTS[request.param]
+        "--export-dir", export_dir, "--admin-key", ADMIN, "--owner-ttl", str(OWNER_TTL),
+        "--export-grace", str(EXPORT_GRACE), *LAYOUTS[request.param]
+    )
+
+
+@pytest.fixture(scope="module")
+def s3_url(tmp_path_factory):
+    """A server packing exports into the bucket ``NNSIGHT_TEST_S3_BUCKET`` (at ``NNSIGHT_TEST_S3_ENDPOINT``)."""
+    if not os.environ.get("NNSIGHT_TEST_S3_BUCKET"):
+        pytest.skip("no S3 store configured")
+    endpoint = os.environ.get("NNSIGHT_TEST_S3_ENDPOINT")
+    yield from _launch(
+        "--export-dir", str(tmp_path_factory.mktemp("s3_staging")), "--export-bucket",
+        os.environ["NNSIGHT_TEST_S3_BUCKET"], *(("--export-endpoint", endpoint) if endpoint else ()),
     )
 
 
@@ -435,16 +449,33 @@ class TestServerFeatures:
             first.detach("taken_probe")
 
     @torch.no_grad()
-    def test_an_export_is_readable_after_the_served_flush(self, serve_client, serve_url, export_dir, ET_prompt):
-        from nnsight.modeling.vllm.store import read
+    def test_an_export_is_read_by_its_handle_from_a_safetensors_object(
+        self, serve_client, serve_url, export_dir, ET_prompt
+    ):
+        from safetensors.torch import load_file
 
         with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
             where = serve_client.transformer.h[3].export(lambda out: out).save()
             kept = serve_client.transformer.h[3].output.clone().save()
         serve_client.export_flush(serve=serve_url)
-        # Under tensor or pipeline parallelism the record names its bytes by key, found in the directory.
-        assert torch.equal(read(where, export_dir), kept.cpu())
         assert torch.equal(serve_client.export_read(where, serve_url), kept.cpu())
+        # The object is a plain safetensors file in the sink.
+        stored = load_file(os.path.join(export_dir, "objects", where["object"]))
+        assert torch.equal(stored[where["tensor"]], kept.cpu())
+
+    @torch.no_grad()
+    def test_a_packed_export_leaves_the_staging_files(self, serve_client, serve_url, export_dir, ET_prompt):
+        def staged() -> int:
+            names = [name for name in os.listdir(export_dir) if name.endswith(".bin")]
+            return sum(os.stat(os.path.join(export_dir, name)).st_blocks * 512 for name in names)
+
+        serve_client.export_flush(serve=serve_url)
+        before = staged()
+        with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
+            where = serve_client.transformer.h[3].export(lambda out: out.repeat(256, 1)).save()
+        serve_client.export_flush(serve=serve_url)
+        size = serve_client.export_read(where, serve_url).nbytes
+        assert staged() - before < size / 2
 
     @torch.no_grad()
     def test_a_tapped_server_serves_its_taps(self, request, serve_client, serve_url, tapped_url, ET_prompt):
@@ -595,17 +626,18 @@ class TestOwners:
             edit.clear()
 
     @torch.no_grad()
-    def test_an_edited_or_borrowed_export_record_is_refused(self, serve_client, serve_url, ET_prompt):
+    def test_another_owners_export_handle_is_refused(self, serve_client, serve_url, ET_prompt):
         from nnsight.modeling.vllm import VLLM
 
         with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
             where = serve_client.transformer.h[3].export(lambda out: out).save()
-        # A record names its bytes by file and offset, or under parallelism by key.
-        moved = {**where, "offset": where["offset"] + 4} if "offset" in where else {**where, "key": [0, 0]}
-        with pytest.raises(ConnectionError, match="403"):
-            serve_client.export_read(moved, serve_url)
+        serve_client.export_flush(serve=serve_url)
         with pytest.raises(ConnectionError, match="403"):
             VLLM("gpt2").export_read(where, serve_url)
+        with pytest.raises(ConnectionError, match="403"):
+            serve_client.export_read({**where, "object": "operator/" + where["object"].split("/")[1]}, serve_url)
+        with pytest.raises(ConnectionError, match="403"):
+            serve_client.export_read({**where, "object": where["object"].split("/")[0] + "/../../x"}, serve_url)
 
     @torch.no_grad()
     def test_an_owners_edit_calls_the_owners_attached_module(self, serve_url, ET_prompt):
@@ -625,27 +657,115 @@ class TestOwners:
             model.detach("edit_probe")
 
     @torch.no_grad()
-    def test_an_expired_owners_exports_are_freed_and_others_stay(self, serve_url, export_dir, ET_prompt, monkeypatch):
+    def test_exports_outlive_their_owners_lease(self, serve_url, ET_prompt, monkeypatch):
         from nnsight.modeling.vllm import VLLM
         from nnsight.modeling.vllm.serve import http
-        from nnsight.modeling.vllm.store import read
 
-        lapsed, kept = VLLM("gpt2"), VLLM("gpt2")
-        # Many rows each, so every record spans whole filesystem blocks.
-        with lapsed.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
-            gone = lapsed.transformer.h[3].export(lambda out: out.repeat(64, 1)).save()
-        with kept.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
-            stays = kept.transformer.h[3].export(lambda out: out.repeat(64, 1)).save()
-        kept.export_flush(serve=serve_url)
-        before = read(stays, export_dir).clone()
-        assert read(gone, export_dir).abs().sum() > 0
-        # `kept` checks in; `lapsed` sends nothing more.
+        # No heartbeat: as if the harvesting process had exited.
         monkeypatch.setattr(http, "keep_alive", lambda *args: None)
-        deadline = time.monotonic() + OWNER_TTL * 2
+        harvester = VLLM("gpt2")
+        with harvester.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
+            where = harvester.transformer.h[3].export(lambda out: out).save()
+            kept = harvester.transformer.h[3].output.clone().save()
+        time.sleep(OWNER_TTL * 1.5)
+        # A later process with the same owner key reads them.
+        reader = VLLM("gpt2")
+        reader.owner = harvester.owner
+        assert torch.equal(reader.export_read(where, serve_url), kept.cpu())
+
+    @torch.no_grad()
+    def test_an_acknowledged_export_goes_after_the_grace_period_and_others_stay(self, serve_url, ET_prompt):
+        from nnsight.modeling.vllm import VLLM
+
+        model = VLLM("gpt2")
+        with model.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
+            done = model.transformer.h[3].export(lambda out: out).save()
+        # Packed now, so the next export goes into an object of its own.
+        model.export_flush(serve=serve_url)
+        with model.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
+            pending = model.transformer.h[5].export(lambda out: out).save()
+            kept = model.transformer.h[5].output.clone().save()
+        assert done["object"] != pending["object"]
+        model.export_read(done, serve_url)
+        assert model.export_ack(done, serve_url) == EXPORT_GRACE
+        model.export_read(done, serve_url)  # still there during the grace period
+        deadline = time.monotonic() + EXPORT_GRACE * 10
         while time.monotonic() < deadline:
-            http.post(serve_url, "/v1/nnsight/owner/heartbeat", owner=kept.owner)
-            time.sleep(1)
-        freed = read(gone, export_dir)
-        # Only whole blocks are freed; the record's first and last partial blocks may remain.
-        assert (freed == 0).float().mean() > 0.9
-        assert torch.equal(read(stays, export_dir), before)
+            try:
+                model.export_read(done, serve_url)
+            except ConnectionError as error:
+                assert "410" in str(error)
+                break
+            time.sleep(0.5)
+        else:
+            pytest.fail("the acknowledged export was not deleted")
+        assert torch.equal(model.export_read(pending, serve_url), kept.cpu())
+
+    def test_a_trace_alone_keeps_its_owner_alive(self, serve_url, ET_prompt):
+        from nnsight.modeling.vllm import VLLM
+        from nnsight.modeling.vllm.serve import http
+
+        model = VLLM("gpt2")
+        with model.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
+            hidden = model.transformer.h[0].output.save()
+        assert (serve_url.rstrip("/"), model.owner) in http._beating
+
+
+@torch.no_grad()
+def test_an_export_downloads_from_the_bucket_by_presigned_url(s3_url, ET_prompt, monkeypatch):
+    from nnsight import sink
+    from nnsight.modeling.vllm import VLLM
+
+    fetched = []
+    real = sink.fetch_url
+    monkeypatch.setattr(sink, "fetch_url", lambda url, *span: fetched.append(url) or real(url, *span))
+    model = VLLM("gpt2")
+    with model.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=s3_url):
+        where = model.transformer.h[3].export(lambda out: out).save()
+        kept = model.transformer.h[3].output.clone().save()
+    model.export_flush(serve=s3_url)
+    assert torch.equal(model.export_read(where, s3_url), kept.cpu())
+    # The bytes came from the bucket, not through the server.
+    assert fetched and not any(url.startswith(s3_url) for url in fetched)
+
+
+def test_the_sweep_deletes_expired_and_acknowledged_objects_and_keeps_the_rest(tmp_path, monkeypatch):
+    import asyncio
+
+    from nnsight.modeling.vllm.serve import server
+    from nnsight.sink import LocalSink, Parts
+
+    sink = LocalSink(str(tmp_path))
+    for key in ("owner_a/written_long_ago", "owner_a/acknowledged", "owner_b/fresh"):
+        sink.put(key, Parts([b"bytes"]), 5)
+    long_ago = time.time() - 100
+    os.utime(tmp_path / "owner_a" / "written_long_ago", (long_ago, long_ago))
+    monkeypatch.setattr(server, "_sink", sink)
+    monkeypatch.setattr(server, "_expiry", 50.0)
+    monkeypatch.setattr(server, "_acked", {"owner_a/acknowledged": time.time() - 1, "owner_b/fresh": time.time() + 60})
+    asyncio.run(server._sweep(time.time()))
+    assert [key for key, _ in sink.listing()] == ["owner_b/fresh"]
+
+
+def test_a_restarted_server_packs_the_batch_a_previous_one_left_open(tmp_path, monkeypatch):
+    import json
+    import types
+
+    from safetensors.torch import load_file
+
+    from nnsight.modeling.vllm.serve import server
+    from nnsight.sink import LocalSink
+
+    staged = torch.randn(4, 6)
+    (tmp_path / "123.0.bin").write_bytes(b"\0" * 64 + staged.numpy().tobytes())
+    record = {"file": str(tmp_path / "123.0.bin"), "offset": 64, "shape": [4, 6], "dtype": "torch.float32", "layer": 3}
+    key = f"{'a' * 32}/{'b' * 32}.safetensors"
+    pending = tmp_path / "pending" / (key + ".jsonl")
+    pending.parent.mkdir(parents=True)
+    pending.write_text(json.dumps(["t0", record]) + "\n")
+    sink = LocalSink(str(tmp_path / "objects"))
+    monkeypatch.setattr(server, "_sink", sink)
+    monkeypatch.setattr(server, "_model", types.SimpleNamespace(_export_dir=str(tmp_path)))
+    server._recover()
+    assert torch.equal(load_file(str(tmp_path / "objects" / key))["t0"], staged)
+    assert not pending.exists()

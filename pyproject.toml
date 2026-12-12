@@ -71,6 +71,10 @@ serve = [
     "fastapi",
     "uvicorn",
 ]
+# Packing nnsight-serve exports into an S3-compatible bucket (--export-bucket).
+s3 = [
+    "boto3",
+]
 
 [project.scripts]
 nnsight = "nnsight.ndif:main"

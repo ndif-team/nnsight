@@ -62,12 +62,21 @@ def post(
     host: str, path: str, content: bytes = b"", api_key: Optional[str] = None, owner: Optional[str] = None
 ) -> Any:
     """POST to an nnsight-serve route and return its JSON reply."""
+    return post_bytes(host, path, content, api_key, owner).json()
+
+
+def post_bytes(
+    host: str, path: str, content: bytes = b"", api_key: Optional[str] = None, owner: Optional[str] = None
+) -> Any:
+    """`post`, returning the response itself. A call with ``owner`` keeps that owner alive (`keep_alive`)."""
     import httpx
 
+    if owner:
+        keep_alive(host, owner, api_key)
     with httpx.Client(timeout=timeout()) as client:
         response = client.post(f"{host.rstrip('/')}{path}", content=content, headers=headers(api_key, owner))
     check(response)
-    return response.json()
+    return response
 
 
 async def apost(
@@ -76,6 +85,8 @@ async def apost(
     """`post`, awaited."""
     import httpx
 
+    if owner:
+        keep_alive(host, owner, api_key)
     async with httpx.AsyncClient(timeout=timeout()) as client:
         response = await client.post(f"{host.rstrip('/')}{path}", content=content, headers=headers(api_key, owner))
     check(response)

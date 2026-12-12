@@ -618,6 +618,10 @@ def export(tensor: torch.Tensor, **tags: Any) -> Optional[dict]:
     """
     from ...intervention.interleaver import Mediator
 
+    if "key" in tags:
+        # Records are found by key (`find`), so a key two blocks share would let
+        # one read or free the other's bytes; the engine names its keys itself.
+        raise ValueError("export reserves the key tag for the engine's own handles; tag the export by another name")
     if isinstance(tensor, Value):  # a vectorized edit's value: one write for its requests
         return exported(tensor, export, tags)
     running = Mediator.running()
@@ -727,20 +731,36 @@ def find(key: list, directory: Optional[str] = None) -> list[dict]:
     return sorted(found, key=lambda record: record.get("leaf", 0))
 
 
-def _extents(where: dict, directory: Optional[str]) -> list[tuple[str, int, int]]:
-    """``(file, offset, length)`` of the bytes a record or handle points at, as `read` finds them."""
+def _itemsize(dtype: str) -> int:
+    return torch.empty(0, dtype=getattr(torch, dtype.removeprefix("torch."))).element_size()
+
+
+def pieces(where: dict, directory: Optional[str] = None) -> tuple[list[tuple[str, int, int, list[int], str]], bool]:
+    """Where the tensors a record or handle points at sit, as `read` finds them.
+
+    Returns ``(file, offset, length, shape, dtype)`` per tensor, and whether
+    `read` gives a list (a handle naming every tensor of an exported sequence).
+    """
     if "file" in where:
-        dtype = getattr(torch, where["dtype"].removeprefix("torch."))
-        return [(where["file"], where["offset"], math.prod(where["shape"]) * torch.empty(0, dtype=dtype).element_size())]
+        shape = list(where["shape"])
+        return [(where["file"], where["offset"], math.prod(shape) * _itemsize(where["dtype"]), shape, where["dtype"])], False
     found = find(where["key"], directory)
     if "leaf" in where:
         found = [record for record in found if record.get("leaf") == where["leaf"]]
+        if not found:
+            raise KeyError(f"no exported tensor under {where['key']} at leaf {where['leaf']}")
+    if "leaf" in found[0] and "leaf" not in where:
+        return [piece for record in found for piece in pieces(record)[0]], True
+    record = found[0]
+    for name in ("shape", "dtype"):
+        if name in where and where[name] != record[name]:
+            raise ValueError(f"the handle under {where['key']} has {name} {where[name]}; its record has {record[name]}")
+    (path, offset, length, shape, dtype), = pieces(record)[0]
     if "rows" in where:  # one request's rows of a shared write
-        (path, offset, length), = _extents(found[0], directory)
-        row = length // found[0]["shape"][0] if found[0]["shape"] and found[0]["shape"][0] else 0
+        row = length // shape[0] if shape and shape[0] else 0
         start, count = where["rows"]
-        return [(path, offset + start * row, count * row)]
-    return [extent for record in found for extent in _extents(record, directory)]
+        return [(path, offset + start * row, count * row, [count, *shape[1:]], dtype)], False
+    return [(path, offset, length, shape, dtype)], False
 
 
 # fallocate(2) modes: free a range inside a file, keeping its size.
@@ -759,30 +779,19 @@ def _punch(file: int, offset: int, length: int) -> None:
         raise OSError(code, os.strerror(code))
 
 
-def release(records: list[dict], directory: Optional[str] = None) -> int:
-    """Free the disk space under ``records`` in this worker's export files; return the bytes freed.
+def free(extents: list[tuple[str, int, int]]) -> int:
+    """Free the disk space of ``(file, offset, length)`` ranges of export files; return the bytes freed.
 
     The bytes are punched out of the files (``fallocate`` with
     ``FALLOC_FL_PUNCH_HOLE``), so every other record keeps its offset and
-    reads as before, and a released record reads as zeros. Only whole
-    filesystem blocks are freed: a block that also holds another record's
-    bytes stays. Records in files of other workers are left to those workers.
-    Call after `flush`, so no write into the ranges is still pending. On a
-    filesystem that cannot punch holes the space stays, with a warning.
+    reads as before, and a freed range reads as zeros. Only whole filesystem
+    blocks are freed: a block that also holds another record's bytes stays.
+    Call once the ranges are written (after `flush`). On a filesystem that
+    cannot punch holes the space stays, with a warning.
     """
-    if _store is None:
-        return 0
-    directory = directory or os.environ[EXPORT_DIR]
-    mine = set(_store.paths)
     spans: dict[str, list[tuple[int, int]]] = {}
-    for where in records:
-        try:
-            extents = _extents(where, directory)
-        except KeyError:  # a key another worker's files hold
-            continue
-        for path, offset, length in extents:
-            if path in mine:
-                spans.setdefault(path, []).append((offset, length))
+    for path, offset, length in extents:
+        spans.setdefault(path, []).append((offset, length))
     freed = 0
     for path, ranges in spans.items():
         file = os.open(path, os.O_WRONLY)
@@ -797,7 +806,7 @@ def release(records: list[dict], directory: Optional[str] = None) -> int:
                 except OSError as error:
                     if error.errno not in (errno.EOPNOTSUPP, errno.ENOSYS):
                         raise
-                    _logger.warning("%s cannot punch holes (%s); released exports keep their space", path, error)
+                    _logger.warning("%s cannot punch holes (%s); freed exports keep their space", path, error)
                     return freed
                 freed += last - first
         finally:

@@ -2,7 +2,10 @@
 
     nnsight-serve <model> [--host HOST] [--port PORT] [--api-key KEY]
                   [--admin-key KEY] [--owner-ttl SECONDS]
-                  [--taps PATTERN [PATTERN ...]] [vLLM args...]
+                  [--taps PATTERN [PATTERN ...]]
+                  [--export-bucket NAME [--export-endpoint URL]]
+                  [--export-grace SECONDS] [--export-expiry SECONDS]
+                  [--identify MODULE:FUNCTION] [vLLM args...]
 
 Examples::
 
@@ -18,6 +21,12 @@ Edits and modules a client installs are private to its owner key and removed
 once the server has not heard from that key for ``--owner-ttl`` seconds. A
 client sending ``--admin-key`` as its API key is the operator: what it
 installs is published to every client and stays until it removes it.
+
+With ``--export-dir``, exports are written there and then packed into objects
+under ``DIR/objects``, or with ``--export-bucket`` into an S3-compatible bucket
+(credentials from boto3's usual sources). A client reads them by handle and
+acknowledges them; an object is deleted ``--export-grace`` seconds after its
+acknowledgement, and ``--export-expiry`` seconds after it was written in any case.
 
 The host defaults to ``127.0.0.1`` — the server runs serialized client code, so it
 is loopback-only unless ``--host 0.0.0.0`` is passed deliberately.
@@ -39,6 +48,7 @@ Three shapes that forwarding cannot express, each quiet at the point of use:
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 
@@ -60,6 +70,24 @@ def main() -> None:
         "--taps", nargs="+", default=(), metavar="PATTERN",
         help="Locations a CUDA-graph engine serves; without it the engine runs eagerly",
     )
+    parser.add_argument(
+        "--export-bucket", default=None,
+        help="S3-compatible bucket exports are packed into (needs boto3 and --export-dir for staging)",
+    )
+    parser.add_argument("--export-endpoint", default=None, help="Endpoint URL of a non-AWS S3 store (MinIO, Ceph)")
+    parser.add_argument(
+        "--export-grace", type=float, default=600.0,
+        help="Seconds an export object stays after its owner acknowledges it",
+    )
+    parser.add_argument(
+        "--export-expiry", type=float, default=86400.0,
+        help="Seconds an export object stays after it is written, acknowledged or not",
+    )
+    parser.add_argument(
+        "--identify", default=None, metavar="MODULE:FUNCTION",
+        help="A function of the request that returns its owner (None for the operator), "
+        "in place of the nnsight-owner header",
+    )
     args, vllm_args = parser.parse_known_args()
 
     vllm_kwargs = _parse_vllm_args(vllm_args)
@@ -71,9 +99,34 @@ def main() -> None:
     from ..vllm import VLLM
     from .server import app, configure, set_model
 
+    if args.export_bucket and not vllm_kwargs.get("export_dir"):
+        parser.error("--export-bucket needs --export-dir: exports are written there before they are packed")
+    identify = None
+    if args.identify:
+        import importlib
+
+        module, _, function = args.identify.partition(":")
+        identify = getattr(importlib.import_module(module), function)
+
     model = VLLM(args.model, mode="async", dispatch=True, taps=args.taps, **vllm_kwargs)
     set_model(model)
-    configure(admin_key=args.admin_key, owner_ttl=args.owner_ttl)
+    sink = None
+    if args.export_bucket:
+        from ....sink import S3Sink
+
+        sink = S3Sink(args.export_bucket, endpoint_url=args.export_endpoint)
+    elif model._export_dir is not None:
+        from ....sink import LocalSink
+
+        sink = LocalSink(os.path.join(model._export_dir, "objects"))
+    configure(
+        admin_key=args.admin_key,
+        owner_ttl=args.owner_ttl,
+        sink=sink,
+        grace=args.export_grace,
+        expiry=args.export_expiry,
+        identify=identify,
+    )
 
     if args.api_key:
         _add_api_key_middleware(app, {args.api_key, args.admin_key} - {None})

@@ -74,6 +74,7 @@ class LocalServeBackend(Backend):
         from ..wire import unframe
         from . import http
 
+        http.keep_alive(self.host, self.model.owner, self.api_key)
         with httpx.Client(timeout=http.timeout()) as client:
             response = client.post(
                 f"{self.host}/v1/nnsight/generate",

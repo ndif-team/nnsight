@@ -998,7 +998,13 @@ class VLLM(Remotable):
         if serve is None:
             from .registration import rpc
 
-            rpc(self, "nnsight_attach", name, payload, rows)
+            try:
+                rpc(self, "nnsight_attach", name, payload, rows)
+            except BaseException:
+                # Undone on the ranks where it went in, so no rank keeps it alone.
+                with contextlib.suppress(Exception):
+                    rpc(self, "nnsight_detach", name)
+                raise
             return self._attached_as(name, name, module, None, None)
         from .serve import http
 
@@ -1020,7 +1026,12 @@ class VLLM(Remotable):
         if serve is None:
             from .registration import arpc
 
-            await arpc(self, "nnsight_attach", name, payload, rows)
+            try:
+                await arpc(self, "nnsight_attach", name, payload, rows)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await arpc(self, "nnsight_detach", name)
+                raise
             return self._attached_as(name, name, module, None, None)
         from .serve import http
 
@@ -1260,12 +1271,14 @@ class VLLM(Remotable):
         """Return once every tensor a block exported is in its file (see `store.export`).
 
         The synchronous engine's form; `aexport_flush` is the async engine's.
-        With ``serve``, the files are that nnsight-serve engine's, on its host.
+        With ``serve``, it returns once this client's exports on that
+        nnsight-serve engine are in the server's sink, readable with
+        `export_read`.
         """
         if serve is not None:
             from .serve import http
 
-            http.post(serve, "/v1/nnsight/export/flush", api_key=api_key)
+            http.post(serve, "/v1/nnsight/export/flush", api_key=api_key, owner=self.owner)
             return
         if self._async_engine:
             raise NotImplementedError(
@@ -1279,32 +1292,54 @@ class VLLM(Remotable):
         if serve is not None:
             from .serve import http
 
-            await http.apost(serve, "/v1/nnsight/export/flush", api_key=api_key)
+            await http.apost(serve, "/v1/nnsight/export/flush", api_key=api_key, owner=self.owner)
             return
         await self.vllm_entrypoint.collective_rpc("nnsight_export_flush")
 
-    def export_read(self, where: dict, serve: str, api_key: str | None = None) -> Any:
-        """The tensor an export record from an nnsight-serve trace points at, read by that server.
+    def export_read(self, where: Any, serve: str, api_key: str | None = None) -> Any:
+        """The tensors that export handles from an nnsight-serve trace name, downloaded from the server's sink.
 
-        For a client that cannot open the server's files. The server reads
-        only a record it signed for this client's `owner`, so a record edited
-        to point elsewhere is refused.
+        ``where`` is what a served trace's ``module.export()`` returned: a
+        handle, or a list of them. Each handle names an object of this
+        client's `owner` and a tensor in it; the server gives a presigned URL
+        for an object in an S3 bucket, which is downloaded directly, or reads
+        an object on its own disk itself. Each tensor is checked against the
+        CRC32 written with it. A handle to another owner's object is refused.
         """
-        import httpx
-
+        from ...sink import fetch_url, read_tensors
         from .serve import http
-        from .wire import unframe
 
-        with httpx.Client(timeout=http.timeout()) as client:
-            response = client.post(
-                f"{serve.rstrip('/')}/v1/nnsight/export/read",
-                content=json.dumps(where).encode(),
-                headers=http.headers(api_key, self.owner),
-            )
-        http.check(response)
-        result = unframe(bytearray(response.content), device="cpu")
-        raise_deferred(result["error"])
-        return result["value"]
+        handles = where if isinstance(where, list) else [where]
+        keys = sorted({handle["object"] for handle in handles})
+        urls = http.post(serve, "/v1/nnsight/export/locate", json.dumps({"objects": keys}).encode(), api_key, self.owner)["urls"]
+        values: dict = {}
+        for key in keys:
+
+            def fetch(start: int, length: int, key: str = key) -> bytes:
+                if urls[key] is not None:
+                    return fetch_url(urls[key], start, length)
+                body = json.dumps({"object": key, "start": start, "length": length}).encode()
+                return http.post_bytes(serve, "/v1/nnsight/export/range", body, api_key, self.owner).content
+
+            names = sorted({handle["tensor"] for handle in handles if handle["object"] == key})
+            for name, value in read_tensors(fetch, names).items():
+                values[key, name] = value
+        read = [values[handle["object"], handle["tensor"]] for handle in handles]
+        return read if isinstance(where, list) else read[0]
+
+    def export_ack(self, where: Any, serve: str, api_key: str | None = None) -> float:
+        """Tell the nnsight-serve server that the objects behind these handles are downloaded.
+
+        Each is deleted after the server's grace period (``--export-grace``),
+        which this returns in seconds; read nothing more from them after that.
+        An object nobody acknowledges is deleted at the server's
+        ``--export-expiry``.
+        """
+        from .serve import http
+
+        handles = where if isinstance(where, list) else [where]
+        keys = sorted({handle["object"] for handle in handles})
+        return http.post(serve, "/v1/nnsight/export/ack", json.dumps({"objects": keys}).encode(), api_key, self.owner)["grace"]
 
     def _abort_unfinished(self) -> None:
         """Abort what a run that raised part-way left in the synchronous engine.
