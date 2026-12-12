@@ -204,6 +204,11 @@ def join(tensors: list[torch.Tensor]) -> torch.Tensor:
     return first.as_strided((rows, *first.shape[1:]), stride, first.storage_offset())
 
 
+def _callers(call: Call, workers: list) -> dict:
+    """``callers=workers`` for a span callee that asks for its callers (``takes_callers``), else nothing."""
+    return {"callers": workers} if getattr(call.envoy, "takes_callers", False) else {}
+
+
 def argument(call: Call, slot: Any) -> Any:
     """``call``'s argument at ``slot``: a position or a keyword."""
     return call.args[slot] if isinstance(slot, int) else call.kwargs[slot]
@@ -273,7 +278,7 @@ class Coalescer:
                         outcomes[id(worker)] = outcome
                     continue
             for worker, call in members:
-                outcomes[id(worker)] = self.alone(call)
+                outcomes[id(worker)] = self.alone(call, worker)
         return [(worker, outcomes[id(worker)]) for worker, _ in calls]
 
     # ------------------------------------------------------------------ grouping
@@ -356,6 +361,7 @@ class Coalescer:
         try:
             if self.spans(group.call):
                 sizes = [span(call) for _, call in group.members]
+                kwargs.update(_callers(group.call, [worker for worker, _ in group.members]))
                 pieces = each(group.call.envoy._run(*args, **kwargs, sizes=sizes), len(sizes))
             else:
                 pieces = split(group.call.envoy._run(*args, **kwargs), group.sizes)
@@ -363,11 +369,11 @@ class Coalescer:
             return None
         return [Outcome(piece) for piece in pieces]
 
-    def alone(self, call: Call) -> Outcome:
+    def alone(self, call: Call, worker: Any) -> Outcome:
         """``call`` run on its caller's arguments only."""
         try:
             if self.spans(call):
-                result = call.envoy._run(*call.args, **call.kwargs, sizes=[span(call)])
+                result = call.envoy._run(*call.args, **call.kwargs, **_callers(call, [worker]), sizes=[span(call)])
                 return Outcome(each(result, 1)[0])
             return Outcome(call.envoy._run(*call.args, **call.kwargs))
         except Exception as error:

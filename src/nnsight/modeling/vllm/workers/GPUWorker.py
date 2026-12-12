@@ -49,10 +49,16 @@ class NNsightGPUWorker(Worker):
         )
 
     def nnsight_export_flush(self) -> None:
-        """Wait for this worker's exports to reach disk, via ``collective_rpc``."""
+        """Wait for this worker's exports to reach disk, and its finished requests' to reach the sink, via ``collective_rpc``."""
         from ..store import flush
 
         flush()
+
+    def nnsight_export_start(self) -> str:
+        """Upload what a previous run on this host left listed, and name the host, via ``collective_rpc`` (``store.recover``)."""
+        from ..store import recover
+
+        return recover()
 
     def nnsight_request_count(self) -> int:
         """How many requests this worker's runner still tracks, via ``collective_rpc``."""

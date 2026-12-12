@@ -46,7 +46,7 @@ from ..vectorized import VectorMediator, _StepItems, split
 from ..batching import VLLMBatcher
 from ....intervention.coalesce import Coalescer
 from ..coalesce import COALESCE, coalesce_enabled, tokenwise
-from ..store import EXPORTS, begin_step
+from ..store import EXPORTS, begin_step, object_key, settle
 from ..fragments import VLLMFragments
 from ..interleaver import VLLMInterleaver
 from ..kernel import register_kernels
@@ -67,10 +67,16 @@ class Request:
     traced worker, if the request is an nnsight trace; ``copies`` are the
     registered blocks' per-request workers, moved to ``harvested`` once the
     request is over; ``error`` is a payload that failed to deserialize; ``eos``
-    is the token id that ends the request (see ``_finish_erred``).
+    is the token id that ends the request (see ``_finish_erred``). ``tracked``
+    says the request came with ``extra_args["nnsight_export"]``, the sink object
+    its exports go to (``target``; ``None`` to drop them), and ``failed`` that it
+    ended with an error the client raises, so its exports are dropped too.
     """
 
-    __slots__ = ("id", "stem", "engine_id", "index", "mediator", "copies", "harvested", "error", "eos", "groups", "shelf")
+    __slots__ = (
+        "id", "stem", "engine_id", "index", "mediator", "copies", "harvested", "error", "eos", "groups", "shelf",
+        "tracked", "target", "failed",
+    )
 
     def __init__(self, request_id: str) -> None:
         self.id = request_id
@@ -94,6 +100,10 @@ class Request:
         # group worker rather than a copy of their own, and what they sent it.
         self.groups: list[str] = []
         self.shelf: dict[str, dict] = {}
+        self.tracked, self.target, self.failed = False, None, False
+
+    def __repr__(self) -> str:
+        return self.id
 
     def named(self, ids) -> bool:
         """Whether ``ids`` (the engine's, or the scheduler's) name this request."""
@@ -357,6 +367,11 @@ class Requests:
                     request.mediator = loads(extra_args["nnsight_mediator"], persistent_objects=objects)
                 except Exception as exception:
                     request.error = capture_exception(exception)
+            # Where its exports go when it ends (`store.settle`).
+            request.tracked = "nnsight_export" in extra_args
+            request.target = extra_args.get("nnsight_export")
+            for mediator in request.workers():
+                mediator.export_requests = (request,)
             # Which request a worker rides and which of its workers it is: the
             # same on every pipeline stage, since every stage builds the same
             # copies in the same order, so the stages can name a worker to each
@@ -469,6 +484,7 @@ class Requests:
                 mediator = VectorMediator(*given, rows=rows, name=name, steps=[step for *_, step in members])
             else:
                 mediator = GroupMediator(*given, rows=rows, name=name)
+            mediator.export_requests = tuple(requests)
             self.groups.append(mediator)
             if self.enrol is not None:
                 self.enrol(mediator, mediator.name, 0)
@@ -589,8 +605,12 @@ class Requests:
     def retire(self, request_id: str) -> None:
         """Stop tracking a request, and let go of whatever else the engine keeps
         under its id. The one way a request leaves, so nothing held for it is
-        left behind by whichever path saw it finish."""
-        del self.requests[request_id]
+        left behind by whichever path saw it finish. On nnsight-serve its
+        exports go to its sink object, or are dropped if it failed."""
+        request = self.requests.pop(request_id)
+        if request.tracked:
+            keep = request.target is not None and not request.failed
+            settle(request, object_key(request.target, request.index) if keep else None)
         for state in self.state.values():
             state.pop(request_id, None)
         if self.release is not None:
@@ -1377,6 +1397,8 @@ class NNsightGPUModelRunner(GPUModelRunner):
                     requests.finish_dangling(mediator, taps, quiet=self._parked_on_later_stage(mediator))
                 sequence["saves"] = request.saves() if self._reports_saves(mediator) else {}
             note(entry, request.deferred())
+            # The client raises this error and drops the saves, handles included.
+            request.failed = entry["error"] is not None and not entry["error"]["is_control_flow"]
             if done and not request.copies:
                 requests.retire(request.id)
         # A worker that sat out the step before its request ended is still in `out`,

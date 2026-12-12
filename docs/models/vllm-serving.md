@@ -90,35 +90,48 @@ is killed rather than interrupted, kill the `EngineCore` pid from its log too.
 ### Exports
 
 A server started with `--export-dir DIR` writes `module.export()` tensors to files under `DIR` on
-its own host, as a local engine does. A served trace returns a **handle** in place of each
-record: `{"object": key, "tensor": name, ...tags}`. The server adds the record to its owner's open
-batch and packs each batch into one object of its **sink**, then frees the packed bytes from the
-local files. `model.export_flush(serve=url)` returns once the caller's exports are packed;
-the server also packs every 30 s.
+each worker's host, as a local engine does. A served trace returns a **handle** in place of each
+record: `{"object": name, "tensor": name, ...tags}`. The server sends every invoke with a target
+of its own (`extra_args["nnsight_export"]`), and each write notes which requests' rows it holds.
+When a request ends, every worker that wrote some of its exports packs its rows into one object of
+the **sink**, uploads it, and frees the bytes from its local files once no request in the write
+is left. The handle's `object` names the request (and sampled sequence); the objects under it are
+one per worker that wrote. `model.export_flush(serve=url)` returns once the exports of every
+finished request are uploaded.
 
+- **What is kept.** A request that ends cleanly has all its exports uploaded, whether or not the
+  trace saved the records; nothing returns a handle to an unsaved one, so it stays until its
+  expiry. A request whose trace raised has its exports freed without an upload, as do the
+  server's own check prompts when it installs a vectorized edit. An edit published by the operator
+  that exports puts its tensors in the objects of the request it ran on, so they belong to the
+  owner who sent it.
 - **Sink.** By default objects are files under `DIR/objects`, and the client reads them through
-  the server (`/v1/nnsight/export/range`). With `--export-bucket NAME` (and `--export-endpoint URL`
-  for MinIO or Ceph; `pip install nnsight[s3]`, credentials from boto3's usual sources) they go to
-  an S3-compatible bucket, and the client downloads them with presigned GET URLs, so the download
-  does not pass through the server. `DIR` is then only staging.
+  the server (`/v1/nnsight/export/range`); every worker must then run on the server's host, and
+  the server refuses to start otherwise. With `--export-bucket NAME` (and `--export-endpoint URL`
+  for MinIO or Ceph; `pip install nnsight[s3]`, credentials from boto3's usual sources on every
+  host) they go to an S3-compatible bucket, and the client downloads them with presigned GET URLs,
+  so the download does not pass through the server. `DIR` is then only staging, and may be a disk
+  local to each node.
 - **Format.** An object is a safetensors file: a JSON header giving each tensor's dtype, shape and
   byte range, with each tensor's CRC32 in `__metadata__`, then the raw bytes. Any safetensors
   reader opens it.
-- **Reading.** `model.export_read(handle_or_list, serve=url)` asks the server where each object
-  is (`/v1/nnsight/export/locate`), reads the header and then one byte range per tensor, and
-  checks every tensor against its CRC32 (`ValueError` on a mismatch). An exported sequence reads
-  as a list.
-- **Access.** An object's key starts with a hash of its owner key; the server locates or reads
-  only the caller's own objects (403 otherwise).
+- **Reading.** `model.export_read(handle_or_list, serve=url)` asks the server for the objects under
+  each handle (`/v1/nnsight/export/locate`), reads their headers and then one byte range per
+  tensor, and checks every tensor against its CRC32 (`ValueError` on a mismatch). A tensor not
+  found is looked for again after an `export_flush`; an exported sequence reads as a list.
+- **Access.** A handle starts with a hash of its owner key; the server locates or reads only the
+  caller's own objects (403 otherwise).
 - **Lifetime.** Exports do not depend on the owner's lease: a harvest script can exit and a later
   process with the same `model.owner` reads its exports. `model.export_ack(handles, serve=url)`
-  marks their objects downloaded; each is deleted `--export-grace` seconds later (default 600).
+  marks their objects downloaded; they are deleted `--export-grace` seconds later (default 600).
   Every object is deleted `--export-expiry` seconds after it was written (default 86400) whether
   acknowledged or not; on S3, a bucket lifecycle rule is the deployer's fallback for a server that
-  is down. A read of a deleted object fails with 410 (local sink) or `KeyError` (bucket).
-- **Restart.** An open batch is listed in `DIR/pending/`; a restarted server packs what the
-  previous one left open. Acknowledgements are kept in memory: after a restart an acknowledged
-  object stays until its expiry.
+  is down. A read of a deleted object fails with `KeyError`.
+- **Restart.** A worker lists a request's tensors in `DIR/commits/` before it uploads them. A
+  restarted server has every worker upload what the previous run on its host listed, then delete
+  that run's files: a request still running when it stopped never returned a handle.
+  Acknowledgements are kept in memory: after a restart an acknowledged object stays until its
+  expiry.
 
 ### Owners and published objects
 

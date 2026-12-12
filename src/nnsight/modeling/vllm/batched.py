@@ -227,7 +227,13 @@ class BatchContext:
                 )
             return value
 
-        handle = Mediator.current("batch.export").interleaver.export(envoy, one_tensor)
+        mediator = Mediator.current("batch.export")
+        # Whose rows are whose, for the store to settle each request's own (`store.put`).
+        mediator.export_rows = (starts, lengths)
+        try:
+            handle = mediator.interleaver.export(envoy, one_tensor)
+        finally:
+            mediator.export_rows = None
         if handle is None:  # a tensor-parallel rank that does not write
             return dict.fromkeys(self.req_ids)
         if "file" not in handle:  # a pipeline stage's handle names the write by key

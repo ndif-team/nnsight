@@ -1,9 +1,10 @@
 """Where finished exports and saves go, and how a client reads them back by handle.
 
-A server writes exported tensors to local files fast (``modeling/vllm/store.py``),
-then packs them into objects in a sink: one object per owner and batch, so a
-client downloads its data from the sink without going through the server's
-own disk or memory, and the data outlives the server process. Two sinks:
+An engine's workers write exported tensors to local files fast
+(``modeling/vllm/store.py``), then each worker packs a finished request's
+tensors into one object of a sink, so a client downloads its data from the
+sink without going through the server's disk or memory, and the data
+outlives the server process. Two sinks:
 
 * `LocalSink`: a directory on the server's host; a client reads through the
   server (``/v1/nnsight/export/range`` on nnsight-serve).
@@ -137,12 +138,13 @@ def tensors_object(tensors: list[tuple[str, Part, list[int], str]]) -> tuple[Par
     return Parts(parts), 8 + len(raw) + offset
 
 
-def read_tensors(fetch: Callable[[int, int], bytes], names: list[str]) -> dict[str, Any]:
+def read_tensors(fetch: Callable[[int, int], bytes], names: list[str], missing_ok: bool = False) -> dict[str, Any]:
     """Read tensors of one safetensors object by name, checking each against its CRC32.
 
     ``fetch(start, length)`` returns that byte range of the object. A name that
     the object holds as ``name.0``, ``name.1``, ... (the tensors of an exported
-    sequence) reads as the list of them.
+    sequence) reads as the list of them. A name the object does not hold
+    raises `KeyError`, or is left out of the result with ``missing_ok``.
     """
     size = struct.unpack("<Q", fetch(0, 8))[0]
     header = json.loads(fetch(8, size))
@@ -170,6 +172,8 @@ def read_tensors(fetch: Callable[[int, int], bytes], names: list[str]) -> dict[s
             key=lambda key: int(key[len(name) + 1 :]),
         )
         if not leaves:
+            if missing_ok:
+                continue
             raise KeyError(f"the export object holds no tensor {name!r}")
         values[name] = [one(key) for key in leaves]
     return values
@@ -212,6 +216,7 @@ class LocalSink:
 
     def __init__(self, directory: str) -> None:
         self.directory = os.path.abspath(directory)
+        self.spec = {"kind": "local", "directory": self.directory}
         os.makedirs(self.directory, exist_ok=True)
 
     def _path(self, key: str) -> str:
@@ -252,10 +257,11 @@ class LocalSink:
         except FileNotFoundError:
             pass
 
-    def listing(self) -> list[tuple[str, float]]:
-        """``(key, time written)`` of every object."""
+    def listing(self, prefix: str = "") -> list[tuple[str, float]]:
+        """``(key, time written)`` of every object whose key starts with ``prefix`` (a directory: ends with ``/``)."""
         found = []
-        for root, _, files in os.walk(self.directory):
+        top = self._path(prefix) if prefix else self.directory
+        for root, _, files in os.walk(top):
             for name in files:
                 if name.endswith(".part"):
                     continue
@@ -276,6 +282,7 @@ class S3Sink:
         import boto3
 
         self.bucket, self.prefix, self.url_ttl = bucket, prefix, url_ttl
+        self.spec = {"kind": "s3", "bucket": bucket, "prefix": prefix, "url_ttl": url_ttl, **client}
         self.client = boto3.client("s3", **client)
 
     def put(self, key: str, stream: io.RawIOBase, size: int) -> None:
@@ -298,9 +305,21 @@ class S3Sink:
     def delete(self, key: str) -> None:
         self.client.delete_object(Bucket=self.bucket, Key=self.prefix + key)
 
-    def listing(self) -> list[tuple[str, float]]:
+    def listing(self, prefix: str = "") -> list[tuple[str, float]]:
         found = []
-        for page in self.client.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=self.prefix):
+        pages = self.client.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=self.prefix + prefix)
+        for page in pages:
             for item in page.get("Contents", ()):
                 found.append((item["Key"][len(self.prefix) :], item["LastModified"].timestamp()))
         return found
+
+
+def open_sink(spec: dict) -> Union[LocalSink, S3Sink]:
+    """The sink a ``spec`` (a sink's ``.spec``) describes, as another process opens it."""
+    spec = dict(spec)
+    kind = spec.pop("kind")
+    if kind == "local":
+        return LocalSink(spec["directory"])
+    if kind == "s3":
+        return S3Sink(spec.pop("bucket"), **spec)
+    raise ValueError(f"unknown sink kind {kind!r}")

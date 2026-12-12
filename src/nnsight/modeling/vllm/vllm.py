@@ -479,6 +479,11 @@ class VLLM(Remotable):
         if self._export_dir is not None:
             os.environ[EXPORT_DIR] = self._export_dir
         os.environ[EXPORT_RUN] = secrets.token_hex(8)
+        # Ray starts a worker on another node with only the variables vLLM
+        # copies, which are named by prefix; ours are not among them.
+        copied = os.environ.get("VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY", "")
+        if "NNSIGHT_VLLM_" not in copied.split(","):
+            os.environ["VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY"] = ",".join(filter(None, [copied, "NNSIGHT_VLLM_"]))
 
         if self._async_engine:
             self.vllm_entrypoint = self._load_async(repo_id, **kwargs)
@@ -1271,8 +1276,8 @@ class VLLM(Remotable):
         """Return once every tensor a block exported is in its file (see `store.export`).
 
         The synchronous engine's form; `aexport_flush` is the async engine's.
-        With ``serve``, it returns once this client's exports on that
-        nnsight-serve engine are in the server's sink, readable with
+        With ``serve``, it returns once the exports of every request that
+        nnsight-serve engine has finished are in its sink, readable with
         `export_read`.
         """
         if serve is not None:
@@ -1300,30 +1305,53 @@ class VLLM(Remotable):
         """The tensors that export handles from an nnsight-serve trace name, downloaded from the server's sink.
 
         ``where`` is what a served trace's ``module.export()`` returned: a
-        handle, or a list of them. Each handle names an object of this
-        client's `owner` and a tensor in it; the server gives a presigned URL
-        for an object in an S3 bucket, which is downloaded directly, or reads
-        an object on its own disk itself. Each tensor is checked against the
-        CRC32 written with it. A handle to another owner's object is refused.
+        handle, or a list of them. Each handle names one request's exports of
+        this client's `owner` and a tensor in them. Every worker that wrote
+        some of them uploaded an object of its own, so the tensor is looked up
+        in each: the server gives a presigned URL for an object in an S3
+        bucket, which is downloaded directly, or reads an object on its own
+        disk itself. A tensor not found yet is looked up again once the
+        server's uploads are done (`export_flush`). Each tensor is checked
+        against the CRC32 written with it. A handle to another owner's
+        exports is refused.
         """
         from ...sink import fetch_url, read_tensors
         from .serve import http
 
         handles = where if isinstance(where, list) else [where]
-        keys = sorted({handle["object"] for handle in handles})
-        urls = http.post(serve, "/v1/nnsight/export/locate", json.dumps({"objects": keys}).encode(), api_key, self.owner)["urls"]
+        wanted: dict[str, set] = {}
+        for handle in handles:
+            wanted.setdefault(handle["object"], set()).add(handle["tensor"])
         values: dict = {}
-        for key in keys:
 
-            def fetch(start: int, length: int, key: str = key) -> bytes:
-                if urls[key] is not None:
-                    return fetch_url(urls[key], start, length)
-                body = json.dumps({"object": key, "start": start, "length": length}).encode()
-                return http.post_bytes(serve, "/v1/nnsight/export/range", body, api_key, self.owner).content
+        def look() -> None:
+            body = json.dumps({"objects": sorted(wanted)}).encode()
+            located = http.post(serve, "/v1/nnsight/export/locate", body, api_key, self.owner)["objects"]
+            for handle, objects in located.items():
+                for key, url in objects:
+                    names = sorted(wanted[handle] - {name for found, name in values if found == handle})
+                    if not names:
+                        break
 
-            names = sorted({handle["tensor"] for handle in handles if handle["object"] == key})
-            for name, value in read_tensors(fetch, names).items():
-                values[key, name] = value
+                    def fetch(start: int, length: int, key: str = key, url: str | None = url) -> bytes:
+                        if url is not None:
+                            return fetch_url(url, start, length)
+                        body = json.dumps({"object": key, "start": start, "length": length}).encode()
+                        return http.post_bytes(serve, "/v1/nnsight/export/range", body, api_key, self.owner).content
+
+                    for name, value in read_tensors(fetch, names, missing_ok=True).items():
+                        values[handle, name] = value
+
+        look()
+        if len(values) < sum(len(names) for names in wanted.values()):
+            self.export_flush(serve=serve, api_key=api_key)
+            look()
+        missing = [(handle, name) for handle, names in wanted.items() for name in names if (handle, name) not in values]
+        if missing:
+            raise KeyError(
+                f"no exported tensor {missing[0][1]!r} under {missing[0][0]!r}: it expired or was acknowledged "
+                "and deleted, or its request failed"
+            )
         read = [values[handle["object"], handle["tensor"]] for handle in handles]
         return read if isinstance(where, list) else read[0]
 

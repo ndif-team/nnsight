@@ -1283,4 +1283,10 @@ def exported(value: Value, write: Callable[..., dict | None], tags: dict) -> Han
         starts, lengths, rows = [member * each for member in range(batch.size)], [each] * batch.size, value.physical.flatten(0, 1)
     else:
         raise _refused("Exporting a value with no rows (export a tensor of at least one dimension per request)")
-    return Handles(write(rows, **tags), starts, lengths, batch)
+    # Whose rows are whose, for the store to settle each request's own (`store.put`).
+    mediator = Mediator.current("export")
+    mediator.export_rows = (starts, lengths)
+    try:
+        return Handles(write(rows, **tags), starts, lengths, batch)
+    finally:
+        mediator.export_rows = None

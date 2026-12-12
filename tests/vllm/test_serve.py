@@ -30,6 +30,18 @@ def _free_port() -> int:
     return port
 
 
+def _staged(export_dir: str) -> int:
+    """Bytes the engine's staging files take on disk."""
+    names = [name for name in os.listdir(export_dir) if name.endswith(".bin")]
+    return sum(os.stat(os.path.join(export_dir, name)).st_blocks * 512 for name in names)
+
+
+def _objects(export_dir: str) -> set:
+    """Every object in a directory sink under ``export_dir``."""
+    top = os.path.join(export_dir, "objects")
+    return {os.path.relpath(os.path.join(root, name), top) for root, _, names in os.walk(top) for name in names}
+
+
 def _kill_tree(pid: int) -> None:
     try:
         parent = psutil.Process(pid)
@@ -377,6 +389,23 @@ class TestServeEdit:
             edit.clear()
 
     @torch.no_grad()
+    def test_the_install_checks_of_an_exporting_edit_leave_nothing_behind(self, serve_client, serve_url, export_dir, ET_prompt):
+        serve_client.export_flush(serve=serve_url)
+        before, objects = _staged(export_dir), _objects(export_dir)
+        with serve_client.edit(serve=serve_url) as (tracer, edit):
+            where = serve_client.transformer.h[5].export(lambda out: out).save()
+        try:
+            assert edit.vectorized  # so the server ran its check prompts
+            serve_client.export_flush(serve=serve_url)
+            assert _staged(export_dir) <= before and _objects(export_dir) == objects
+            with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url) as tracer:
+                kept = serve_client.transformer.h[5].output.clone().save()
+                result = tracer.result.save()
+            assert torch.equal(serve_client.export_read(result.saves["where"], serve_url), kept.cpu())
+        finally:
+            edit.clear()
+
+    @torch.no_grad()
     def test_the_server_runs_an_edit_outside_the_form_once_per_request(self, serve_client, serve_url, ET_prompt):
         with pytest.warns(UserWarning, match="once per request.*A Python value"):
             with serve_client.edit(serve=serve_url) as (tracer, edit):
@@ -457,25 +486,66 @@ class TestServerFeatures:
         with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
             where = serve_client.transformer.h[3].export(lambda out: out).save()
             kept = serve_client.transformer.h[3].output.clone().save()
-        serve_client.export_flush(serve=serve_url)
         assert torch.equal(serve_client.export_read(where, serve_url), kept.cpu())
-        # The object is a plain safetensors file in the sink.
-        stored = load_file(os.path.join(export_dir, "objects", where["object"]))
-        assert torch.equal(stored[where["tensor"]], kept.cpu())
+        # Each worker that wrote some of the request's exports put a plain
+        # safetensors file in the sink, under the handle's object.
+        directory = os.path.join(export_dir, "objects", where["object"])
+        stored = [load_file(os.path.join(directory, name)) for name in os.listdir(directory)]
+        assert [torch.equal(each[where["tensor"]], kept.cpu()) for each in stored if where["tensor"] in each] == [True]
 
     @torch.no_grad()
-    def test_a_packed_export_leaves_the_staging_files(self, serve_client, serve_url, export_dir, ET_prompt):
-        def staged() -> int:
-            names = [name for name in os.listdir(export_dir) if name.endswith(".bin")]
-            return sum(os.stat(os.path.join(export_dir, name)).st_blocks * 512 for name in names)
-
+    def test_an_uploaded_export_leaves_the_staging_files(self, serve_client, serve_url, export_dir, ET_prompt):
         serve_client.export_flush(serve=serve_url)
-        before = staged()
+        before = _staged(export_dir)
         with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
             where = serve_client.transformer.h[3].export(lambda out: out.repeat(256, 1)).save()
         serve_client.export_flush(serve=serve_url)
         size = serve_client.export_read(where, serve_url).nbytes
-        assert staged() - before < size / 2
+        assert _staged(export_dir) - before < size / 2
+
+    @torch.no_grad()
+    def test_a_failed_traces_exports_are_freed_without_an_upload(self, serve_client, serve_url, export_dir, ET_prompt):
+        serve_client.export_flush(serve=serve_url)
+        before, objects = _staged(export_dir), _objects(export_dir)
+        with pytest.raises(RuntimeError, match="ZeroDivisionError"):
+            with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
+                serve_client.transformer.h[3].export(lambda out: out.repeat(256, 1)).save()
+                serve_client.transformer.h[5].output.save()
+                1 / 0
+        serve_client.export_flush(serve=serve_url)
+        assert _staged(export_dir) - before < 768 * 256 * 2
+        assert _objects(export_dir) == objects
+
+    @torch.no_grad()
+    def test_an_unsaved_export_is_uploaded_and_leaves_the_staging_files(self, serve_client, serve_url, export_dir, ET_prompt):
+        serve_client.export_flush(serve=serve_url)
+        before, objects = _staged(export_dir), _objects(export_dir)
+        with serve_client.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
+            serve_client.transformer.h[3].export(lambda out: out.repeat(256, 1))
+            logits = serve_client.logits.save()
+        serve_client.export_flush(serve=serve_url)
+        assert _staged(export_dir) - before < 768 * 256 * 2
+        assert len(_objects(export_dir) - objects) >= 1
+
+    @torch.no_grad()
+    def test_invokes_exporting_one_layer_each_read_their_own_rows(self, serve_client, serve_url, export_dir):
+        from safetensors.torch import load_file
+
+        with serve_client.trace(temperature=0.0, max_tokens=1, serve=serve_url) as tracer:
+            with tracer.invoke("The Eiffel Tower is located in the city of"):
+                first = serve_client.transformer.h[4].export(lambda out: out).save()
+                first_kept = serve_client.transformer.h[4].output.clone().save()
+            with tracer.invoke("Madison Square Garden is in"):
+                second = serve_client.transformer.h[4].export(lambda out: out).save()
+                second_kept = serve_client.transformer.h[4].output.clone().save()
+        assert first["object"] != second["object"] and first_kept.shape[0] != second_kept.shape[0]
+        for handle, value in [(first, first_kept), (second, second_kept)]:
+            assert torch.equal(serve_client.export_read(handle, serve_url), value.cpu())
+            # The request's objects hold its own rows only.
+            directory = os.path.join(export_dir, "objects", handle["object"])
+            for name in os.listdir(directory):
+                for tensor in load_file(os.path.join(directory, name)).values():
+                    assert tensor.shape[0] == value.shape[0]
 
     @torch.no_grad()
     def test_a_tapped_server_serves_its_taps(self, request, serve_client, serve_url, tapped_url, ET_prompt):
@@ -635,7 +705,7 @@ class TestOwners:
         with pytest.raises(ConnectionError, match="403"):
             VLLM("gpt2").export_read(where, serve_url)
         with pytest.raises(ConnectionError, match="403"):
-            serve_client.export_read({**where, "object": "operator/" + where["object"].split("/")[1]}, serve_url)
+            serve_client.export_read({**where, "object": "operator/" + where["object"].split("/", 1)[1]}, serve_url)
         with pytest.raises(ConnectionError, match="403"):
             serve_client.export_read({**where, "object": where["object"].split("/")[0] + "/../../x"}, serve_url)
 
@@ -680,8 +750,6 @@ class TestOwners:
         model = VLLM("gpt2")
         with model.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
             done = model.transformer.h[3].export(lambda out: out).save()
-        # Packed now, so the next export goes into an object of its own.
-        model.export_flush(serve=serve_url)
         with model.trace(ET_prompt, temperature=0.0, max_tokens=1, serve=serve_url):
             pending = model.transformer.h[5].export(lambda out: out).save()
             kept = model.transformer.h[5].output.clone().save()
@@ -693,8 +761,9 @@ class TestOwners:
         while time.monotonic() < deadline:
             try:
                 model.export_read(done, serve_url)
-            except ConnectionError as error:
-                assert "410" in str(error)
+            except (KeyError, ConnectionError) as error:
+                # Gone before the lookup, or between the lookup and the read.
+                assert "acknowledged" in str(error) or "410" in str(error)
                 break
             time.sleep(0.5)
         else:
@@ -736,36 +805,32 @@ def test_the_sweep_deletes_expired_and_acknowledged_objects_and_keeps_the_rest(t
     from nnsight.sink import LocalSink, Parts
 
     sink = LocalSink(str(tmp_path))
-    for key in ("owner_a/written_long_ago", "owner_a/acknowledged", "owner_b/fresh"):
-        sink.put(key, Parts([b"bytes"]), 5)
-    long_ago = time.time() - 100
-    os.utime(tmp_path / "owner_a" / "written_long_ago", (long_ago, long_ago))
+    long_ago, acknowledged, fresh = "owner_a/req1/0", "owner_a/req2/0", "owner_b/req3/0"
+    for handle in (long_ago, acknowledged, fresh):
+        for worker in ("w1", "w2"):
+            sink.put(f"{handle}/{worker}.safetensors", Parts([b"bytes"]), 5)
+    then = time.time() - 100
+    os.utime(tmp_path / long_ago / "w1.safetensors", (then, then))
     monkeypatch.setattr(server, "_sink", sink)
     monkeypatch.setattr(server, "_expiry", 50.0)
-    monkeypatch.setattr(server, "_acked", {"owner_a/acknowledged": time.time() - 1, "owner_b/fresh": time.time() + 60})
+    monkeypatch.setattr(server, "_acked", {acknowledged: time.time() - 1, fresh: time.time() + 60})
     asyncio.run(server._sweep(time.time()))
-    assert [key for key, _ in sink.listing()] == ["owner_b/fresh"]
+    assert sorted(key for key, _ in sink.listing()) == [f"{long_ago}/w2.safetensors", f"{fresh}/w1.safetensors", f"{fresh}/w2.safetensors"]
+    assert server._acked == {fresh: pytest.approx(time.time() + 60, abs=5)}
 
 
-def test_a_restarted_server_packs_the_batch_a_previous_one_left_open(tmp_path, monkeypatch):
-    import json
+def test_a_directory_sink_is_refused_when_the_workers_run_on_several_hosts(tmp_path, monkeypatch):
+    import asyncio
     import types
-
-    from safetensors.torch import load_file
 
     from nnsight.modeling.vllm.serve import server
     from nnsight.sink import LocalSink
 
-    staged = torch.randn(4, 6)
-    (tmp_path / "123.0.bin").write_bytes(b"\0" * 64 + staged.numpy().tobytes())
-    record = {"file": str(tmp_path / "123.0.bin"), "offset": 64, "shape": [4, 6], "dtype": "torch.float32", "layer": 3}
-    key = f"{'a' * 32}/{'b' * 32}.safetensors"
-    pending = tmp_path / "pending" / (key + ".jsonl")
-    pending.parent.mkdir(parents=True)
-    pending.write_text(json.dumps(["t0", record]) + "\n")
-    sink = LocalSink(str(tmp_path / "objects"))
-    monkeypatch.setattr(server, "_sink", sink)
-    monkeypatch.setattr(server, "_model", types.SimpleNamespace(_export_dir=str(tmp_path)))
-    server._recover()
-    assert torch.equal(load_file(str(tmp_path / "objects" / key))["t0"], staged)
-    assert not pending.exists()
+    async def collective_rpc(method):
+        assert method == "nnsight_export_start"
+        return ["node-a", "node-a", "node-b", "node-b"]
+
+    monkeypatch.setattr(server, "_sink", LocalSink(str(tmp_path)))
+    monkeypatch.setattr(server, "_model", types.SimpleNamespace(vllm_entrypoint=types.SimpleNamespace(collective_rpc=collective_rpc)))
+    with pytest.raises(RuntimeError, match="node-a.*node-b.*--export-bucket"):
+        asyncio.run(server._start_background())

@@ -384,7 +384,11 @@ class Registration:
 
     def _check_params(self) -> dict:
         """The sampling settings of `check`'s requests; the ids they carry are the edits they run (see `bind_edits`)."""
-        return dict(max_tokens=2, temperature=0.0, ignore_eos=True, extra_args={"nnsight_registrations": [self.id]})
+        # No one reads what the check exports: the worker frees it when the prompt ends.
+        return dict(
+            max_tokens=2, temperature=0.0, ignore_eos=True,
+            extra_args={"nnsight_registrations": [self.id], "nnsight_export": None},
+        )
 
     def uninstall(self) -> None:
         """Take the block off the engine. The other half of the seam."""

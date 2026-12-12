@@ -22,9 +22,11 @@ once the server has not heard from that key for ``--owner-ttl`` seconds. A
 client sending ``--admin-key`` as its API key is the operator: what it
 installs is published to every client and stays until it removes it.
 
-With ``--export-dir``, exports are written there and then packed into objects
-under ``DIR/objects``, or with ``--export-bucket`` into an S3-compatible bucket
-(credentials from boto3's usual sources). A client reads them by handle and
+With ``--export-dir``, exports are written there and, when their request ends,
+packed by the worker that wrote them into objects under ``DIR/objects``, or with
+``--export-bucket`` into an S3-compatible bucket (credentials from boto3's usual
+sources, on every host the workers run on; a directory sink needs every worker
+on the server's host). A client reads them by handle and
 acknowledges them; an object is deleted ``--export-grace`` seconds after its
 acknowledgement, and ``--export-expiry`` seconds after it was written in any case.
 
@@ -48,6 +50,7 @@ Three shapes that forwarding cannot express, each quiet at the point of use:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 
@@ -108,17 +111,24 @@ def main() -> None:
         module, _, function = args.identify.partition(":")
         identify = getattr(importlib.import_module(module), function)
 
-    model = VLLM(args.model, mode="async", dispatch=True, taps=args.taps, **vllm_kwargs)
-    set_model(model)
+    # Built before the engine: its workers open the same sink from the spec they
+    # inherit, and each uploads the exports it wrote.
     sink = None
     if args.export_bucket:
         from ....sink import S3Sink
 
         sink = S3Sink(args.export_bucket, endpoint_url=args.export_endpoint)
-    elif model._export_dir is not None:
+    elif vllm_kwargs.get("export_dir"):
         from ....sink import LocalSink
 
-        sink = LocalSink(os.path.join(model._export_dir, "objects"))
+        sink = LocalSink(os.path.join(os.path.abspath(vllm_kwargs["export_dir"]), "objects"))
+    if sink is not None:
+        from ..store import EXPORT_SINK
+
+        os.environ[EXPORT_SINK] = json.dumps(sink.spec)
+
+    model = VLLM(args.model, mode="async", dispatch=True, taps=args.taps, **vllm_kwargs)
+    set_model(model)
     configure(
         admin_key=args.admin_key,
         owner_ttl=args.owner_ttl,

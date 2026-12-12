@@ -210,6 +210,11 @@ class Mediator:
     """
 
     intercepts_calls: bool = False
+    #: The requests a vLLM engine runs this worker for, and, while it exports a
+    #: tensor holding rows of several of them, each one's ``(starts, lengths)``
+    #: (see ``modeling/vllm/store.py``).
+    export_requests: tuple = ()
+    export_rows: Optional[tuple] = None
 
     def __init__(
         self,

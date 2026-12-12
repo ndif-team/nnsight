@@ -4,7 +4,21 @@ Status: implemented on nnsight-serve (2026-12-12); NDIF has not adopted the sink
 behavior is in [vllm-serving.md](../models/vllm-serving.md#exports); the code is `nnsight/sink.py`
 and `modeling/vllm/serve/server.py`. Where the implementation settles a point this design left open:
 
-- An acknowledgement covers a whole object (one batch), and is kept in memory.
+- The worker that wrote an export uploads it, at the end of its request; the server never reads
+  the workers' files. The server sends each invoke with a target, `<owner prefix>/<uuid>`
+  (`extra_args["nnsight_export"]`), and every write notes which requests' rows it holds: a
+  coalesced write names each caller, and a batched or vectorized edit's write gives each request's
+  row span. When a request is retired, each worker packs its rows of the request into
+  `<target>/<sequence>/<worker>.safetensors` and frees a write's region once every request in it
+  is settled. A request that ends with an error the client raises, and a check prompt (sent with
+  `nnsight_export=None`), are freed without an upload; one that ends cleanly is uploaded whole,
+  saved records or not, and what no handle names goes at expiry.
+- A request's tensors are spread over the workers that wrote them (tensor-parallel ranks take
+  turns, pipeline stages each write their own), so a handle names the request, `<target>/<sequence>`,
+  and the tensor by its engine key; the client looks the tensor up in each object under it. Each
+  worker uploads alone, so the workers need not share a disk; a directory sink is refused when
+  they run on several hosts.
+- An acknowledgement covers a handle's objects, and is kept in memory.
 - Each tensor's CRC32 sits in the safetensors header's `__metadata__`, so the bucket holds every
   object's index and nothing else does.
 - A user `key=` tag on `export` is refused. Records are found by key, and the pipeline stages
@@ -77,6 +91,10 @@ path never splits by owner and many small records become one object. After an up
 its local ranges are freed; local disk holds only data waiting for upload. Each staging file carries
 its own manifest so the uploader resumes after a restart. When uploads fall behind and staging passes
 a size limit, export writes pause.
+
+As built, the uploader runs in each worker and packs one object per request and worker (see the
+status note at the top). Staging has no size limit: a sink that is down leaves the rows in the
+files, listed for the next start.
 
 ## Object formats
 

@@ -695,13 +695,17 @@ def one_rank(tmp_path, monkeypatch):
 
 def _coalesced(tensors, **tags):
     """What each of several workers exporting at one point of a step is resumed with."""
+    import types
+
     from nnsight.intervention.coalesce import Coalescer
     from nnsight.intervention.interleaver import Call
     from nnsight.modeling.vllm.store import EXPORTS
 
     coalescer = Coalescer()
     coalescer.register(EXPORTS, "span")
-    outcomes = coalescer.run([(object(), Call(EXPORTS, (tensor,), tags)) for tensor in tensors])
+    # Workers of no nnsight-serve request (a local trace's).
+    workers = [types.SimpleNamespace(export_requests=(), export_rows=None) for _ in tensors]
+    outcomes = coalescer.run([(worker, Call(EXPORTS, (tensor,), tags)) for worker, tensor in zip(workers, tensors)])
     assert all(outcome.error is None for _, outcome in outcomes)
     return [outcome.value for _, outcome in outcomes]
 
@@ -867,3 +871,85 @@ def test_an_export_tagged_with_a_key_is_refused():
     # Records are found by key; one two blocks share would mix their bytes.
     with pytest.raises(ValueError, match="key"):
         export(torch.zeros(3), key="acts")
+
+
+class _Request:
+    """A request of an nnsight-serve engine, as the store sees one."""
+
+    tracked = True
+
+
+@pytest.fixture
+def sink_dir(tmp_path, monkeypatch):
+    import json
+
+    from nnsight.modeling.vllm import store
+    from nnsight.sink import LocalSink
+
+    objects = tmp_path / "objects"
+    monkeypatch.setenv(store.EXPORT_SINK, json.dumps(LocalSink(str(objects)).spec))
+    monkeypatch.setattr(store, "_sink", None)
+    return objects
+
+
+def _settled(store, *pairs):
+    for request, key in pairs:
+        store.settle(request, key)
+    store.uploads.join()
+
+
+def test_a_settled_request_uploads_only_its_rows_and_the_region_goes_with_the_last_request(tmp_path, sink_dir):
+    from safetensors.torch import load_file
+
+    store = Store(str(tmp_path / "staging"), capacity=64 * 4096)
+    kept, dropped = _Request(), _Request()
+    rows = torch.randn(1024, 16)  # 64 KiB: whole blocks to free
+    store.put_batch(rows, [[1024, 16]], keys=[["run", 0]], parts=[[(kept, 0, 700), (dropped, 700, 324)]])
+    allocated = lambda: os.stat(store.paths[0]).st_blocks
+    _settled(store, (kept, "owner/req/0/w.safetensors"))
+    stored = load_file(str(sink_dir / "owner/req/0/w.safetensors"))
+    assert list(stored) == ["run.0"] and torch.equal(stored["run.0"], rows[:700])
+    # The other request's rows are still in the region.
+    assert allocated() > 0
+    _settled(store, (dropped, None))
+    assert allocated() == 0
+    assert sorted(os.listdir(sink_dir / "owner/req/0")) == ["w.safetensors"]
+
+
+def test_a_region_holding_rows_of_no_request_is_kept(tmp_path, sink_dir):
+    store = Store(str(tmp_path / "staging"), capacity=64 * 4096)
+    request = _Request()
+    store.put_batch(torch.randn(2048, 8), [[1024, 8], [1024, 8]], keys=[["a"], ["b"]], parts=[[(request, 0, None)], []])
+    _settled(store, (request, None))
+    assert os.stat(store.paths[0]).st_blocks > 0
+
+
+def test_a_restarted_worker_uploads_what_a_finished_one_listed_and_deletes_its_files(tmp_path, sink_dir, monkeypatch):
+    import json
+    import subprocess
+    import sys
+
+    from safetensors.torch import load_file
+
+    from nnsight.modeling.vllm import store
+
+    staging = tmp_path / "staging"
+    (staging / "commits").mkdir(parents=True)
+    gone = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True)
+    pid = int(gone.stdout)
+    written = torch.randn(5, 3)
+    shard = staging / f"{store._HOST}.{pid}.0.bin"
+    shard.write_bytes(b"\0" * 4096 + written.numpy().tobytes())
+    (staging / f"{store._HOST}.{pid}.0.idx").write_text("")
+    listed = {"key": "owner/req/0/w.safetensors", "tensors": [["run.4", str(shard), 4096, written.nbytes, [5, 3], "torch.float32"]]}
+    (staging / "commits" / f"{store._HOST}.{pid}.1.json").write_text(json.dumps(listed))
+    # A live worker's file on this host, and a file of another host on a shared filesystem.
+    live = staging / f"{store._HOST}.{os.getppid()}.0.bin"
+    other = staging / f"elsewhere.{pid}.0.bin"
+    live.write_bytes(b"x")
+    other.write_bytes(b"x")
+    monkeypatch.setenv(store.EXPORT_DIR, str(staging))
+    assert store.recover() == store._HOST
+    assert torch.equal(load_file(str(sink_dir / "owner/req/0/w.safetensors"))["run.4"], written)
+    assert sorted(os.listdir(staging)) == sorted(["commits", live.name, other.name, f".{store._HOST}.lock"])
+    assert not os.listdir(staging / "commits")

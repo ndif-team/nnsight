@@ -44,6 +44,15 @@ copied region of its file it can, which follow each other in the file wherever
 they sit in the ring (one ``os.pwritev``). A caller that finds no room in the
 ring, and `flush`, have the writers write whatever is held, so the watermark
 never holds a caller.
+
+On an nnsight-serve engine (``NNSIGHT_VLLM_EXPORT_SINK`` set) the files are
+only staging. Each request carries where its exports go
+(``extra_args["nnsight_export"]``), every write notes which requests' rows it
+holds, and when a request ends (`settle`) the worker that wrote them packs the
+request's rows into one object of the sink, then frees a write's region of the
+file once every request in it is settled. A request that failed, or one sent
+with ``nnsight_export=None``, has its rows freed without an upload. Every worker
+uploads what it wrote itself, so the workers of an engine need not share a disk.
 """
 
 from __future__ import annotations
@@ -51,10 +60,14 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import errno
+import fcntl
+import hashlib
 import json
 import logging
 import math
 import os
+import queue
+import socket
 import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -85,6 +98,13 @@ EXPORT_RUN = "NNSIGHT_VLLM_EXPORT_RUN"
 #: before the writers write them (`Store`'s ``watermark``). Default 0: each
 #: region is written once it is copied.
 EXPORT_WB_THRESHOLD = "NNSIGHT_VLLM_EXPORT_WB_THRESHOLD"
+#: The sink finished requests' exports go to, as JSON (a sink's ``spec``; see
+#: ``nnsight.sink.open_sink``). Set by nnsight-serve.
+EXPORT_SINK = "NNSIGHT_VLLM_EXPORT_SINK"
+
+#: Names this host in export file names: on a filesystem several nodes share,
+#: two workers with one pid would otherwise append to one file.
+_HOST = socket.gethostname()
 
 # Direct I/O needs the memory address, the length and the file offset of every
 # write to be multiples of the device's block size.
@@ -201,7 +221,8 @@ class Store:
         if isinstance(watermark, bool) or not 0.0 <= watermark < 1.0:  # also refuses NaN
             raise ValueError(f"the write-back watermark ({EXPORT_WB_THRESHOLD}) must be in [0, 1), got {watermark!r}")
         os.makedirs(directory, exist_ok=True)
-        self.paths = [os.path.join(directory, f"{os.getpid()}.{shard}.bin") for shard in range(shards)]
+        self.directory = directory
+        self.paths = [os.path.join(directory, f"{_HOST}.{os.getpid()}.{shard}.bin") for shard in range(shards)]
         self.files: list[int] = []
         # One line per tensor, appended once its bytes are written: what the
         # file holds is what the index lists, whatever happened to the process.
@@ -242,7 +263,8 @@ class Store:
         self.head = 0
         # Regions the ring still holds, in the order it reserved them, and per
         # file the regions not yet written, in file order:
-        # [start, room, file offset, copied, records, written].
+        # [start, room, file offset, copied, records, written, region], where
+        # ``region`` is the requests whose rows the write holds (`settle`).
         self.pending: deque[list] = deque()
         self.queues: list[deque[list]] = [deque() for _ in self.paths]
         # Tensors copied on the device and waiting for the drain: (entry, tensor, event).
@@ -258,6 +280,13 @@ class Store:
         self.reserve_waiters, self.flush_waiters = 0, 0
         self.changed = threading.Condition()
         self.error: Optional[BaseException] = None
+        # On nnsight-serve: each request still running -> the pieces of its rows
+        # this process wrote, ``(record, first row, rows, entry)`` (``None`` rows:
+        # the whole tensor); and the settled requests waiting for the uploader.
+        self.held: dict[Any, list] = {}
+        self.uploads: queue.Queue = queue.Queue()
+        self.uploader: Optional[threading.Thread] = None
+        self.journals = 0
         threading.Thread(target=self._guard, args=(self._drain,), daemon=True, name="nnsight-export_drain").start()
         for shard in range(shards):
             threading.Thread(
@@ -301,7 +330,12 @@ class Store:
         return room
 
     def put_batch(
-        self, packed: torch.Tensor, shapes: list[list[int]], keys: list[list] | None = None, **tags: Any
+        self,
+        packed: torch.Tensor,
+        shapes: list[list[int]],
+        keys: list[list] | None = None,
+        parts: list[list[tuple]] | None = None,
+        **tags: Any,
     ) -> list[dict]:
         """Take several tensors laid end to end in ``packed``; return one record each.
 
@@ -311,6 +345,8 @@ class Store:
         one write; each record points at its own tensor's bytes inside the
         region, so `read` takes it like any other. ``tags`` go into every record,
         and ``keys[i]``, when given, is record ``i``'s ``key`` (see `find`).
+        ``parts[i]``, when given, lists the requests whose rows tensor ``i``
+        holds, as ``(request, first row, rows)`` (see `settle`).
         """
         room = self._room(packed, shapes)
         item = packed.element_size()
@@ -357,7 +393,15 @@ class Store:
                     record = {"file": self.paths[shard], "offset": offset, "shape": list(shape)}
                     records.append({**record, "dtype": str(packed.dtype), **tags, **named})
                     offset += math.prod(shape) * item
-                entry = [start, room, self.offsets[shard], False, records, False]
+                region = None
+                if parts is not None:
+                    # Freed once every request in it is settled; a tensor that is
+                    # no request's (a local trace's) keeps the region for good.
+                    region = {"shard": shard, "left": {request for each in parts for request, *_ in each}, "keep": not all(parts)}
+                entry = [start, room, self.offsets[shard], False, records, False, region]
+                for record, each in zip(records, parts or ()):
+                    for request, first, rows in each:
+                        self.held.setdefault(request, []).append((dict(record), first, rows, entry))
                 self.pending.append(entry)
                 self.queues[shard].append(entry)
                 if staged:
@@ -471,6 +515,65 @@ class Store:
                     self.pending.popleft()
                 self.changed.notify_all()
 
+    def settle(self, request: Any, key: Optional[str]) -> None:
+        """``request`` is over: upload the rows of it this process wrote to the sink as object ``key``, then free them.
+
+        ``key`` ``None`` frees them without an upload. The upload runs on a
+        thread of its own once the rows are in their files; a write's region
+        of the file is freed when every request whose rows it holds is settled.
+        """
+        with self.changed:
+            held = self.held.pop(request, None)
+        if not held:
+            return
+        if self.uploader is None:
+            self.uploader = threading.Thread(target=self._upload_loop, daemon=True, name="nnsight-export_upload")
+            self.uploader.start()
+        self.uploads.put((request, key, held))
+
+    def _upload_loop(self) -> None:
+        while True:
+            request, key, held = self.uploads.get()
+            try:
+                entries = list({id(entry): entry for *_, entry in held}.values())
+                with self.changed:
+                    # Have the writers write what they hold below the watermark.
+                    self.flush_waiters += 1
+                    self.changed.notify_all()
+                    try:
+                        self._wait(lambda: all(entry[5] for entry in entries))
+                    finally:
+                        self.flush_waiters -= 1
+                if key is not None:
+                    # Listed before the upload, once the bytes are in the files:
+                    # a restarted worker uploads what this one did not (`recover`).
+                    self.journals += 1
+                    journal = os.path.join(self.directory, "commits", f"{_HOST}.{os.getpid()}.{self.journals}.json")
+                    os.makedirs(os.path.dirname(journal), exist_ok=True)
+                    tensors = [_piece(*piece[:3]) for piece in held]
+                    with open(journal, "w") as file:
+                        json.dump({"key": key, "tensors": tensors}, file)
+                    _upload(key, tensors)
+                    os.unlink(journal)
+                self._release(request, entries)
+            except Exception:
+                # The rows stay in the files, and a listed upload is tried again by `recover`.
+                _logger.exception("Failed to settle the exports of request %s (object %s)", request, key)
+            finally:
+                self.uploads.task_done()
+
+    def _release(self, request: Any, entries: list) -> None:
+        """Take ``request`` out of the regions of ``entries``; free each region no request is left in."""
+        freed = []
+        with self.changed:
+            for entry in entries:
+                region = entry[6]
+                region["left"].discard(request)
+                if not region["left"] and not region["keep"]:
+                    freed.append((region["shard"], entry[2], entry[1]))
+        for shard, offset, room in freed:
+            _free(self.files[shard], self.paths[shard], offset, room)
+
     def flush(self) -> None:
         """Return once every tensor handed to `put` is in its file."""
         with self.changed:
@@ -534,7 +637,24 @@ def _ensure_store(ranks: int) -> Store:
     return _store
 
 
-def put(packed: torch.Tensor, shapes: list[list[int]], **tags: Any) -> list[dict | None]:
+def _parts(caller: Any) -> list[tuple]:
+    """``(request, first row, rows)`` of each request on nnsight-serve whose rows a tensor ``caller`` exports holds.
+
+    A worker of one request holds the whole tensor (``rows`` ``None``). A
+    worker for several requests (a batched or vectorized edit's) says which
+    rows are whose while it exports (``export_rows``); without that each of
+    its requests is given the whole tensor.
+    """
+    if caller is None:
+        return []
+    requests = caller.export_requests
+    if caller.export_rows is None:
+        return [(request, 0, None) for request in requests if request.tracked]
+    starts, lengths = caller.export_rows
+    return [(request, start, length) for request, start, length in zip(requests, starts, lengths) if request.tracked]
+
+
+def put(packed: torch.Tensor, shapes: list[list[int]], callers: Optional[list] = None, **tags: Any) -> list[dict | None]:
     """Write the tensors in ``packed`` to a worker's export files (`Store.put_batch`).
 
     Under tensor parallelism every rank runs the block and holds the value,
@@ -546,8 +666,13 @@ def put(packed: torch.Tensor, shapes: list[list[int]], **tags: Any) -> list[dict
     one), which `read` finds in that rank's index; the other ranks return
     ``None`` for each tensor. A value that differs between ranks (a weight
     slice) is written as the rank whose turn it is holds it, and its records
-    and handles say which rank that was (``rank``).
+    and handles say which rank that was (``rank``). Every record has a key,
+    which names its tensor in its request's sink object (`tensor_name`).
+
+    ``callers[i]`` is the worker that exports tensor ``i`` (by default the one
+    running), which says whose rows the tensor holds (`settle`).
     """
+    from ...intervention.interleaver import Mediator
     from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 
     global _puts
@@ -561,15 +686,19 @@ def put(packed: torch.Tensor, shapes: list[list[int]], **tags: Any) -> list[dict
     # Offset by the step so the turns rotate across steps even when a trace
     # makes one write per step.
     writer = (_step + turn) % group.world_size
-    if group.world_size == 1:
-        return store.put_batch(packed, shapes, **tags)
-    tags = {**tags, "rank": writer}
     keys = None
     if "key" not in tags:  # a pipeline stage names its exports itself
         run = os.environ.get(EXPORT_RUN, "")
         keys = [[run, get_pp_group().rank_in_group, _step, turn, index] for index in range(len(shapes))]
+    parts = None
     if group.rank_in_group == writer:
-        written = store.put_batch(packed, shapes, keys=keys, **tags)
+        parts = [_parts(caller) for caller in (callers or [Mediator.running()] * len(shapes))]
+        parts = parts if any(parts) else None
+    if group.world_size == 1:
+        return store.put_batch(packed, shapes, keys=keys, parts=parts, **tags)
+    tags = {**tags, "rank": writer}
+    if group.rank_in_group == writer:
+        written = store.put_batch(packed, shapes, keys=keys, parts=parts, **tags)
         if writer == 0:
             return written
     if group.rank_in_group != 0:
@@ -587,15 +716,19 @@ class Exports:
     tensor and each worker's row count, and resumes each worker with its item
     of the list returned. Every tensor-parallel rank's workers park on the
     call, so the ranks' workers stay in step; `put` writes on the rank whose
-    turn it is.
+    turn it is. The coalescer also passes the workers (``callers``), so the
+    write knows whose rows each tensor is.
     """
+
+    #: Asks the coalescer for ``callers=``.
+    takes_callers = True
 
     def __init__(self) -> None:
         # What the coalescer keys a call by and looks up in its registry.
         self._module = self
 
-    def _run(self, rows: torch.Tensor, sizes: list[int], **tags: Any) -> list[Optional[dict]]:
-        return put(rows, [[size, *rows.shape[1:]] for size in sizes], **tags)
+    def _run(self, rows: torch.Tensor, sizes: list[int], callers: list, **tags: Any) -> list[Optional[dict]]:
+        return put(rows, [[size, *rows.shape[1:]] for size in sizes], callers=callers, **tags)
 
 
 #: The one callee of every coalesced export in this process.
@@ -661,9 +794,108 @@ def export_value(value: Any, export: Callable[..., Optional[dict]] = export, **t
 
 
 def flush() -> None:
-    """Wait for this process's exports to reach the file (the worker's side of ``export_flush``)."""
+    """Wait for this process's exports to reach the file, and its settled requests' to reach the sink (the worker's side of ``export_flush``)."""
     if _store is not None:
         _store.flush()
+        _store.uploads.join()
+
+
+def settle(request: Any, key: Optional[str]) -> None:
+    """``request`` is over: send what this process wrote of it to the sink as object ``key`` (``None``: free it). See `Store.settle`."""
+    if _store is not None:
+        _store.settle(request, key)
+
+
+def object_key(target: str, index: int) -> str:
+    """The sink object of what this process wrote for sequence ``index`` of the request sent with ``target``.
+
+    A request's tensors are spread over the workers that wrote them (the
+    tensor-parallel ranks take turns; each pipeline stage writes its own), so
+    each worker uploads an object of its own under ``target/index/``.
+    """
+    worker = hashlib.sha256(f"{_HOST}:{os.getpid()}".encode()).hexdigest()[:16]
+    return f"{target}/{index}/{worker}.safetensors"
+
+
+def tensor_name(record: dict) -> str:
+    """The name a record's tensor has in its request's sink object; a handle without ``leaf`` names a sequence."""
+    name = ".".join(str(part) for part in record["key"])
+    return f"{name}.{record['leaf']}" if "leaf" in record else name
+
+
+def _piece(record: dict, first: int, rows: Optional[int]) -> list:
+    """``[name, file, offset, length, shape, dtype]`` of a request's rows of a record (``rows`` ``None``: all of it)."""
+    shape, dtype = list(record["shape"]), record["dtype"]
+    item = _itemsize(dtype)
+    if rows is None:
+        return [tensor_name(record), record["file"], record["offset"], math.prod(shape) * item, shape, dtype]
+    row = math.prod(shape[1:]) * item
+    return [tensor_name(record), record["file"], record["offset"] + first * row, rows * row, [rows, *shape[1:]], dtype]
+
+
+_sink: Any = None
+
+
+def _upload(key: str, tensors: list) -> None:
+    """Write ``[name, file, offset, length, shape, dtype]`` tensors to the sink as one safetensors object."""
+    from ...sink import open_sink, tensors_object
+
+    global _sink
+    if _sink is None:
+        _sink = open_sink(json.loads(os.environ[EXPORT_SINK]))
+    stream, size = tensors_object([(name, (path, offset, length), shape, dtype) for name, path, offset, length, shape, dtype in tensors])
+    with stream:
+        _sink.put(key, stream, size)
+
+
+def _dead(name: str) -> bool:
+    """Whether the process a ``{host}.{pid}.{n}.{ext}`` file is named after is a finished one on this host."""
+    host, pid, *_ = name.rsplit(".", 3)
+    if host != _HOST or not pid.isdigit() or int(pid) == os.getpid():
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        pass
+    return False
+
+
+def recover() -> str:
+    """Upload what this host's finished workers settled and never uploaded, then delete their files; return the host's name.
+
+    For nnsight-serve, which calls it on every worker as it starts. A worker
+    lists a settled request's tensors in ``commits/`` before it uploads them,
+    and removes the list once they are in the sink. The files of a previous
+    run hold nothing else anyone has a handle on: a request still running
+    when it stopped never returned one.
+    """
+    directory = os.environ.get(EXPORT_DIR)
+    if directory is None or EXPORT_SINK not in os.environ:
+        return _HOST
+    os.makedirs(directory, exist_ok=True)
+    commits = os.path.join(directory, "commits")
+    # The workers of this host start together; one at a time recovers.
+    with open(os.path.join(directory, f".{_HOST}.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        kept = set()
+        for name in sorted(os.listdir(commits)) if os.path.isdir(commits) else ():
+            if not name.endswith(".json") or not _dead(name):
+                continue
+            path = os.path.join(commits, name)
+            try:
+                with open(path) as file:
+                    listed = json.load(file)
+                _upload(listed["key"], listed["tensors"])
+                os.unlink(path)
+            except Exception:
+                _logger.exception("Failed to upload the exports listed in %s; keeping its files", path)
+                kept.add(name.rsplit(".", 3)[1])
+        for name in os.listdir(directory):
+            if name.endswith((".bin", ".idx")) and _dead(name) and name.rsplit(".", 3)[1] not in kept:
+                os.unlink(os.path.join(directory, name))
+    return _HOST
 
 
 def records(path: str) -> list[dict]:
@@ -735,34 +967,6 @@ def _itemsize(dtype: str) -> int:
     return torch.empty(0, dtype=getattr(torch, dtype.removeprefix("torch."))).element_size()
 
 
-def pieces(where: dict, directory: Optional[str] = None) -> tuple[list[tuple[str, int, int, list[int], str]], bool]:
-    """Where the tensors a record or handle points at sit, as `read` finds them.
-
-    Returns ``(file, offset, length, shape, dtype)`` per tensor, and whether
-    `read` gives a list (a handle naming every tensor of an exported sequence).
-    """
-    if "file" in where:
-        shape = list(where["shape"])
-        return [(where["file"], where["offset"], math.prod(shape) * _itemsize(where["dtype"]), shape, where["dtype"])], False
-    found = find(where["key"], directory)
-    if "leaf" in where:
-        found = [record for record in found if record.get("leaf") == where["leaf"]]
-        if not found:
-            raise KeyError(f"no exported tensor under {where['key']} at leaf {where['leaf']}")
-    if "leaf" in found[0] and "leaf" not in where:
-        return [piece for record in found for piece in pieces(record)[0]], True
-    record = found[0]
-    for name in ("shape", "dtype"):
-        if name in where and where[name] != record[name]:
-            raise ValueError(f"the handle under {where['key']} has {name} {where[name]}; its record has {record[name]}")
-    (path, offset, length, shape, dtype), = pieces(record)[0]
-    if "rows" in where:  # one request's rows of a shared write
-        row = length // shape[0] if shape and shape[0] else 0
-        start, count = where["rows"]
-        return [(path, offset + start * row, count * row, [count, *shape[1:]], dtype)], False
-    return [(path, offset, length, shape, dtype)], False
-
-
 # fallocate(2) modes: free a range inside a file, keeping its size.
 _PUNCH_HOLE = 0x02 | 0x01  # FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE
 _libc = None
@@ -779,39 +983,19 @@ def _punch(file: int, offset: int, length: int) -> None:
         raise OSError(code, os.strerror(code))
 
 
-def free(extents: list[tuple[str, int, int]]) -> int:
-    """Free the disk space of ``(file, offset, length)`` ranges of export files; return the bytes freed.
+def _free(file: int, path: str, offset: int, room: int) -> None:
+    """Free a written region of an export file (block-aligned, as `Store` lays regions out).
 
-    The bytes are punched out of the files (``fallocate`` with
-    ``FALLOC_FL_PUNCH_HOLE``), so every other record keeps its offset and
-    reads as before, and a freed range reads as zeros. Only whole filesystem
-    blocks are freed: a block that also holds another record's bytes stays.
-    Call once the ranges are written (after `flush`). On a filesystem that
-    cannot punch holes the space stays, with a warning.
+    The bytes are punched out (``fallocate`` with ``FALLOC_FL_PUNCH_HOLE``),
+    so every other record keeps its offset, and the region reads as zeros. On
+    a filesystem that cannot punch holes the space stays, with a warning.
     """
-    spans: dict[str, list[tuple[int, int]]] = {}
-    for path, offset, length in extents:
-        spans.setdefault(path, []).append((offset, length))
-    freed = 0
-    for path, ranges in spans.items():
-        file = os.open(path, os.O_WRONLY)
-        try:
-            for offset, length in ranges:
-                first = -(-offset // _BLOCK) * _BLOCK
-                last = (offset + length) // _BLOCK * _BLOCK
-                if last <= first:
-                    continue
-                try:
-                    _punch(file, first, last - first)
-                except OSError as error:
-                    if error.errno not in (errno.EOPNOTSUPP, errno.ENOSYS):
-                        raise
-                    _logger.warning("%s cannot punch holes (%s); freed exports keep their space", path, error)
-                    return freed
-                freed += last - first
-        finally:
-            os.close(file)
-    return freed
+    try:
+        _punch(file, offset, room)
+    except OSError as error:
+        if error.errno not in (errno.EOPNOTSUPP, errno.ENOSYS):
+            raise
+        _logger.warning("%s cannot punch holes (%s); freed exports keep their space", path, error)
 
 
 def read(where: dict, directory: Optional[str] = None) -> Any:

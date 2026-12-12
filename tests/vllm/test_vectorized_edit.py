@@ -756,7 +756,9 @@ ENTRY_POINTS = {
     "intervention/barrier.py": 1,  # tracer.barrier: not on `BlockTracer`
     "modeling/vllm/tracer.py": 1,  # tracer.batch: not on `BlockTracer`
     "modeling/vllm/batched.py": 1,  # tracer.batch.export: behind tracer.batch
-    "modeling/vllm/store.py": 1,  # export: one write for the group (`exported`)
+    # export: one write for the group (`exported`); put: the write's requests
+    # are the group's, each its rows by `export_rows`, which `exported` sets
+    "modeling/vllm/store.py": 2,
     "modeling/vllm/pp_interleaver.py": 1,  # Envoy.export on a pipeline stage: per-token values only
     "modeling/vllm/pp_envoys.py": 1,  # a parameter fetched from another stage: a constant
 }
