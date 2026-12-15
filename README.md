@@ -17,6 +17,34 @@ Interpret and manipulate the internals of deep learning models
 
 ---
 
+## NNceptor: White-Box Serving on vLLM
+
+This branch (`nnceptor`) implements **NNceptor**, a white-box model serving system built on **NNsight** and unmodified **vLLM**. Attach arbitrary per-request intervention programs (live monitors, lenses, steering, bulk activation harvesting, and fused kernel inspection) alongside normal serving traffic across multi-GPU setups, retaining 87-98% of native vLLM throughput with zero restarts.
+
+- **Blog & Interactive Demo:** [NNceptor: Scaling White-Box NNsight on vLLM](https://nnsight.net/blog/2026/12/15/nnceptor-white-box-serving-on-vllm/)
+- **Paper:** [White-Box Model Serving at Scale (arXiv:2612.21589)](https://arxiv.org/abs/2612.21589)
+- **Benchmark:** [NNbench: Benchmarking White-Box Interpretability Systems (arXiv:2612.00974)](https://arxiv.org/abs/2612.00974)
+- **Runnable Notebook:** [`examples/nnceptor_monitor_demo.ipynb`](./examples/nnceptor_monitor_demo.ipynb)
+
+### Install (NNceptor pre-release)
+
+Tested on unmodified **vLLM 0.33.0**:
+
+```bash
+pip install git+https://github.com/ndif-team/nnsight.git@nnceptor
+```
+
+### Core Primitives
+
+All four primitives compose freely on the same running `VLLM` engine (omit `taps` for dynamic eager mode over any site, or pass `taps=[...]` to keep piecewise CUDA graphs compiled outside declared sites):
+
+- **`model.attach(name, module, rows=...)`**: Share probes or SAEs across concurrent requests in one batched GPU kernel.
+- **`model.edit(name=...)`**: Register and vectorize shared per-step policies across active requests, selectable per request (`edits=[...]`) and hot-swappable without restarts.
+- **`layer.export(...)`**: Stream large activation datasets asynchronously from workers to parallel disk shards (`export_dir=...`) instead of worker IPC.
+- **`module.kernel`**: Inspect fused serving-kernel internals (FlashAttention-3, DeepSeek MLA, Gated DeltaNet, Mamba-2, and Fused MoE) on demand without eager fallbacks. Contributions for additional kernels and flags are very welcome!
+
+---
+
 ## About
 
 **nnsight** lets you get inside a model's forward pass. Open a `with model.trace(...)`
