@@ -19,7 +19,7 @@ Interpret and manipulate the internals of deep learning models
 
 ## NNceptor: White-Box Serving on vLLM
 
-This branch (`nnceptor`) implements **NNceptor**, a white-box model serving system built on **NNsight** and unmodified **vLLM**. Attach arbitrary per-request intervention programs (live monitors, lenses, steering, bulk activation harvesting, and fused kernel inspection) alongside normal serving traffic across multi-GPU setups, retaining 87-98% of native vLLM throughput with zero restarts.
+This branch (`nnceptor`) implements **NNceptor**, a white-box model serving system built on **NNsight** and unmodified **vLLM**. Attach arbitrary per-request intervention programs (live monitors, lenses, steering, bulk activation harvesting, and fused kernel inspection) alongside normal serving traffic across multi-GPU setups, retaining 87-98% of native vLLM throughput at declared hook sites, with no engine restarts to change programs.
 
 - **Blog & Interactive Demo:** [NNceptor: Scaling White-Box NNsight on vLLM](https://nnsight.net/blog/2026/12/15/nnceptor-white-box-serving-on-vllm/)
 - **Paper:** [White-Box Model Serving at Scale (arXiv:2612.21589)](https://arxiv.org/abs/2612.21589)
@@ -31,7 +31,7 @@ This branch (`nnceptor`) implements **NNceptor**, a white-box model serving syst
 Tested on unmodified **vLLM 0.33.0**:
 
 ```bash
-pip install git+https://github.com/ndif-team/nnsight.git@nnceptor
+pip install "nnsight[vllm] @ git+https://github.com/ndif-team/nnsight.git@nnceptor"
 ```
 
 ### Core Primitives
