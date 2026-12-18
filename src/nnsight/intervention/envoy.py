@@ -901,7 +901,9 @@ class Envoy:
     def _holds_tensor(self, name: str, value: Any) -> bool:
         """Whether assigning ``value`` to ``name`` writes a parameter or buffer of the module."""
         module = self.__dict__.get("_module")
-        if module is None or name.startswith("_"):
+        # A name the envoy itself defines (`output`, `input`, `device`, ...) is its
+        # own setter, even when the module also holds a tensor of that name.
+        if module is None or name.startswith("_") or hasattr(type(self), name):
             return False
         return (
             isinstance(value, torch.nn.Parameter)

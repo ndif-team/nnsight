@@ -229,6 +229,33 @@ class TestSetattr:
         assert scaled(torch.ones(4)).sum() == 0
         assert "scale" in scaled._buffers
 
+    def test_a_new_parameter_is_registered_on_the_module(self, envoy, module):
+        extra = nn.Parameter(torch.zeros(3))
+        envoy.extra = extra
+        assert module.extra is extra
+        assert extra in list(module.parameters())
+
+    def test_a_plain_tensor_for_a_parameter_name_is_torchs_error(self, envoy):
+        with pytest.raises(TypeError, match="cannot assign"):
+            envoy.head.weight = torch.zeros(8, 8)
+
+    def test_a_tensor_named_like_an_envoy_setter_leaves_the_setter_in_charge(self):
+        class Holder(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("output", torch.ones(2))
+
+            def forward(self, x):
+                return x * 2
+
+        holder = Holder()
+        envoy = Envoy(holder)
+        with envoy.trace(torch.ones(2)):
+            envoy.output = torch.zeros(2)
+            out = envoy.output.save()
+        assert out.sum() == 0
+        assert holder.output.sum() == 2
+
     def test_replace_dedupes_children(self, envoy, module):
         before = len(list(envoy))
         new_head = nn.Linear(8, 8)
