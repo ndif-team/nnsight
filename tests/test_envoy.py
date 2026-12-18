@@ -199,6 +199,36 @@ class TestSetattr:
         envoy.label = "tag"
         assert envoy.label == "tag"
 
+    def test_a_parameter_assigned_through_an_envoy_reaches_the_module(self, envoy, module):
+        weight = nn.Parameter(torch.zeros(8, 8))
+        envoy.head.weight = weight
+        assert module.head.weight is weight
+        assert not any(name == "weight" for name in envoy.head.__dict__)
+
+    def test_an_assigned_parameter_changes_what_a_trace_computes(self):
+        net = nn.Sequential(nn.Linear(4, 4))
+        envoy = Envoy(net)
+        envoy[0].weight = nn.Parameter(torch.zeros(4, 4))
+        envoy[0].bias = nn.Parameter(torch.zeros(4))
+        with envoy.trace(torch.ones(2, 4)):
+            out = envoy.output.save()
+        assert out.abs().sum() == 0
+
+    def test_a_buffer_assigned_through_an_envoy_reaches_the_module(self):
+        class Scaled(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("scale", torch.ones(4))
+
+            def forward(self, x):
+                return x * self.scale
+
+        scaled = Scaled()
+        envoy = Envoy(scaled)
+        envoy.scale = torch.zeros(4)
+        assert scaled(torch.ones(4)).sum() == 0
+        assert "scale" in scaled._buffers
+
     def test_replace_dedupes_children(self, envoy, module):
         before = len(list(envoy))
         new_head = nn.Linear(8, 8)

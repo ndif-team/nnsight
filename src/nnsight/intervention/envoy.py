@@ -889,8 +889,25 @@ class Envoy:
     def __setattr__(self, name: str, value: Any) -> None:
         if isinstance(value, torch.nn.Module) and not name.startswith("_"):
             self._add_envoy(name, value)
+        elif self._holds_tensor(name, value):
+            # torch files a parameter or buffer in the module's own tables, which
+            # the forward reads. Kept as a plain attribute here it would shadow
+            # the module's, and every later read would see a value the model
+            # never runs with.
+            setattr(self._module, name, value)
         else:
             object.__setattr__(self, name, value)
+
+    def _holds_tensor(self, name: str, value: Any) -> bool:
+        """Whether assigning ``value`` to ``name`` writes a parameter or buffer of the module."""
+        module = self.__dict__.get("_module")
+        if module is None or name.startswith("_"):
+            return False
+        return (
+            isinstance(value, torch.nn.Parameter)
+            or name in module._parameters
+            or name in module._buffers
+        )
 
     def __iter__(self) -> Iterator[Envoy]:
         """Iterate over this envoy's direct children.
