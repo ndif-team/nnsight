@@ -478,6 +478,7 @@ async def generate(request: Request) -> Response:
     visible = [edit for edit in model._installed_edits if edit.owner is None or edit.owner == owner]
     names = {edit.name for edit in visible if edit.name is not None}
     aliases = _aliases(owner)
+    published = [held for held, (by, _) in _held.items() if by is None]
 
     try:
         prompts, params, lora_requests = pickle.loads(await request.body())
@@ -504,6 +505,8 @@ async def generate(request: Request) -> Response:
         # worker, which would run every unnamed edit on the engine.
         prompt, param = bind_edits(prompt, param, visible)
         param.extra_args["nnsight_aliases"] = aliases
+        # With the aliases, the only module names an nnengine program request may bind (`NNEngineRunnerBridge._modules`).
+        param.extra_args["nnsight_published"] = published
         if _sink is not None:
             param.extra_args["nnsight_export"] = target
         else:

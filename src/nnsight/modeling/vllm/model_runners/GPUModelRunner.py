@@ -50,6 +50,8 @@ from ..store import EXPORTS, begin_step, object_key, settle
 from ..fragments import VLLMFragments
 from ..interleaver import VLLMInterleaver
 from ..kernel import register_kernels
+from ....nnengine import LRUCheckpointStore
+from ..nnengine import PROGRAM_KEY, REGISTRATIONS_KEY, NNEngineRunnerBridge, build_model_schema
 from ..wire import has_device_tensor, pack, raw
 from ..vllm import VLLM
 
@@ -380,18 +382,21 @@ class Requests:
                 for ordinal, mediator in enumerate(request.workers()):
                     self.enrol(mediator, data.req_id, ordinal)
 
-    def refuse_chunked(self, batch: "InputBatch") -> None:
+    def refuse_chunked(
+        self, batch: "InputBatch", *, chunkable: Callable[[Request], bool] = lambda request: request.mediator is None
+    ) -> None:
         """Give a request whose prompt this step only partly prefills its error, not a worker.
 
         Chunked prefill (off by default on an nnsight engine) splits a prompt
         across steps: a block would see a slice of its prompt now and the rest
         later, and the sample of every chunk but the last is one vLLM discards.
         ``batch`` knows, per row, the prompt's length and how much of it is
-        computed before this step.
+        computed before this step. ``chunkable`` exempts a request: by default
+        one with no traced block.
         """
         for row, request_id in enumerate(batch.req_ids):
             request = self.requests.get(request_id)
-            if request is None or request.mediator is None:
+            if request is None or chunkable(request):
                 continue
             scheduled = int(batch.num_scheduled_tokens[row])
             prompt = int(batch.prefill_len_np[row])
@@ -773,6 +778,7 @@ class NNsightSampler(Sampler):
 
     def __call__(self, logits: Any, input_batch: "InputBatch") -> Any:
         model = self.nnsight_model
+        logits = self.nnengine.on_logits(logits, input_batch)
         return super().__call__(type(model).logits.provide(model, logits), input_batch)
 
 
@@ -859,12 +865,26 @@ class NNsightGPUModelRunner(GPUModelRunner):
             self.nnsight_model._remoteable_persistent_objects()
         )
 
+        # nnengine programs (see `..nnengine`): admitted, stepped and collected
+        # beside the traced blocks, at the same points of each step.
+        # Prefix-cache checkpoints live in host memory and matter only when vLLM may serve a cached prefix.
+        cache_config = self.vllm_config.cache_config
+        self._nnengine = NNEngineRunnerBridge(
+            schema=build_model_schema(self.nnsight_model, config=self.model_config.hf_config),
+            pipeline=self.nnsight_pp,
+            graphs=bool(taps),
+            tensor_parallel=get_tp_group().world_size > 1,
+            checkpoints=LRUCheckpointStore(device=self.device) if cache_config.enable_prefix_caching else False,
+            block_size=cache_config.block_size,
+        )
+
         # vLLM's own sampler, made to serve `VLLM.logits`. A model with a sampler
         # of another kind (watermarking, diffusion), or with none (pooling), keeps
         # what it has and serves no logits.
         if type(self.sampler) is Sampler:
             self.sampler.__class__ = NNsightSampler
             self.sampler.nnsight_model = self.nnsight_model
+            self.sampler.nnengine = self._nnengine
 
     def _pipeline_interleaver(self, taps: Any) -> tuple:
         """This stage's interleaver and the whole architecture on the meta device.
@@ -1083,10 +1103,27 @@ class NNsightGPUModelRunner(GPUModelRunner):
         requests.add(
             scheduler_output.scheduled_new_reqs, self.nnsight_persistent_objects
         )
-        requests.refuse_chunked(batch)
+        nnengine = self._nnengine
+        for data in scheduler_output.scheduled_new_reqs:
+            if data.sampling_params is not None and {PROGRAM_KEY, REGISTRATIONS_KEY} & set(data.sampling_params.extra_args or {}):
+                # No token ids for a prompt given as embeddings: a TokenTensor binding is then refused.
+                prompt_len = len(data.prompt_token_ids or ())
+                nnengine.admit(
+                    requests.requests[data.req_id],
+                    data.sampling_params.extra_args,
+                    prompt_len=prompt_len,
+                    prompt_logprobs=data.sampling_params.prompt_logprobs,
+                    prompt_token_ids=data.prompt_token_ids,
+                )
+        # A request with a traced block is never split; a program request may be unless its prefill is HOLISTIC.
+        requests.refuse_chunked(
+            batch,
+            chunkable=lambda request: request.mediator is None and (nnengine.allow_chunked(request) if request.id in nnengine.live else True),
+        )
         # The batch's order, not the scheduler's: the forward's tensors follow the batch.
         spans = list(zip(batch.req_ids, batch.num_scheduled_tokens.tolist()))
         requests.scope(self.nnsight_model, spans)
+        nnengine.begin_step(batch, self.get_model())
         return batch
 
     def execute_model(self, scheduler_output: "SchedulerOutput", *args: Any, **kwargs: Any) -> Any:
@@ -1143,7 +1180,10 @@ class NNsightGPUModelRunner(GPUModelRunner):
         interleaver.mediators = []
 
         with interleaver:
-            output = super().execute_model(scheduler_output, *args, **kwargs)
+            try:
+                output = super().execute_model(scheduler_output, *args, **kwargs)
+            finally:
+                self._nnengine.end_step()
             if pipeline:
                 self._pipeline_announce_failures()
                 # A group worker counts its step like a request does.
@@ -1244,7 +1284,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
             self._pipeline_waiting = False
             self._pipeline_waiters = []
 
-    def sample(self, *args: Any, **kwargs: Any) -> Any:
+    def sample(self, hidden_states: Any, input_batch: "InputBatch", *args: Any, **kwargs: Any) -> Any:
         model = self.nnsight_model
         # What this call produces — the logits, then the sampled ids — carries
         # one row per request, not per token.
@@ -1257,13 +1297,14 @@ class NNsightGPUModelRunner(GPUModelRunner):
         # it computes them and hands them to the sampler, which serves them
         # (see `NNsightSampler`).
         with model.interleaver:
-            output = super().sample(*args, **kwargs)
+            output = super().sample(hidden_states, input_batch, *args, **kwargs)
             sampler_output = output[0]
             sampler_output.sampled_token_ids = type(model).samples.provide(
                 model, sampler_output.sampled_token_ids
             )
 
         self._finish_erred(sampler_output)
+        self._nnengine.on_samples(sampler_output.sampled_token_ids, input_batch)
         return output
 
     def _finish_erred(self, sampler_output: Any) -> None:
@@ -1401,6 +1442,9 @@ class NNsightGPUModelRunner(GPUModelRunner):
             request.failed = entry["error"] is not None and not entry["error"]["is_control_flow"]
             if done and not request.copies:
                 requests.retire(request.id)
+        # nnengine programs' values; their errors came through `request.deferred()` above.
+        for engine_id, values in self._nnengine.collect(wanted, finished).items():
+            entry_for(engine_id)["nnengine"] = values
         # A worker that sat out the step before its request ended is still in `out`,
         # holding its scope, until a next step that an idle engine never takes.
         requests.out = {mediator for mediator in requests.out if mediator.alive}
@@ -1496,6 +1540,8 @@ class NNsightGPUModelRunner(GPUModelRunner):
             attached = self.nnsight_model._add_envoy(name, module.to(self.device))
         finally:
             interleaver.shared = True
+        # An nnengine program's ModuleHandle binding names it; admission checks its rows.
+        self._nnengine.attached[name] = (attached._module, rows)
         # A block refers to a module or an envoy by its path; requests from now
         # on can name the new ones.
         for envoy in attached.modules():
@@ -1519,6 +1565,10 @@ class NNsightGPUModelRunner(GPUModelRunner):
         if envoy is None:
             return
         parts = list(envoy.modules())
+        del self._nnengine.attached[name]
+        # A checkpoint taken with this module must not resume a request bound to a module attached later under the name.
+        # ponytail: drops every program's checkpoints; key them by attached module if detach becomes frequent.
+        self._nnengine.clear_checkpoints()
         interleaver.shared = False
         try:
             self.nnsight_model._remove_envoy(name)
@@ -1543,6 +1593,22 @@ class NNsightGPUModelRunner(GPUModelRunner):
         """
         interleaver = self.nnsight_model.interleaver
         return len(interleaver.inbox) + len(interleaver.errors)
+
+    def nnengine_has_checkpoint(self, salt: str, token_ids: list[int]) -> bool:
+        """Whether this runner holds an nnengine ContinuationState for a cached prefix of ``token_ids`` under ``salt``."""
+        return self._nnengine.has_checkpoint(salt, token_ids)
+
+    def nnengine_clear_checkpoints(self) -> None:
+        """Forget this runner's nnengine prefix-cache checkpoints."""
+        self._nnengine.clear_checkpoints()
+
+    def nnengine_register(self, registration_id: str, payload: bytes) -> None:
+        """Install a registered nnengine program (`VLLM.register_program`)."""
+        self._nnengine.register(registration_id, payload)
+
+    def nnengine_unregister(self, registration_id: str) -> None:
+        """Remove a registered nnengine program."""
+        self._nnengine.unregister(registration_id)
 
     def nnsight_request_count(self) -> int:
         """How many requests' workers this runner still tracks.

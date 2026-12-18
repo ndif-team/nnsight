@@ -60,6 +60,22 @@ class NNsightGPUWorker(Worker):
 
         return recover()
 
+    def nnengine_has_checkpoint(self, salt: str, token_ids: list[int]) -> bool:
+        """Whether this worker holds an nnengine checkpoint for a cached prefix of ``token_ids``, via ``collective_rpc``."""
+        return self.model_runner.nnengine_has_checkpoint(salt, token_ids)
+
+    def nnengine_clear_checkpoints(self) -> None:
+        """Forget this worker's nnengine prefix-cache checkpoints, via ``collective_rpc``."""
+        self.model_runner.nnengine_clear_checkpoints()
+
+    def nnengine_register(self, registration_id: str, payload: bytes) -> None:
+        """Install a registered nnengine program on this worker, via ``collective_rpc``."""
+        self.model_runner.nnengine_register(registration_id, payload)
+
+    def nnengine_unregister(self, registration_id: str) -> None:
+        """Remove a registered nnengine program from this worker, via ``collective_rpc``."""
+        self.model_runner.nnengine_unregister(registration_id)
+
     def nnsight_request_count(self) -> int:
         """How many requests this worker's runner still tracks, via ``collective_rpc``."""
         return self.model_runner.nnsight_request_count()

@@ -60,6 +60,25 @@ def tokenwise() -> Callable[[Call], bool]:
     decoder layer) is never shared. Built on demand so the module stays
     importable without vLLM.
     """
+    always, norms = tokenwise_classes()
+
+    from .pp_envoys import RemoteShell
+
+    def eligible(call: Call) -> bool:
+        module = call.envoy._module
+        if isinstance(module, RemoteShell):
+            # A module another pipeline stage holds runs here as its meta copy
+            # on the owner's state, so it is judged by that copy's class.
+            module = module._pp_meta
+        if isinstance(module, norms):
+            return len(call.args) + len(call.kwargs) == 1
+        return isinstance(module, always)
+
+    return eligible
+
+
+def tokenwise_classes() -> tuple[tuple[type, ...], tuple[type, ...]]:
+    """``(always, norms)``: the classes whose call is token-wise, and the norms that are only when called with the hidden state alone."""
     from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
     from vllm.model_executor.layers.layernorm import GemmaRMSNorm, LayerNorm as VLLMLayerNorm, RMSNorm
     from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
@@ -78,17 +97,4 @@ def tokenwise() -> Callable[[Call], bool]:
         LogitsProcessor,
         BaseLinearLayerWithLoRA,
     )
-
-    from .pp_envoys import RemoteShell
-
-    def eligible(call: Call) -> bool:
-        module = call.envoy._module
-        if isinstance(module, RemoteShell):
-            # A module another pipeline stage holds runs here as its meta copy
-            # on the owner's state, so it is judged by that copy's class.
-            module = module._pp_meta
-        if isinstance(module, (RMSNorm, GemmaRMSNorm)):
-            return len(call.args) + len(call.kwargs) == 1
-        return isinstance(module, always)
-
-    return eligible
+    return always, (RMSNorm, GemmaRMSNorm)

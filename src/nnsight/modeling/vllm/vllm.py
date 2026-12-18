@@ -26,6 +26,7 @@ import keyword
 import os
 import re
 import secrets
+from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -40,6 +41,8 @@ from .store import EXPORT_DIR, EXPORT_RUN
 if TYPE_CHECKING:
     from torch.nn import Module
 
+# How many traced and verified nnengine programs a model keeps (`VLLM._compiled_program`).
+_COMPILED_CACHE_SIZE = 256
 
 class VLLM(Remotable):
     """A vLLM engine whose internals can be traced.
@@ -109,6 +112,8 @@ class VLLM(Remotable):
         **kwargs: Any,
     ) -> None:
         self.vllm_entrypoint = None
+        # The checkpoint's HF config, read when the meta tree is built; sizes `schema()`'s dims.
+        self.hf_config = None
         # Where the workers write what a block hands to `store.export`; set in
         # the environment when this engine starts (`_load`).
         self._export_dir = os.path.abspath(export_dir) if export_dir is not None else None
@@ -134,6 +139,14 @@ class VLLM(Remotable):
         self.owner: str = secrets.token_hex(16)
         # name -> (the name the engine holds it under, serve URL, api_key), per attach.
         self._attached: dict[str, tuple[str, str | None, str | None]] = {}
+        # name -> a nonce drawn on each attach: a program's KV and checkpoint salts tell a re-attached name apart.
+        self._attach_ids: dict[str, str] = {}
+        # nnengine: the ModelSchema `schema()` built, and programs traced and verified against it,
+        # keyed by (template, sorted compile-time kwargs, strict). An attach or detach drops both.
+        self._nnengine_schema: Any = None
+        self._nnengine_compiled: OrderedDict = OrderedDict()
+        # nnengine programs installed on the workers (`register_program`), which plain `generate` requests run.
+        self._program_registrations: list = []
 
         # A speculative step scores several draft tokens per request, so its logits
         # carry several rows per request where the runner scopes each block to one.
@@ -384,6 +397,7 @@ class VLLM(Remotable):
         # would be handed to the real engine on dispatch.
         _ROPE_DICT.clear()
 
+        self.hf_config = vllm_config.model_config.hf_config
         self.tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
@@ -1052,7 +1066,10 @@ class VLLM(Remotable):
         and maps ``name`` to it for that owner's blocks (`GPUModelRunner.owned`).
         """
         self._attached[name] = (held, serve, api_key)
-        return self._add_envoy(name, module)
+        self._attach_ids[name] = secrets.token_hex(8)
+        envoy = self._add_envoy(name, module)
+        self._forget_programs(name)
+        return envoy
 
     def published(self, serve: str, api_key: str | None = None) -> list[str]:
         """Add the envoys of the modules an nnsight-serve operator published, and return their names.
@@ -1107,7 +1124,18 @@ class VLLM(Remotable):
 
     def _detached(self, name: str) -> None:
         del self._attached[name]
+        del self._attach_ids[name]
         self._remove_envoy(name)
+        self._forget_programs(name)
+
+    def _forget_programs(self, name: str) -> None:
+        # The module tree changed at ``name``: drop the cached nnengine schema and compiled programs, and clear
+        # every registration that binds ``name``, whose workers would otherwise resolve it to whichever module
+        # holds the name when a request arrives.
+        self._nnengine_schema = None
+        self._nnengine_compiled.clear()
+        for registration in [r for r in self._program_registrations if name in r.modules]:
+            registration.clear()
 
     def _attachable(self, name: str, module: torch.nn.Module, rows: str | None, serve: str | None = None) -> bytes:
         """Check an `attach` call and serialize its module for the workers."""
@@ -1196,11 +1224,16 @@ class VLLM(Remotable):
         # field a trace's block does, so the worker reads it the same way.
         edits = self._edit_names(kwargs.pop("edits", None))
         self._check_edit_names(edits)
+        programs = kwargs.pop("programs", None)
         params = SamplingParams(**kwargs)
         if edits is not None:
             params.extra_args = {**(params.extra_args or {}), "nnsight_edits": edits}
 
         prompts = inputs[0] if len(inputs) == 1 else list(inputs)
+        registration = self._registration_for(programs)
+        if registration is not None:  # one (prompt, params) per prompt, each salted for the registered program
+            bound = [registration.bind(self._prompt(prompt), params) for prompt in self._prompt_list(prompts)]
+            prompts, params = [prompt for prompt, _ in bound], [params for _, params in bound]
         if self._async_engine:
             # An async engine has no call that runs to completion, so this cannot
             # hand back outputs — it hands back the await that will. Same shape
@@ -1208,12 +1241,289 @@ class VLLM(Remotable):
             # `outputs = await model.generate(...)` on an async one.
             return self._generate_async(prompts, params, lora_request)
         try:
-            return self.vllm_entrypoint.generate(
+            outputs = self.vllm_entrypoint.generate(
                 prompts, params, lora_request=lora_request
             )
         except BaseException:
             self._abort_unfinished()
             raise
+        return outputs if registration is None else self._program_outputs(outputs)
+
+    def register_program(
+        self, program: Any, *, name: str | None = None, bindings: dict[str, Any] | None = None, strict: bool = True
+    ) -> Any:
+        """Install an nnengine program on every worker; every plain `generate` request runs it until ``clear()``.
+
+        ``program`` is traced and verified as in `run_program` (from the same
+        cache), its ``bindings`` checked and packed once, and the payload
+        installed with each worker's ``nnengine_register``, which verifies it
+        again. Each request ``model.generate(prompts)`` then submits carries
+        the returned `ProgramRegistration`'s id, is salted as the program's
+        contract says, and comes back with ``saves``, ``exports`` and
+        ``stopped`` as from `run_program`. With several registered, a request
+        runs the one ``generate(programs=[name])`` names. Synchronous engine
+        only (installing is a ``collective_rpc``).
+        """
+        from ...nnengine import TraceFallback
+        from .nnengine import ProgramRegistration, prepare_registration
+        from .registration import rpc
+
+        if not self.dispatched:
+            self.dispatch()
+        compiled = self._compiled_program(program, strict=strict)
+        if isinstance(compiled, TraceFallback):
+            raise ValueError(f"Only a verified program can be registered; this one falls back: {compiled}")
+        payload, binding_hash, modules = prepare_registration(compiled, bindings, schema=self.schema(), attach_ids=self._attach_ids)
+        registration = ProgramRegistration(
+            model=self, id=secrets.token_hex(8), name=name, contract=compiled.contract, binding_hash=binding_hash, modules=modules
+        )
+        rpc(self, "nnengine_register", registration.id, payload)
+        self._program_registrations.append(registration)
+        return registration
+
+    def _registration_for(self, names: list[str] | None) -> Any:
+        # The registered program a plain generate request runs: the named one, else the only one; None with none.
+        held = self._program_registrations
+        if names is None:
+            if len(held) > 1:
+                raise ValueError(f"{len(held)} registered programs match; a request runs one, so pass generate(programs=[name])")
+            return held[0] if held else None
+        if missing := sorted(set(names) - {r.name for r in held}):
+            raise ValueError(f"No registered program is named {missing}")
+        if len(names) > 1:
+            raise ValueError(f"generate(programs={names}) names {len(names)} programs; a request runs one")
+        chosen = [r for r in held if r.name in names]
+        if len(chosen) > 1:
+            raise ValueError(f"{len(chosen)} registered programs are named {names[0]!r}; clear all but one to run it")
+        return chosen[0] if chosen else None
+
+    @staticmethod
+    def _prompt_list(prompts: Any) -> list:
+        # One prompt (a string, a prompt dict, or one list of token ids) as a list of one; a batch as given.
+        single = isinstance(prompts, (str, Mapping)) or (isinstance(prompts, list) and bool(prompts) and isinstance(prompts[0], int))
+        return [prompts] if single else list(prompts)
+
+    def schema(self) -> Any:
+        """The nnengine ``ModelSchema`` of this model, which programs are verified against (see `nnengine.build_model_schema`).
+
+        Built once; `attach` and `detach` change the module tree and drop it.
+        """
+        from .nnengine import build_model_schema
+
+        if self._nnengine_schema is None:
+            self._nnengine_schema = build_model_schema(self, config=self.hf_config)
+        return self._nnengine_schema
+
+    def _compiled_program(self, program: Any, *, strict: bool) -> Any:
+        # `program` traced and verified against `schema`, from the cache when this model compiled it before.
+        from ...nnengine.dsl import ProgramTemplate
+        from .nnengine import compile_for
+
+        template, static = (program, {}) if isinstance(program, ProgramTemplate) else (program.template, program.static)
+        # Each kwarg's type is part of the key: 2, 2.0 and True are equal as dict keys but trace differently.
+        # ponytail: types are tagged at the top level only; (1, 2) and (1.0, 2.0) share an entry.
+        key = (template, tuple((name, type(value), value) for name, value in sorted(static.items())), strict)
+        try:
+            hash(key)
+        except TypeError:  # an unhashable compile-time kwarg (a list): traced on every call
+            return compile_for(self, program, schema=self.schema(), strict=strict)
+        # ponytail: a tensor kwarg hashes by identity, so one edited in place keeps its stale program.
+        cache = self._nnengine_compiled
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+        cache[key] = compile_for(self, program, schema=self.schema(), strict=strict)
+        if len(cache) > _COMPILED_CACHE_SIZE:
+            cache.popitem(last=False)
+        return cache[key]
+
+    def _program_requests(
+        self, *, prompts: Any, program: Any, bindings: Any, sampling_params: Any, strict: bool, kwargs: dict
+    ) -> tuple[Any, Callable[..., tuple] | None, int]:
+        # (compiled, prepare, count) for run_program and arun_program: prepare(index, has_checkpoint=False) is
+        # prompt `index`'s (prompt, params). A program that cannot run verified, with strict=False: (fallback, None, 0).
+        from vllm import SamplingParams
+
+        from ...nnengine import TraceFallback
+        from .nnengine import prepare_program_request
+
+        if not self.dispatched:
+            self.dispatch()
+        compiled = self._compiled_program(program, strict=strict)
+        if isinstance(compiled, TraceFallback):
+            return compiled, None, 0
+        prompts = self._prompt_list(prompts)
+        per_prompt = bindings if isinstance(bindings, (list, tuple)) else [bindings] * len(prompts)
+        if len(per_prompt) != len(prompts):
+            raise ValueError(f"{len(per_prompt)} bindings for {len(prompts)} prompts")
+        params = sampling_params if sampling_params is not None else SamplingParams(**self._sampling_kwargs(kwargs))
+        schema = self.schema()
+
+        def prepare(index: int, has_checkpoint: bool = False) -> tuple:
+            return prepare_program_request(
+                self._prompt(prompts[index]), params, compiled=compiled, bindings=per_prompt[index],
+                request_id="", schema=schema, has_checkpoint=has_checkpoint, attach_ids=self._attach_ids,
+            )
+
+        return compiled, prepare, len(prompts)
+
+    @staticmethod
+    def _program_outputs(outputs: list) -> list:
+        # Raise the first program error, and put each request's nnengine values on its output.
+        for output in outputs:
+            raise_deferred(output.nnsight_error)
+            # Beside what installed edits saved for the request, which `saves` already holds.
+            output.saves = {**output.saves, **output.nnengine["saves"]}
+            output.exports, output.stopped = output.nnengine["exports"], output.nnengine["stopped"]
+        return outputs
+
+    def run_program(
+        self,
+        prompts: Any,
+        program: Any,
+        *,
+        bindings: Any = None,
+        sampling_params: Any = None,
+        strict: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        """Run an nnengine program on every prompt and return vLLM's outputs with its values on them.
+
+        ``program`` is a bound program (``steer(layer=4)``) or a template with
+        no compile-time kwargs; it is traced, its module paths resolved through
+        this model's ``rename`` aliases, and verified against `schema`. A
+        program that cannot run verified raises ``TraceFallbackError``, or with
+        ``strict=False`` comes back as the ``TraceFallback``. ``bindings`` is
+        one dict for every prompt or a list with one per prompt. Sampling is
+        ``sampling_params`` or ``kwargs`` (``n`` must be 1). Each output gets
+        ``saves`` and ``exports`` (name -> one entry per step that recorded
+        it) and ``stopped`` (a ``stop_if`` ended it; the stopping step's token
+        is the end-of-sequence id). A request whose program failed raises here.
+
+        With prefix caching, a program whose prefill streams, observes or
+        reads state reads a cached prefix only when the engine holds its
+        ContinuationState there (`has_checkpoint`). A request that reached
+        the engine to find it gone (``CheckpointEvictedError``) runs once
+        more without reading the cache.
+
+        A ``ModuleHandle`` binding is the name of a module `attach` added
+        (``bindings={"sae": "my_sae"}``), attached with ``rows="token"`` for
+        ``ModuleHandle["tokenwise"]`` and ``rows="span"`` for ``["span"]``.
+        The engine resolves the name when it admits the request; a name it
+        does not hold, or one attached with other ``rows``, fails the request.
+
+        The traced and verified program is cached per model under its
+        template, compile-time kwargs and ``strict`` (256 entries), so a
+        repeat call does not trace it again.
+        """
+        from ...nnengine import needs_checkpoint
+        from .nnengine import checkpoint_salt_of
+
+        if self._async_engine:
+            raise NotImplementedError("run_program drives the synchronous engine; build the VLLM with mode='sync', or await arun_program")
+        compiled, prepare, count = self._program_requests(
+            prompts=prompts, program=program, bindings=bindings, sampling_params=sampling_params, strict=strict, kwargs=kwargs
+        )
+        if prepare is None:
+            return compiled
+        cold = [prepare(index) for index in range(count)]
+        requests = list(cold)
+        if needs_checkpoint(compiled.contract):
+            for index, (prompt, params) in enumerate(cold):
+                if self.has_checkpoint(prompt, salt=checkpoint_salt_of(params)):
+                    requests[index] = prepare(index, True)
+        try:
+            outputs = self.vllm_entrypoint.generate([p for p, _ in requests], sampling_params=[q for _, q in requests])
+            missed = [i for i, out in enumerate(outputs) if (out.nnsight_error or {}).get("type_name") == "CheckpointEvictedError"]
+            if missed:  # recompute from token 0, which stores the checkpoints again
+                again = self.vllm_entrypoint.generate([cold[i][0] for i in missed], sampling_params=[cold[i][1] for i in missed])
+                for index, output in zip(missed, again):
+                    outputs[index] = output
+        except BaseException:
+            self._abort_unfinished()
+            raise
+        return self._program_outputs(outputs)
+
+    async def arun_program(
+        self,
+        prompts: Any,
+        program: Any,
+        *,
+        bindings: Any = None,
+        sampling_params: Any = None,
+        strict: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        """`run_program` on an async engine (``mode="async"``), awaited.
+
+        Each prompt is its own request, submitted together so the engine
+        batches them, drained to its final ``RequestOutput`` and collected.
+        A request that found its checkpoint gone runs once more without
+        reading the cache, as in `run_program`.
+        """
+        import asyncio
+        import uuid
+
+        from ...nnengine import needs_checkpoint
+        from .engines.engine import acollect, attach
+        from .nnengine import checkpoint_salt_of
+        from .registration import arpc, bind_edits
+
+        if not self._async_engine:
+            raise NotImplementedError("arun_program drives the async engine; build the VLLM with mode='async', or call run_program")
+        compiled, prepare, count = self._program_requests(
+            prompts=prompts, program=program, bindings=bindings, sampling_params=sampling_params, strict=strict, kwargs=kwargs
+        )
+        if prepare is None:
+            return compiled
+        engine = self.vllm_entrypoint
+        cold = [prepare(index) for index in range(count)]  # every request's bindings are checked before any is submitted
+
+        async def submit(prompt: Any, params: Any) -> Any:
+            request_id = uuid.uuid4().hex
+            prompt, params = bind_edits(prompt, params, self._installed_edits)
+            output = None
+            async for output in engine.generate(prompt, params, request_id):
+                pass
+            attach(output, await acollect(engine, request_id))
+            return output
+
+        async def run(index: int) -> Any:
+            prompt, params = cold[index]
+            if needs_checkpoint(compiled.contract):
+                ids = self._token_ids(prompt)
+                if ids is not None and all(await arpc(self, "nnengine_has_checkpoint", checkpoint_salt_of(params), ids)):
+                    output = await submit(*prepare(index, True))
+                    if (output.nnsight_error or {}).get("type_name") != "CheckpointEvictedError":
+                        return output
+            return await submit(prompt, params)
+
+        return self._program_outputs(list(await asyncio.gather(*(run(index) for index in range(count)))))
+
+    def _token_ids(self, prompt: Any) -> list[int] | None:
+        # A prepared program request's prompt as token ids; None for one given as embeddings.
+        if "prompt_token_ids" in prompt:
+            return list(prompt["prompt_token_ids"])
+        if "prompt" in prompt:
+            return self.tokenizer.encode(prompt["prompt"])
+        return None
+
+    def has_checkpoint(self, prompt: Any, *, salt: str) -> bool:
+        """Whether every worker holds an nnengine ContinuationState under ``salt`` for a cached prefix of ``prompt``.
+
+        ``prompt`` is a prepared program request's prompt; one given as
+        embeddings has no token ids to match and holds none.
+        """
+        ids = self._token_ids(prompt)
+        if ids is None:
+            return False
+        return all(self.vllm_entrypoint.llm_engine.collective_rpc("nnengine_has_checkpoint", args=(salt, ids)))
+
+    def clear_checkpoints(self) -> None:
+        """Forget the nnengine prefix-cache checkpoints every worker holds; a later cached prefix then recomputes."""
+        if self._async_engine:
+            raise NotImplementedError("clear_checkpoints drives the synchronous engine; build the VLLM with mode='sync'")
+        self.vllm_entrypoint.llm_engine.collective_rpc("nnengine_clear_checkpoints")
 
     async def _generate_async(self, prompts: Any, params: Any, lora_request: Any) -> list:
         """Drive the async engine to completion and collect, as the sync path does.

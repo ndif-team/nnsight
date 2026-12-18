@@ -121,6 +121,9 @@ def attach(output: Any, entry: dict) -> None:
     output.saves = {**entry["registered"], **entry["saves"]}
     output.nnsight_saves = entry["saves"]
     output.nnsight_error = entry["error"]
+    # An nnengine program's saves, exports and stop (see `..nnengine`).
+    if "nnengine" in entry:
+        output.nnengine = entry["nnengine"]
 
     sequences = entry.get("sequences") or {}
     for completion in getattr(output, "outputs", ()) or ():
@@ -256,7 +259,7 @@ class NNsightLLMEngine(LLMEngine):
 
     def add_request(self, request_id: str, prompt: Any, params: Any, *args: Any, **kwargs: Any) -> str:
         extra_args = getattr(params, "extra_args", None) or {}
-        if "nnsight_mediator" in extra_args or "nnsight_edits" in extra_args:
+        if {"nnsight_mediator", "nnsight_edits", "nnsight_program", "nnsight_program_registrations"} & set(extra_args):
             self.nnsight_owed.add(request_id)
         # Nothing is installed between this call and the request's first step on
         # the synchronous engine, so with no edit there is nothing to fix or salt.
