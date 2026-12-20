@@ -111,9 +111,13 @@ block alone (no other installed edit runs) on three short prompts of different
 lengths, two tokens each. A block in the form is installed vectorized
 (`edit.vectorized` is `True`); any other block is installed to run once per
 request, which accepts any Python, with a `UserWarning` naming the line outside
-the form. Saves come back per request either way, and an error other than
-leaving the form is raised at the `with` exit, with the edit taken off the
-engine. The same holds with `serve=`: the server runs the check on its engine.
+the form. Any other error of the vectorized run (an operator or helper that
+does not take the vectorized values, such as an `isinstance(x, torch.Tensor)`
+check) also installs it once per request, after running the check prompts
+again that way. Saves come back per request either way, and an error the
+block raises once per request is raised at the `with` exit, with the edit
+taken off the engine. The same holds with `serve=`: the server runs the check
+on its engine.
 
 ```python
 with model.edit() as (tracer, edit):
