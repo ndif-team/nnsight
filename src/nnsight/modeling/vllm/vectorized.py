@@ -100,7 +100,9 @@ _OPERATORS = {
     "__sub__": "sub", "__rsub__": "sub", "__isub__": "sub_",
     "__mul__": "mul", "__rmul__": "mul", "__imul__": "mul_",
     "__truediv__": "div", "__rtruediv__": "div", "__itruediv__": "div_",
-    "__pow__": "pow", "__neg__": "neg", "__abs__": "abs",
+    "__floordiv__": "floor_divide", "__rfloordiv__": "floor_divide",
+    "__mod__": "remainder", "__rmod__": "remainder",
+    "__pow__": "pow", "__rpow__": "pow", "__neg__": "neg", "__abs__": "abs",
     "__gt__": "gt", "__lt__": "lt", "__ge__": "ge", "__le__": "le", "__eq__": "eq", "__ne__": "ne",
     "__and__": "bitwise_and", "__or__": "bitwise_or", "__invert__": "bitwise_not",
     "__matmul__": "matmul",
@@ -483,6 +485,7 @@ def apply(func: Callable, args: tuple, kwargs: dict) -> Any:
     rank = args[0].physical.dim() if alone else None
     # A name with a reducing overload too (``max``) is taken as the reduction.
     pointwise = name in _tagged(torch.Tag.pointwise) and name not in _tagged(torch.Tag.reduction)
+    pointwise = pointwise or name == "floor_divide"  # elementwise, but aten does not tag it pointwise
     # ``max``/``min`` of two tensors is elementwise (``torch.maximum``).
     pointwise = pointwise or (name in ("max", "min") and ((len(args) > 1 and isinstance(args[1], (Value, torch.Tensor))) or "other" in kwargs))
     if (

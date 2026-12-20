@@ -385,6 +385,20 @@ ROW_WISE = {
         b.amin(keepdim=True),
         b.amax(-2, False),
     ),
+    # A number on the left takes the reflected operator: `0.9 ** x` is not `x ** 0.9`.
+    "reflected_pow_floordiv_mod_and_decay_weights": lambda x, y, r: (
+        0.9 ** x,
+        0.9 ** r,
+        (1 - 0.9) * 0.9 ** x,
+        ((1 - 0.9) * 0.9 ** r).to(x.dtype),
+        x // 2,
+        7 // (x.abs() + 1),
+        torch.floor_divide(x, 3),
+        r // 2,
+        x % 3,
+        7 % (x.abs() + 1),
+        7 % (r.abs() + 1),
+    ),
     "elementwise_max_min": lambda x, y, r: (torch.max(x, y), x.max(r), torch.min(x, r), x.min(other=y), torch.max(r, x), torch.min(x, STEER.to(x.dtype)), x.max(1)),
     "one_number_per_token": lambda x, y, r: (
         (v := x[:, 0]).sum(0, True),
@@ -1069,6 +1083,34 @@ def test_a_block_outside_the_form_runs_once_per_request_and_matches_a_per_reques
 
 
 @torch.no_grad()
+@pytest.mark.parametrize("form", ["auto", "vectorized"])
+def test_a_helper_that_takes_only_tensors_runs_once_per_request_by_default_and_raises_when_vectorized(vllm_gpt2_uncached, form):
+    model = vllm_gpt2_uncached
+
+    def halve(x):
+        if not isinstance(x, torch.Tensor):
+            raise TypeError(f"halve takes a tensor, got {type(x).__name__}")
+        return x * 0.5
+
+    with pytest.warns(UserWarning, match="once per request.*halve takes a tensor") if form == "auto" else pytest.raises(RuntimeError, match="TypeError: halve takes a tensor"):
+        with model.edit(_form=form) as (tracer, edit):
+            norms = nnsight.save([])
+            for step in tracer.all():
+                h = model.transformer.h[5].output
+                h[:] = halve(h)
+                norms.append(h[-1].norm())
+    if form == "vectorized":
+        assert edit.cleared and edit not in model._installed_edits
+        return
+    try:
+        assert not edit.cleared and not edit.vectorized and edit in model._installed_edits
+        outputs = model.generate(["Hello", "The Eiffel Tower is in"], max_tokens=2, temperature=0.0, ignore_eos=True)
+        assert [len(output.saves["norms"]) for output in outputs] == [2, 2]
+    finally:
+        edit.clear()
+
+
+@torch.no_grad()
 def test_a_block_in_the_form_is_installed_vectorized_by_default(vllm_gpt2_uncached):
     model = vllm_gpt2_uncached
     with warnings.catch_warnings():
@@ -1176,7 +1218,7 @@ ACCEPTED_ON_TOKENS = [
     'abs', 'acos', 'acosh', 'add', 'all', 'amax', 'amin', 'aminmax', 'angle', 'any', 'argmax', 'argmin', 'argsort', 'asin', 'asinh', 'atan', 'atan2', 'atanh',
     'bfloat16', 'bool', 'ceil', 'clamp', 'clamp_max', 'clamp_min', 'clip', 'clone', 'conj', 'conj_physical', 'contiguous', 'copysign', 'cos', 'cosh',
     'count_nonzero', 'cpu', 'deg2rad', 'dequantize', 'detach', 'digamma', 'div', 'double', 'eq', 'erf', 'erfc', 'erfinv', 'exp', 'exp2', 'expm1',
-    'flatten', 'float', 'float_power', 'floor', 'fmax', 'fmin', 'fmod', 'frac', 'frexp', 'ge', 'gt', 'half', 'hardshrink', 'heaviside', 'hypot', 'i0',
+    'flatten', 'float', 'float_power', 'floor', 'floor_divide', 'fmax', 'fmin', 'fmod', 'frac', 'frexp', 'ge', 'gt', 'half', 'hardshrink', 'heaviside', 'hypot', 'i0',
     'igamma', 'igammac', 'index', 'int', 'isfinite', 'isinf', 'isnan', 'isneginf', 'isposinf', 'ldexp', 'le', 'lgamma', 'log', 'log10', 'log1p',
     'log2', 'log_softmax', 'logaddexp', 'logaddexp2', 'logical_and', 'logical_not', 'logical_or', 'logical_xor', 'logit', 'logsumexp', 'long', 'lt',
     'matmul', 'max', 'maximum', 'mean', 'median', 'min', 'minimum', 'module_load', 'mul', 'mvlgamma', 'nan_to_num', 'nansum', 'narrow', 'ne', 'neg',

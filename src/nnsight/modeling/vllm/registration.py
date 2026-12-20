@@ -95,12 +95,15 @@ FORMS = {
 }
 
 
-def _refusal(outputs: Any) -> dict | None:
-    """The `NotVectorizable` error among a check's outputs, raising any other error they carry."""
+def _refusal(outputs: Any, fallback: bool = False) -> dict | None:
+    """The error among a check's outputs that sends the edit once per request, raising any other.
+
+    That is a `NotVectorizable` error, or with ``fallback`` (a vectorized ``auto`` edit) any error.
+    """
     for output in outputs:
         # Set by the engine only on a request whose blocks left a save or an error.
         error = getattr(output, "nnsight_error", None)
-        if error and error["type_name"] == "NotVectorizable":
+        if error and (fallback or error["type_name"] == "NotVectorizable"):
             return error
         raise_deferred(error)
     return None
@@ -306,8 +309,12 @@ class Registration:
         """Install the block and, when vectorized, check it on the engine (see `check`).
 
         A block outside the vectorized form is installed again to run once per
-        request when the form is ``auto``, and refused otherwise. Returns the
-        refusal it fell back on, or ``None``.
+        request when the form is ``auto``, and refused otherwise. Under ``auto``
+        any other error the vectorized run raised (a tensor operation the
+        vectorized values lack, a helper's ``isinstance(x, torch.Tensor)``) also
+        sends it once per request, where it is checked again on real tensors: an
+        error there is the block's own and is raised. Returns the refusal it fell
+        back on, or ``None``.
         """
         self.install(payload)
         self.model._installed_edits.append(self)
@@ -318,6 +325,8 @@ class Registration:
             self._per_request(refusal)
             self.install(payload)
             self.model._installed_edits.append(self)
+            if refusal["type_name"] != "NotVectorizable":
+                self.check()
         return refusal
 
     async def aput(self, payload: bytes) -> dict | None:
@@ -331,6 +340,8 @@ class Registration:
             self._per_request(refusal)
             await self.ainstall(payload)
             self.model._installed_edits.append(self)
+            if refusal["type_name"] != "NotVectorizable":
+                await self.acheck()
         return refusal
 
     def _per_request(self, refusal: dict) -> None:
@@ -359,11 +370,13 @@ class Registration:
         this edit alone, so the other installed edits neither run on them nor
         fail this one. A block in the fixed form is straight-line code, so this
         run makes every call any later run makes. A block outside the form is
-        taken off the engine again and its `NotVectorizable` error returned;
-        any other error takes it off and is raised where the edit was written.
+        taken off the engine again and its `NotVectorizable` error returned, as
+        is any other error of a vectorized ``auto`` edit (see `put`); any other
+        error takes it off and is raised where the edit was written. Also run
+        on an ``auto`` edit's once-per-request install, which returns nothing.
         """
         try:
-            refusal = _refusal(self.model.generate(_CHECK_PROMPTS, **self._check_params()))
+            refusal = _refusal(self.model.generate(_CHECK_PROMPTS, **self._check_params()), self.vectorized and self._fallback)
         except Exception:
             self.clear()
             raise
@@ -374,7 +387,7 @@ class Registration:
     async def acheck(self) -> dict | None:
         """`check`, awaited."""
         try:
-            refusal = _refusal(await self.model.generate(_CHECK_PROMPTS, **self._check_params()))
+            refusal = _refusal(await self.model.generate(_CHECK_PROMPTS, **self._check_params()), self.vectorized and self._fallback)
         except Exception:
             await self.aclear()
             raise
