@@ -106,18 +106,19 @@ with the trace's winning and `.nnsight_saves` holds the trace's alone. Different
 
 A block written for one request runs once per engine step for every request
 running it, whatever step of its own generation each request is at, when it is
-in the form below. Installing the edit decides it: the `with` exit runs the
-block alone (no other installed edit runs) on three short prompts of different
-lengths, two tokens each. A block in the form is installed vectorized
-(`edit.vectorized` is `True`); any other block is installed to run once per
-request, which accepts any Python, with a `UserWarning` naming the line outside
-the form. Any other error of the vectorized run (an operator or helper that
-does not take the vectorized values, such as an `isinstance(x, torch.Tensor)`
-check) also installs it once per request, after running the check prompts
-again that way. Saves come back per request either way, and an error the
-block raises once per request is raised at the `with` exit, with the edit
-taken off the engine. The same holds with `serve=`: the server runs the check
-on its engine.
+in the form below. Installing the edit decides it, in two parts. First the
+block's source is read: Python whose path could differ between requests or
+steps (a branch on a request's value, a loop over it, a name kept from one
+step to the next, a call of a helper function) puts it outside the form. Then
+the `with` exit runs the block alone (no other installed edit runs) on three
+short prompts of different lengths, two tokens each, where each tensor call
+is checked against the list below. A block in the form is installed
+vectorized (`edit.vectorized` is `True`); any other block is installed to run
+once per request, which accepts any Python, with a `UserWarning` naming the
+line outside the form. Saves come back per request either way, and any other
+error of the check run is raised at the `with` exit, with the edit taken off
+the engine. The same holds with `serve=`: the server runs the check on its
+engine.
 
 ```python
 with model.edit() as (tracer, edit):
@@ -133,9 +134,13 @@ The block must be straight-line code over the request's values. In the block:
 
 - A value of a request's tokens takes calls that treat each token alone
   (pointwise ops, dtype conversions, `zeros_like`/`ones_like`/`full_like`/`empty_like`,
-  `x @ constant`, and along a non-token dim: reductions, `softmax`, `topk`,
+  `x @ constant`, and along a constant non-token dim: reductions (`sum`,
+  `mean`, `max`, `norm`, `logsumexp`, `argmax`, ...), `softmax`, `topk`,
   `sort`, `argsort`, `median`, `F.normalize`, `F.cosine_similarity`,
-  `torch.cat`, `torch.stack`, `flatten`, `unflatten`), `torch.einsum` whose
+  `torch.cat`, `torch.stack`, `flatten`, `unflatten`, `split`, `chunk`),
+  views whose constant dims leave the token axis first (`unsqueeze(-1)`,
+  `squeeze(1)`, `transpose(1, 2)`, `permute(0, 2, 1)`, `narrow`, `select`,
+  `movedim`; not `squeeze()`, `unsqueeze(0)` or `view(dtype)`), `torch.einsum` whose
   token letter comes first in every per-token operand and in the output
   (`"td,dk->tk"`, `"td,d->t"`), a reshape or view whose first entry is
   `x.shape[0]` or `-1` and whose rest holds one token's elements
@@ -146,13 +151,18 @@ The block must be straight-line code over the request's values. In the block:
   take it only with a dim), elementwise `torch.max(a, b)`/`torch.min(a, b)`,
   and calls of token-wise modules
   (linear layers, norms, embeddings, a module attached with `rows="token"`).
+- On `x[-1]` and the other selections of one token, `view`, `unsqueeze`,
+  indexing with ints and slices, and a conversion to the same dtype and device
+  give a view that sees later writes to the model's value, as for one request;
+  `reshape`, `flatten`, `contiguous`, `split` and `chunk` are refused (for one
+  request they are a view or a copy depending on the layout: `.clone()` first).
 - A choice per request is `torch.where(condition, a, b)`, not `if`; `float(x)`,
   `.item()` branches, `len(x)` and other token positions are refused.
 - Nothing carries from one step to the next except a list saved above the
   loop, which each request collects; a value saved inside the loop, a list
   included, is the last step's. A name the loop body reads before binding it
-  (a counter, a running total) is refused. `step` is a per-request value
-  usable in arithmetic.
+  (a counter, a running total) is refused. Reading `step` is refused: it
+  is an `int` when the block runs once per request.
 - `tracer.all()` is the only step loop; without it the block runs a request's
   first step only. Other `tracer` members (`cache`, `batch`, `stop`, ...) are refused.
 - `Envoy.export` writes once for the group and gives each request its record;

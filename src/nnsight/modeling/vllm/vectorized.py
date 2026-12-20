@@ -20,14 +20,21 @@ The calls a block may make, and how each runs once for the group:
 * On `Requests` alone, any call ``torch.vmap`` has a rule for.
 * On `Tokens`, a call that treats each row alone, run on the flat rows as it
   is: one PyTorch tags ``pointwise``, and ``max``/``min`` of two tensors; a
-  dtype or device conversion; a reduction over dimensions other than the
-  tokens'; ``x @ constant``;
+  dtype or device conversion; a reduction of `_REDUCTIONS` over constant
+  dims other than the tokens'; ``x @ constant``;
   ``softmax``, ``topk``, ``sort``, ``argsort``, ``median``, ``normalize``
   and ``cosine_similarity`` along another dimension; ``zeros_like`` and its
   kin; ``torch.cat`` and ``torch.stack`` along another dimension; a
   ``torch.einsum`` whose token letter leads every per-token operand and the
-  output; a view that keeps each row in place (``unsqueeze(-1)``,
-  ``flatten(1)``, ``unflatten(-1, (H, D))``).
+  output; a view of `_VIEW_CALLS`, ``unsqueeze`` or ``permute`` whose
+  constant dims leave the tokens' axis first (``unsqueeze(-1)``,
+  ``transpose(1, 2)``, ``split(64, dim=-1)``).
+* On a selection of tokens (``x[-1]``), a call of `_VIEWS_OF_A_SELECTION`
+  gives a view of the model's value, as for one request; a call of
+  `_UNDECIDED_ON_A_SELECTION` is refused.
+
+Every rule decides from the call, its constant arguments, and the kind, rank
+and per-row shape of its operands; none reads strides or memory addresses.
 * ``x.reshape(x.shape[0], H, D)`` or ``x.view(-1, H, D)``: a first entry of
   the request's own token count (``x.shape[0]``, marked as one until changed
   in place) or ``-1`` keeps the token axis when the rest holds exactly one
@@ -41,21 +48,12 @@ The calls a block may make, and how each runs once for the group:
   within-request indices).
 * A call of a module declared token-wise (see ``coalesce.tokenwise``).
 
-What the form leaves out, because it has no one answer for the group:
-
-* A Python branch on a request's value (``if x:``, ``float(x)``, ``.item()``).
-  A choice per request is written ``torch.where(condition, a, b)``.
-* Python state kept from one step to the next. The block runs afresh each
-  step: only a saved list, which each request collects, lives across steps.
-  The step number is a value per request, usable in arithmetic and
-  ``torch.where``.
-
-A block of these calls is straight-line code, so one run visits every call
-any run makes, and each value in it is computed from its own request's values
-alone. ``Registration.check`` relies on the first: when the edit is installed
-it runs the block on the engine for three short prompts of different lengths,
-and a block outside the form is refused there, before any request of the
-user's.
+Which Python a block may contain around these calls is decided from its source
+when the edit is installed (``form``): only statements whose path is the same
+for every request and step. So one run visits every call any run makes, and
+``Registration.check`` runs the block once on the engine, for three short
+prompts of different lengths, to let these calls refuse what they do not take
+before any request of the user's.
 
 A value leaves the block at three places, each of which turns it back into
 tensors or per-request parts: what the block parks on (`VectorMediator._lower`),
@@ -69,19 +67,16 @@ from __future__ import annotations
 import functools
 import math
 import operator
-import types
 from typing import Any, Callable, Iterator
 
 import torch
 from greenlet import getcurrent
 from torch import vmap
 
-from ...intervention.envoy import Envoy
-from ...intervention.interleaver import Call, Event, Interleaver, Mediator, Pending
+from ...intervention.interleaver import Call, Event, Mediator, Pending
 from ...intervention.iterator import Iterations
 from ...tracing.tracer import Tracer
 from ...tracing.tracer import save as mark_saved
-from ...tracing.util import Scope
 from .batched import GroupMediator
 
 
@@ -138,6 +133,39 @@ _ALONG = {
 }
 # New tensors in the shape of their input, which each row has alone.
 _LIKE = {"zeros_like", "ones_like", "full_like", "empty_like"}
+# Reductions, with the position of their ``dim`` argument after the input. One
+# over constant dims that leave out the tokens' axis treats each row alone.
+_REDUCTIONS = {
+    "sum": 1, "nansum": 1, "mean": 1, "nanmean": 1, "prod": 1, "amax": 1, "amin": 1, "max": 1, "min": 1,
+    "argmax": 1, "argmin": 1, "all": 1, "any": 1, "logsumexp": 1, "std": 1, "var": 1, "count_nonzero": 1,
+    "norm": 2, "linalg_vector_norm": 2,
+}
+# Views of their input, with the arguments that name dimensions (position after
+# the input, keyword). One whose dims are constants that leave out the tokens'
+# axis keeps every row in place; a missing dim (``squeeze()``, ``split``'s
+# default 0) is refused. ``unsqueeze`` and ``permute`` are read in `_view_keeps_rows`.
+_VIEW_CALLS = {
+    "squeeze": ((0, "dim"),),
+    "select": ((0, "dim"),),
+    "narrow": ((0, "dim"),),
+    "transpose": ((0, "dim0"), (1, "dim1")),
+    "swapaxes": ((0, "axis0"), (1, "axis1")),
+    "swapdims": ((0, "dim0"), (1, "dim1")),
+    "movedim": ((0, "source"), (1, "destination")),
+    "split": ((1, "dim"),),
+    "chunk": ((1, "dim"),),
+}
+# What a call on a selection of tokens (``x[-1]``, a view of the model's value
+# for one request) gives. These are views of it: they are read again on each
+# use, so they see a later write to the model's value as one request's view does.
+_VIEWS_OF_A_SELECTION = {
+    "getitem", "view", "view_as", "unsqueeze", "squeeze", "transpose", "swapaxes", "swapdims", "permute", "movedim",
+    "narrow", "select", "unflatten", "expand", "expand_as", "t", "T", "mT", "H", "mH", "diagonal", "detach", "real", "imag",
+}
+# These are a view for some layouts of one request's value and a copy for
+# others, or a tuple of views; they are refused on a selection. A conversion to
+# the same dtype and device returns its input, so it is a view; to another, a copy.
+_UNDECIDED_ON_A_SELECTION = {"reshape", "reshape_as", "flatten", "contiguous", "split", "chunk", "unbind", "tensor_split"}
 
 
 @functools.cache  # one entry: the predicate is the same for every call
@@ -199,8 +227,6 @@ def _map(value: Any, fn: Callable[[Value], Any]) -> Any:
     """``value`` with every `Value` in it replaced by ``fn`` of it."""
     if isinstance(value, Value):
         return fn(value)
-    if isinstance(value, _StepItems):
-        raise _refused("Reading a saved list back inside the block (it holds only this step's items; each request collects its own)")
     if isinstance(value, tuple) and hasattr(value, "_fields"):
         return type(value)(*(_map(item, fn) for item in value))
     if isinstance(value, (list, tuple)):
@@ -249,7 +275,6 @@ class Value:
         # (``_write``). One with ``_read`` alone is a view of a selection.
         self._read: Callable[[], torch.Tensor] | None = None
         self._write: Callable[[torch.Tensor], None] | None = None
-        self.origin: tuple | None = None  # ``(rows, index)`` of a selection, for `Tokens.__setitem__`
         # Set on each request's number of tokens (``x.shape[0]``), which a reshape
         # keeps as the token axis: the tensor's ``_version`` when made, so a count
         # changed in place since (``n += 1``, or through a view of it) is not one.
@@ -309,7 +334,9 @@ class Requests(Value):
         return self.ndim
 
     def __getitem__(self, index: Any) -> Requests:
-        return _each(lambda tensor: tensor[index], "getitem", (self,), {})
+        # Ints, slices, None and ``...`` give a view; any other index gives a copy, as on a tensor.
+        basic = all(type(item) in (int, slice) or item is None or item is Ellipsis for item in (index if type(index) is tuple else (index,)))
+        return _each(lambda tensor: tensor[index], "getitem" if basic else "index", (self,), {})
 
     def __setitem__(self, index: Any, value: Any) -> None:
         def assign(tensor: torch.Tensor, value: Any) -> torch.Tensor:
@@ -374,20 +401,17 @@ class Tokens(Value):
         rows, where = self.physical, (self._positions(first), *rest)
         selected = Requests(None, self.batch)
         selected._read, selected._write = (lambda: rows[where]), (lambda new: rows.__setitem__(where, new))
-        selected.origin = (rows, repr(index))
         return selected
 
     def __setitem__(self, index: Any, value: Any) -> None:
         if _values(index):
             raise _refused("Indexing a request's tokens with a value computed from them")
         index = _leading(index, self.physical.dim())
-        if isinstance(value, Requests) and value.origin is not None and value.origin[0] is self.physical and value.origin[1] == repr(index):
-            return  # ``x[-1:] += y`` stores back the selection it already wrote through
+        # ``x[:] += y`` and ``x[-1:] += y`` end by storing back what they wrote in
+        # place, as Python does for one request: a copy of the values onto themselves.
         first, rest = index[0], index[1:]
         if _all_tokens(first):
             target = self.physical[index]
-            if isinstance(value, Tokens) and value.physical.data_ptr() == target.data_ptr() and value.physical.shape == target.shape:
-                return  # ``x[:] += y`` stores back what it wrote in place
             self.physical[index] = _rows(value, target.dim(), self.batch)
             return
         if isinstance(value, Tokens):
@@ -495,8 +519,7 @@ def apply(func: Callable, args: tuple, kwargs: dict) -> Any:
         # A product with a vector or matrix constant on the right contracts each row's last dimension.
         or (name in ("matmul", "linear") and alone and rank > 1 and len(args) > 1 and isinstance(args[1], torch.Tensor) and args[1].dim() <= 2)
         or (name in _ALONG and _along(name, args, kwargs, found))
-        # A reduction that gives one entry for each row did not reduce over the rows.
-        or (name in _tagged(torch.Tag.reduction) and alone and _keeps_tokens(func, args, kwargs))
+        or (name in _REDUCTIONS and alone and _reduces_off_tokens(name, args, kwargs, rank))
     ):
         return _flat(func, name, args, kwargs, batch, check=pointwise or name in _ALONG)
     if name in _SEGMENT and alone:
@@ -525,13 +548,8 @@ def apply(func: Callable, args: tuple, kwargs: dict) -> Any:
         # dimension, so its dims are counted against that.
         if len(ranks) == 1 and _off_tokens(dim, ranks.pop() + (name == "stack")):
             return Tokens(func([value.physical for value in args[0]], dim=dim), batch)
-    if alone and not _inplace(name) and _keeps_tokens(func, args, kwargs):
-        # Maybe a view of the rows that leaves the token axis alone
-        # (``unsqueeze(-1)``). Whether it is one is read off the result.
-        rows = args[0].physical
-        out = func(rows, *args[1:], **kwargs)
-        if _row_view(out, rows):
-            return Tokens(out, batch)
+    if alone and name in (*_VIEW_CALLS, "unsqueeze", "permute") and _view_keeps_rows(name, args[1:], kwargs, rank):
+        return _flat(func, name, args, kwargs, batch, check=False)
     raise _refused(f"`{name}` on a request's tokens with these arguments")
 
 
@@ -624,21 +642,32 @@ def _einsum(args: tuple, batch: Any) -> Tokens | None:
     return Tokens(torch.einsum(f"{','.join(inputs)}->{output}", *lowered), batch)
 
 
-def _row_view(out: Any, rows: torch.Tensor) -> bool:
-    """Whether ``out`` is a view of ``rows`` whose entry ``i`` lies inside row ``i``, for every ``i``.
+def _reduces_off_tokens(name: str, args: tuple, kwargs: dict, rank: int) -> bool:
+    """Whether a reduction of `_REDUCTIONS` names its dims as constants that leave out the tokens' axis."""
+    if not _plain(args[1:]) or not _plain(list(kwargs.values())):
+        return False
+    position = _REDUCTIONS[name]
+    dim = kwargs.get("dim", args[position] if len(args) > position else None)
+    dims = dim if isinstance(dim, (tuple, list)) else (dim,)
+    return bool(dims) and all(_off_tokens(item, rank) for item in dims)
 
-    A view computes nothing, so this is a statement about memory: the same
-    storage, the same step from one row to the next, and every element of an
-    entry within that step of the entry's start.
-    """
-    if not isinstance(out, torch.Tensor) or out.dim() == 0 or rows.dim() == 0 or out.shape[0] != rows.shape[0]:
+
+def _view_keeps_rows(name: str, rest: tuple, kwargs: dict, rank: int) -> bool:
+    """Whether a view call keeps the tokens' axis first and whole, read from its constant arguments (see `_VIEW_CALLS`)."""
+    if not _plain(rest) or not _plain(list(kwargs.values())):
         return False
-    if out.untyped_storage().data_ptr() != rows.untyped_storage().data_ptr() or not rows.is_contiguous():
-        return False
-    step = rows.stride(0)
-    start = out.storage_offset() - rows.storage_offset()
-    reach = sum((size - 1) * stride for size, stride in zip(out.shape[1:], out.stride()[1:]) if size)
-    return out.stride(0) == step and min(out.stride()[1:], default=0) >= 0 and 0 <= start and start + reach < step
+    if name == "unsqueeze":  # a new axis anywhere but in front
+        dim = kwargs.get("dim", rest[0] if rest else None)
+        return type(dim) is int and -rank - 1 <= dim <= rank and dim % (rank + 1) != 0
+    if name == "permute":  # the tokens' axis stays first
+        order = kwargs.get("dims", rest[0] if len(rest) == 1 and isinstance(rest[0], (tuple, list)) else rest)
+        return len(order) == rank and type(order[0]) is int and -rank <= order[0] < rank and order[0] % rank == 0
+    if name == "squeeze":  # ``squeeze(1, 2)``: every positional argument is a dim
+        found = [kwargs["dim"]] if "dim" in kwargs else list(rest) or [None]
+    else:
+        found = [kwargs.get(keyword, rest[position] if len(rest) > position else None) for position, keyword in _VIEW_CALLS[name]]
+    dims = [item for dim in found for item in (dim if isinstance(dim, (tuple, list)) else [dim])]
+    return bool(dims) and all(_off_tokens(dim, rank) for dim in dims)
 
 
 def _inplace(name: str) -> bool:
@@ -686,11 +715,14 @@ def _each(func: Callable, name: str, args: tuple, kwargs: dict) -> Any:
         if target._write is not None:
             target._write(tensors[0])
         return target
+    # On a selection of tokens, whether one request gets a view of the model's
+    # value or a copy is decided by the call (see `_VIEWS_OF_A_SELECTION`).
+    selection = any(value._read is not None for value in found)
+    if selection and name in _UNDECIDED_ON_A_SELECTION:
+        raise _refused(f"`{name}` of a selection of tokens (`x[-1]`), which for one request is a view or a copy depending on the layout; write `.clone()` first")
     out = run(tensors)
-    if isinstance(out, torch.Tensor) and any(
-        value._read is not None and out.untyped_storage().data_ptr() == tensor.untyped_storage().data_ptr()
-        for value, tensor in zip(found, tensors)
-    ):  # a view of a selection: read again on each use, as the selection is
+    unchanged = name in _CONVERSIONS and name != "clone" and isinstance(out, torch.Tensor) and (out.dtype, out.device) == (tensors[0].dtype, tensors[0].device)
+    if selection and (name in _VIEWS_OF_A_SELECTION or unchanged):  # read again on each use, as the view is
         again = Requests(None, batch)
         again._read = lambda: run([value.physical for value in found])
         return again
@@ -743,43 +775,11 @@ def _flat(func: Callable, name: str, args: tuple, kwargs: dict, batch: Any, chec
     return _wrap(out, batch, total, Tokens)
 
 
-#: `_keeps_tokens`'s answers, by call. Never evicted: keyed by a call of an
-#: installed block with its plain arguments and row shape, which a block's
-#: straight-line source makes a fixed, small set.
-_KEEPS: dict = {}
-
-
 def _plain(value: Any) -> bool:
-    """Whether an argument is a small Python value, one a cache key can hold."""
+    """Whether an argument is a small Python value (no tensor)."""
     if isinstance(value, (tuple, list)):
         return all(_plain(item) for item in value)
     return value is None or isinstance(value, (bool, int, float, str, torch.dtype, torch.device))
-
-
-def _keeps_tokens(func: Callable, args: tuple, kwargs: dict) -> bool:
-    """Whether this call, of these arguments, gives one entry for each row it is given.
-
-    Tried on zeros with one, two and three rows. This says nothing about how
-    an entry is computed: the caller pairs it with a reason the call cannot
-    compute across rows. For a reduction, that the first dimension survived,
-    so it was not reduced over. For a view, `_row_view` on the result. Once
-    per distinct call; a call with a tensor among its other arguments is not
-    tried.
-    """
-    rows = args[0].physical
-    if not _plain(args[1:]) or not _plain(list(kwargs.values())):
-        return False
-    key = (func, repr(args[1:]), repr(sorted(kwargs.items())), rows.shape[1:], rows.dtype)
-    if key not in _KEEPS:
-        def leading(count: int) -> Any:
-            try:
-                out = func(rows.new_zeros((count, *rows.shape[1:])), *args[1:], **kwargs)
-            except Exception:  # the call does not take a tensor of this size: not one entry for each row
-                return None
-            return (count,) if _aligned(out, count) else None  # a tensor, or a tuple of them (``max`` along a dimension)
-
-        _KEEPS[key] = all(leading(count) == (count,) for count in (1, 2, 3))
-    return _KEEPS[key]
 
 
 def _segment(func: Callable, name: str, args: tuple, kwargs: dict, batch: Any) -> Any:
@@ -941,176 +941,38 @@ class Handles(Value):
 
 
 class EverySteps(Iterations):
-    """``tracer.iter`` in a vectorized edit: ``tracer.all()`` only.
+    """``tracer.all()`` in a vectorized edit.
 
     A worker runs one step for requests at different steps of their own, so
-    the loop gives the step number as a value per request, lets the body run
-    once, and parks until the step closes the worker: neither the body nor
-    the code after the loop runs again. Before it parks it checks that the
-    body kept nothing for the next step (see `_stateless`).
+    the loop lets the body run once and parks until the step closes the
+    worker: neither the body nor anything after the loop runs again. The
+    source check (``form``) admits only a body that keeps nothing for the next
+    step but items of a saved list, which each request collects.
     """
-
-    def __getitem__(self, key: Any) -> Iterations:
-        if not (isinstance(key, slice) and key == slice(None)):
-            raise _refused("A range of steps (`tracer.iter[a:b]`; the step number is a value per request: use it in torch.where)")
-        return self
 
     def __iter__(self) -> Iterator[Any]:
         mediator = getcurrent().mediator()
-        if mediator.reads:
-            raise _refused("Reading a module's value above the step loop (it would be read again every step, where one request reads it once)")
         scope = mediator.lcls
         for name, value in list(scope.items()):
             if type(value) is list and id(value) in mediator.saves:
                 scope[name] = items = _StepItems(value)
                 mediator.saves.add(id(items))
-        before = {name: (value, _snapshot(value), _version(value)) for name, value in scope.items()}
         mediator.iteration = 0  # this worker's first visit of each location is this step's
-        scope.bound, scope.read_first = set(), set()
         yield Requests(torch.tensor(mediator.steps, device=mediator.batch.token_to_req.device), mediator.batch)
-        bound = scope.bound
-        carried, scope.bound = scope.read_first & bound, None
         mediator.looped = True
-        _stateless(mediator, before, carried, bound)
         mediator.flush()  # an edit made by the body's last statement still goes back
         getcurrent().parent.switch(_STEP_OVER)
 
-    def __enter__(self) -> Any:
-        raise _refused("The `with tracer.all():` form of the step loop (write `for step in tracer.all():`)")
-
 
 class BlockTracer:
-    """The tracer a vectorized block holds: the step loop, and nothing else.
-
-    A tracer's other methods (``cache``, ``batch``, ``stop``, ``barrier``,
-    ``invoke``, ``result``, and any added later) act on the worker, which here
-    is every request's at once. They are refused by not being here.
-    """
-
-    iter = property(lambda self: EverySteps())
-
-    def __repr__(self) -> str:
-        return "BlockTracer()"
+    """The tracer a vectorized block holds: the step loop only (the source check admits nothing else)."""
 
     def all(self) -> EverySteps:
         return EverySteps()
 
-    def __getattr__(self, name: str) -> Any:
-        if name.startswith("__"):
-            raise AttributeError(name)
-        raise _refused(f"`tracer.{name}` (a vectorized edit's tracer gives the step loop only: `for step in tracer.all():`)")
-
 
 class _StepItems(list):
     """A saved list in a looping vectorized edit: each request collects its items step by step, and the block holds this step's only, to append to."""
-
-    def _refuse(self, *args: Any, **kwargs: Any) -> Any:
-        raise _refused("Reading a saved list back inside the block (it holds only this step's items; each request collects its own)")
-
-    __iter__ = __getitem__ = __len__ = __contains__ = __reversed__ = pop = index = count = sort = reverse = _refuse
-    # Each of these would hand the block, or another list, this step's items.
-    __setitem__ = __delitem__ = clear = insert = remove = copy = __add__ = __mul__ = __rmul__ = __imul__ = _refuse
-
-
-def _snapshot(value: Any) -> Any:
-    """Identity snapshot of a container or user object's contents; ``None`` for anything else."""
-    if type(value) is list:
-        return tuple(id(item) for item in value)
-    if isinstance(value, dict):
-        return tuple((key, id(item)) for key, item in value.items())
-    if isinstance(value, set):
-        return frozenset(id(item) for item in value)
-    if (
-        hasattr(value, "__dict__")
-        and not isinstance(
-            value,
-            (
-                type,
-                types.ModuleType,
-                torch.nn.Module,
-                torch.Tensor,
-                BlockTracer,
-                _StepItems,
-                Value,
-                Envoy,
-                Interleaver,
-                Mediator,
-            ),
-        )
-        and not callable(value)
-    ):
-        return tuple((key, id(item)) for key, item in vars(value).items())
-    return None
-
-
-def _version(value: Any) -> int | None:
-    """A plain tensor's count of in-place writes; ``None`` for anything else, and for a tensor that keeps none."""
-    try:
-        return value._version if isinstance(value, torch.Tensor) else None
-    except RuntimeError:
-        return None
-
-
-def _stateless(mediator: Any, before: dict, carried: set, bound: set) -> None:
-    """Refuse a loop body that left Python state for the next step, which the next step's worker starts without.
-
-    That is a name ``carried``: the body read it before binding it, then
-    bound it (a counter, a running total, a tensor moved to the device once),
-    so a request's next step would read this step's value. A name the body
-    binds before reading it (the loop variable, a caller's local the body
-    rebinds) carries nothing. Also a ``global`` write from a nested function
-    (which bypasses ``_Scope.__setitem__``), a container or user object made
-    outside the loop and mutated in it, and a tensor made outside the block
-    and written in place. A saved list is none of these: each request collects
-    its own.
-    """
-    for name in sorted(carried):
-        if not isinstance(mediator.lcls.get(name), _StepItems):
-            raise _refused(f"Keeping `{name}` from one step to the next (the block runs afresh each step; compute it in the loop body, or collect it in a saved list)")
-    for name, (old, snapshot, version) in before.items():
-        new = mediator.lcls.get(name)
-        if isinstance(new, _StepItems):  # collected per request
-            continue
-        if new is not old:
-            if name not in bound:
-                raise _refused(f"Keeping `{name}` from one step to the next (the block runs afresh each step; compute it in the loop body, or collect it in a saved list)")
-            continue
-        if snapshot is not None and snapshot != _snapshot(new):
-            raise _refused(f"Keeping `{name}` from one step to the next (the block runs afresh each step; compute it in the loop body, or collect it in a saved list)")
-        if version is not None and _version(new) != version:
-            raise _refused(f"Writing in place to `{name}`, a tensor made outside the block")
-    for name in sorted(set(mediator.lcls) - set(before) - bound):
-        if not isinstance(mediator.lcls.get(name), _StepItems):
-            raise _refused(f"Keeping `{name}` from one step to the next (the block runs afresh each step; compute it in the loop body, or collect it in a saved list)")
-
-
-class _Scope(Scope):
-    """A vectorized block's scope, which notes inside the step loop's body which names the body reads before binding them.
-
-    Every name the block reads or binds passes through here (``exec`` takes a
-    scope as the block's locals and globals), so `_stateless` gets the names
-    a step carries to the next one from what the body did, wherever the name
-    was first bound: above the loop, or in the caller's frame.
-
-    Attributes:
-        bound: The names the body has bound so far, or ``None`` outside the body.
-        read_first: The names the body read while not in ``bound``.
-    """
-
-    def __init__(self, own: dict, shared: dict, glbls: dict) -> None:
-        super().__init__(own, shared, glbls)
-        self.bound: set[str] | None = None
-        self.read_first: set[str] = set()
-
-    def __getitem__(self, key: str) -> Any:
-        if self.bound is not None and key not in self.bound:
-            self.read_first.add(key)
-        return super().__getitem__(key)
-
-    def __setitem__(self, key: str, value: Any) -> None:
-        super().__setitem__(key, value)
-        if self.bound is not None:
-            self.bound.add(key)
 
 
 #: What a looping worker parks on once its body has run for the step: nothing
@@ -1146,7 +1008,6 @@ class VectorMediator(GroupMediator):
         self.reads = 0
         self._returning: Callable | None = None
         super().__init__(*args, **kwargs)
-        self.lcls = _Scope(self.lcls, self.lcls.shared, self.lcls.glbls)
         # The block's tracer acts on its worker, which here is every request's
         # at once: it is handed one that has the step loop only.
         for name, value in self.lcls.items():
@@ -1159,12 +1020,6 @@ class VectorMediator(GroupMediator):
 
     @iteration.setter
     def iteration(self, value: int | None) -> None:
-        # The base worker and `EverySteps` set "this step's first visit" (0)
-        # and "any visit" (None). A later step is what an ordinary step loop
-        # sets (`model.all()`, `with tracer.iter[...]:`), which would run the
-        # body for steps this worker does not live to see.
-        if value not in (0, None):
-            raise _refused("A step loop other than `for step in tracer.all():`")
         self._iteration = value
 
     def switch(self, *args: Any) -> Any:

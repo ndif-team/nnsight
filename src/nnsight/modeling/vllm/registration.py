@@ -95,15 +95,12 @@ FORMS = {
 }
 
 
-def _refusal(outputs: Any, fallback: bool = False) -> dict | None:
-    """The error among a check's outputs that sends the edit once per request, raising any other.
-
-    That is a `NotVectorizable` error, or with ``fallback`` (a vectorized ``auto`` edit) any error.
-    """
+def _refusal(outputs: Any) -> dict | None:
+    """The `NotVectorizable` error among a check's outputs, raising any other error they carry."""
     for output in outputs:
         # Set by the engine only on a request whose blocks left a save or an error.
         error = getattr(output, "nnsight_error", None)
-        if error and (fallback or error["type_name"] == "NotVectorizable"):
+        if error and error["type_name"] == "NotVectorizable":
             return error
         raise_deferred(error)
     return None
@@ -309,12 +306,8 @@ class Registration:
         """Install the block and, when vectorized, check it on the engine (see `check`).
 
         A block outside the vectorized form is installed again to run once per
-        request when the form is ``auto``, and refused otherwise. Under ``auto``
-        any other error the vectorized run raised (a tensor operation the
-        vectorized values lack, a helper's ``isinstance(x, torch.Tensor)``) also
-        sends it once per request, where it is checked again on real tensors: an
-        error there is the block's own and is raised. Returns the refusal it fell
-        back on, or ``None``.
+        request when the form is ``auto``, and refused otherwise. Returns the
+        refusal it fell back on, or ``None``.
         """
         self.install(payload)
         self.model._installed_edits.append(self)
@@ -325,8 +318,6 @@ class Registration:
             self._per_request(refusal)
             self.install(payload)
             self.model._installed_edits.append(self)
-            if refusal["type_name"] != "NotVectorizable":
-                self.check()
         return refusal
 
     async def aput(self, payload: bytes) -> dict | None:
@@ -340,9 +331,12 @@ class Registration:
             self._per_request(refusal)
             await self.ainstall(payload)
             self.model._installed_edits.append(self)
-            if refusal["type_name"] != "NotVectorizable":
-                await self.acheck()
         return refusal
+
+    def outside(self, refusal: dict) -> None:
+        """Install a block whose source is outside the vectorized form once per request, or refuse it."""
+        self._per_request(refusal)
+        self.form = "request"
 
     def _per_request(self, refusal: dict) -> None:
         """Turn a refused vectorized edit, already taken off the engine, into a once-per-request one."""
@@ -370,13 +364,11 @@ class Registration:
         this edit alone, so the other installed edits neither run on them nor
         fail this one. A block in the fixed form is straight-line code, so this
         run makes every call any later run makes. A block outside the form is
-        taken off the engine again and its `NotVectorizable` error returned, as
-        is any other error of a vectorized ``auto`` edit (see `put`); any other
-        error takes it off and is raised where the edit was written. Also run
-        on an ``auto`` edit's once-per-request install, which returns nothing.
+        taken off the engine again and its `NotVectorizable` error returned;
+        any other error takes it off and is raised where the edit was written.
         """
         try:
-            refusal = _refusal(self.model.generate(_CHECK_PROMPTS, **self._check_params()), self.vectorized and self._fallback)
+            refusal = _refusal(self.model.generate(_CHECK_PROMPTS, **self._check_params()))
         except Exception:
             self.clear()
             raise
@@ -387,7 +379,7 @@ class Registration:
     async def acheck(self) -> dict | None:
         """`check`, awaited."""
         try:
-            refusal = _refusal(await self.model.generate(_CHECK_PROMPTS, **self._check_params()), self.vectorized and self._fallback)
+            refusal = _refusal(await self.model.generate(_CHECK_PROMPTS, **self._check_params()))
         except Exception:
             await self.aclear()
             raise
@@ -548,6 +540,8 @@ class RegisteringTracer(VLLMTracer):
         self.registration: Registration | None = None
         # Set by `execute`, sent by whichever exit ran.
         self._payload: bytes | None = None
+        # Set by `execute`: why the block's source is outside the vectorized form, if it is.
+        self._refusal: dict | None = None
 
     def _handle(self) -> Registration:
         """The handle for this install, addressed at whatever holds the engine."""
@@ -603,10 +597,19 @@ class RegisteringTracer(VLLMTracer):
         handled = super().__exit__(*exception)
         if self._payload is not None:
             payload, self._payload = self._payload, None
-            refusal = self.registration.put(payload)
+            refusal = self._outside()
+            refusal = self.registration.put(payload) or refusal
             if refusal is not None:
                 _warn_per_request(refusal)
         return handled
+
+    def _outside(self) -> dict | None:
+        """A vectorized edit whose source `execute` found outside the form runs once per request."""
+        refusal, self._refusal = self._refusal, None
+        if refusal is not None and self.registration.vectorized:
+            self.registration.outside(refusal)
+            return refusal
+        return None
 
     async def __aexit__(self, *exception: Any) -> bool:
         """Capture as usual, then await the send.
@@ -618,7 +621,8 @@ class RegisteringTracer(VLLMTracer):
         handled = super().__exit__(*exception)
         if self._payload is not None:
             payload, self._payload = self._payload, None
-            refusal = await self.registration.aput(payload)
+            refusal = self._outside()
+            refusal = await self.registration.aput(payload) or refusal
             if refusal is not None:
                 _warn_per_request(refusal)
         return handled
@@ -651,3 +655,7 @@ class RegisteringTracer(VLLMTracer):
             node=self.node,
         )
         self._payload = dumps(template, tree=model)
+        from .form import outside_form
+
+        # Read while the caller's frame is live: which names come from outside the block.
+        self._refusal = outside_form(self.node, self.info.frame)

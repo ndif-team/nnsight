@@ -6,8 +6,10 @@ vectorized (one worker per step). Prompts have different lengths, one request
 finishes early, and one schedule admits a request mid-way.
 """
 
+import ast
 import itertools
 import re
+import textwrap
 import warnings
 from collections import namedtuple
 from contextlib import nullcontext
@@ -23,6 +25,7 @@ import nnsight
 from nnsight.intervention.interleaver import Event, Mediator, Pending
 from nnsight.modeling.vllm import store
 from nnsight.modeling.vllm import vectorized as vectorized_module
+from nnsight.modeling.vllm.form import outside_form
 from nnsight.modeling.vllm.pp import PPModuleMap
 from nnsight.modeling.vllm.pp_interleaver import PPInterleaver
 from nnsight.modeling.vllm.pp_transport import Kept
@@ -134,7 +137,6 @@ ACCEPTED = {
         "late[-1:] = torch.where(score.unsqueeze(-1) > 0, steered, late[-1:])\n"
         "log.append(score)"
     ),
-    "step_number": loop("h[:] += (step >= 1) * 1.0 * step * direction"),
     "prefill_readout": H + "last = nnsight.save(h[-1].clone())\nmean = nnsight.save(h.float().mean(dim=0))\n",
     "harvest": "acts = nnsight.save([(model.decoder_blocks[i].output * 2).cpu() for i in range(4)])\n",
     "save_dict_and_token_count": loop("x = nnsight.save({'last': h[-1].clone(), 'tokens': h.shape[0] * 1})"),
@@ -146,7 +148,12 @@ ACCEPTED = {
     "list_saved_inside_the_loop": loop("xs = nnsight.save([h[-1].clone()])"),
     "sae_topk_readout": "top = nnsight.save(list())\n" + loop("acts = (h @ matrix).relu()\nt = acts.topk(3, dim=-1)\ntop.append(t)\nh[:] += (acts * (acts >= t.values[..., -1:])) @ matrix.T"),
     "head_reshape": loop(f"heads = h.reshape(h.shape[0], 2, {D // 2})\nheads[:, 0] = heads[:, 0] * 0.5\nh[:] = h.view(-1, 2, {D // 2}).flatten(1) + 1"),
-    "head_reshape_unpacked_shape": loop(f"h[:] = h.reshape(*h.shape[:-1], 2, {D // 2}).transpose(1, 2).reshape(h.size(0), -1)"),
+    "head_transpose_and_back": loop(f"h[:] = h.reshape(h.shape[0], 2, {D // 2}).transpose(1, 2).reshape(h.size(0), -1)"),
+    # `h[:, ::2][:, :4]` starts where `h[:, :4]` does and has its shape: the store still happens.
+    "store_from_an_overlapping_view": loop("h[:, :4] = h[:, ::2][:, :4]"),
+    "views_that_keep_the_tokens_first": loop(f"q, k = h.split({D // 2}, dim=-1)\nh[:] = torch.cat([k, q], -1) + h.unsqueeze(-1).squeeze(-1).narrow(1, 0, {D}) * h.reshape(h.shape[0], 2, {D // 2}).permute(0, 2, 1).transpose(1, 2).flatten(1)"),
+    # For one request, a conversion to the same dtype returns `h[-1]` itself and sees the write after it; to another dtype it is a copy.
+    "conversions_of_a_selection": "seen = nnsight.save(list())\n" + loop("same = h[-1].to(h.dtype)\nother = h[-1].double()\nh[:] += 1\nseen.append(same.clone())\nseen.append(other)"),
     "mean_ablation_keepdim": loop("h[:] = h - h.mean(dim=0, keepdim=True)"),
     "cosine_to_last_token_and_direction": "sims = nnsight.save(list())\n"
     + loop("sims.append(torch.nn.functional.cosine_similarity(h, h[-1], dim=-1))\nh[:] += torch.nn.functional.cosine_similarity(direction, h, dim=-1).unsqueeze(-1) * direction"),
@@ -159,10 +166,10 @@ ACCEPTED = {
 
 # Blocks outside the form: each is refused, with a message that names what.
 REFUSED = {
-    "python_if": (loop("if h[-1].sum() > 0:\n    h[:] += 1"), "A Python value of a request's data"),
-    "python_float": (loop("x = float(h[-1].sum())"), "A Python value of a request's data"),
-    "item_then_branch": (loop("if h[-1].sum().item() > 0:\n    h[:] += 1"), "A Python value of a request's data"),
-    "assert": (loop("assert torch.isfinite(h[-1]).all()"), "A Python value of a request's data"),
+    "python_if": (loop("if h[-1].sum() > 0:\n    h[:] += 1"), "A branch on a value that is not fixed for the edit"),
+    "python_float": (loop("x = float(h[-1].sum())"), "Calling `float`"),
+    "item_then_branch": (loop("if h[-1].sum().item() > 0:\n    h[:] += 1"), "A branch on a value that is not fixed for the edit"),
+    "assert": (loop("assert torch.isfinite(h[-1]).all()"), "A `Assert` statement"),
     "third_token": (loop("h[2] += direction"), "other than the first or the last"),
     "all_but_first": (loop("h[1:] += direction"), "other than the first or the last"),
     "boolean_mask": (loop("h[h > 1] = 1.0"), "Indexing a request's tokens with a value computed from them"),
@@ -173,38 +180,54 @@ REFUSED = {
     "forgot_keepdim": (loop("h[:] = h * h.norm(dim=-1)"), "different numbers of dimensions"),
     "constant_with_token_axis": (loop("h[:] = h + table"), "a token axis of its own"),
     "whole_block_call": (loop("h[:] = model.decoder_blocks[0](h)"), "not declared token-wise"),
-    "running_total": ("total = 0\n" + loop("total = total + h[-1]"), "Keeping `total` from one step to the next"),
-    "counter": ("n = 0\n" + loop("n += 1"), "Keeping `n` from one step to the next"),
-    "cached_constant": ("d = None\n" + loop("d = direction if d is None else d"), "Keeping `d` from one step to the next"),
-    "plain_list": ("xs = []\n" + loop("xs.append(1)"), "Keeping `xs` from one step to the next"),
-    "saved_list_read_back": ("xs = nnsight.save(list())\n" + loop("xs.append(h[-1])\ny = torch.stack(xs)"), "Reading a saved list back"),
-    "captured_tensor_written": (loop("table.add_(1.0)"), "Writing in place to `table`"),
+    "running_total": ("total = 0\n" + loop("total = total + h[-1]"), "Using `total`, bound above the step loop"),
+    "counter": ("n = 0\n" + loop("n += 1"), "An augmented assignment to a name"),
+    "cached_constant": ("d = None\n" + loop("d = direction if d is None else d"), "Using `d`, bound above the step loop"),
+    "plain_list": ("xs = []\n" + loop("xs.append(1)"), "Using `xs`, bound above the step loop"),
+    "saved_list_read_back": ("xs = nnsight.save(list())\n" + loop("xs.append(h[-1])\ny = torch.stack(xs)"), "Using `xs`, bound above the step loop"),
+    "captured_tensor_written": (loop("table.add_(1.0)"), "The in-place `.add_` on a value that is not a module's"),
     "read_above_the_loop": (H + "for step in tracer.all():\n    late = model.decoder_blocks[3].output\n    late[:] += h[-1]\n", "above the step loop"),
-    "step_range": ("for step in tracer.iter[:2]:\n    h = model.decoder_blocks[1].output\n", "A range of steps"),
+    "step_range": ("for step in tracer.iter[:2]:\n    h = model.decoder_blocks[1].output\n", "A `for` over a value that is not fixed for the edit"),
     "write_to_a_view_of_a_selection": (loop("x = h[-1][:3]\nx += 1"), "view of a selection"),
     # The tracer a block holds has the step loop only; every other entry point of nnsight is refused by default.
-    "cache": ("c = tracer.cache()\n" + loop("h[:] += 1"), "`tracer.cache`"),
-    "group_object": (loop("b = tracer.batch"), "`tracer.batch`"),
-    "stop": (loop("h[:] += 1\ntracer.stop()"), "`tracer.stop`"),
-    "model_level_loop": ("for step in model.all():\n    h = model.decoder_blocks[1].output\n    h[:] += 1\n", "A step loop other than"),
-    "with_form_of_the_loop": ("with tracer.all():\n    h = model.decoder_blocks[1].output\n", "The `with tracer.all():` form"),
+    "cache": ("c = tracer.cache()\n" + loop("h[:] += 1"), "Calling `.cache`"),
+    "group_object": (loop("b = tracer.batch"), "Using the tracer other than as"),
+    "stop": (loop("h[:] += 1\ntracer.stop()"), "Calling `.stop`"),
+    "model_level_loop": ("for step in model.all():\n    h = model.decoder_blocks[1].output\n    h[:] += 1\n", "A `for` over a value that is not fixed for the edit"),
+    "with_form_of_the_loop": ("with tracer.all():\n    h = model.decoder_blocks[1].output\n", "A `With` statement"),
     "replace_with_a_per_request_value": (loop("model.decoder_blocks[1].output = h[-1]"), "one entry per request"),
-    "running_total_over_a_callers_name": (loop("direction = direction + h[-1]"), "Keeping `direction`"),
+    "running_total_over_a_callers_name": (loop("direction = direction + h[-1]"), "Reading `direction` before binding it"),
     "out_keyword": (loop("torch.add(h, 1, out=table)"), "with out="),
     "constant_with_a_row_per_request_into_one_token": (loop("h[-1] = table[:3]"), "Storing a constant of shape (3, 8)"),
     "cat_with_a_constant": (loop("h[:] = torch.cat([h, table], dim=-1)"), "`cat` on a request's tokens"),
-    "saved_list_copied": ("xs = nnsight.save(list())\n" + loop("xs.append(h[-1])\nys = xs.copy()"), "Reading a saved list back"),
-    "saved_list_concatenated": ("xs = nnsight.save(list())\n" + loop("xs.append(h[-1])\nys = xs + []"), "Reading a saved list back"),
-    "dict_slot_written": ("stats = {'n': 0}\n" + loop("stats['n'] = stats['n'] + 1"), "Keeping `stats` from one step to the next"),
-    "caller_dict_slot_written": (loop("cfg['k'] = cfg['k'] * 2"), "Keeping `cfg` from one step to the next"),
-    "list_slot_written": ("acc = [0.0]\n" + loop("acc[0] = acc[0] + 1.0"), "Keeping `acc` from one step to the next"),
-    "object_attr_written": ("obj = SimpleNamespace(v=0.0)\n" + loop("obj.v = obj.v + 1.0"), "Keeping `obj` from one step to the next"),
-    "nested_global_write": ("t = 0.0\ndef bump():\n    global t\n    t = t + 1.0\n" + loop("bump()"), "Keeping `t` from one step to the next"),
+    "saved_list_copied": ("xs = nnsight.save(list())\n" + loop("xs.append(h[-1])\nys = xs.copy()"), "Calling `.copy`"),
+    "saved_list_concatenated": ("xs = nnsight.save(list())\n" + loop("xs.append(h[-1])\nys = xs + []"), "Using `xs`, bound above the step loop"),
+    "dict_slot_written": ("stats = {'n': 0}\n" + loop("stats['n'] = stats['n'] + 1"), "Using `stats`, bound above the step loop"),
+    "caller_dict_slot_written": (loop("cfg['k'] = cfg['k'] * 2"), "Writing into a value that is not a module's"),
+    "list_slot_written": ("acc = [0.0]\n" + loop("acc[0] = acc[0] + 1.0"), "Using `acc`, bound above the step loop"),
+    "object_attr_written": ("obj = SimpleNamespace(v=0.0)\n" + loop("obj.v = obj.v + 1.0"), "Calling `SimpleNamespace`"),
+    "nested_global_write": ("t = 0.0\ndef bump():\n    global t\n    t = t + 1.0\n" + loop("bump()"), "A `FunctionDef` statement"),
     "topk_over_tokens": (loop("h[:] = h.topk(1, dim=0).values"), "`topk` on a request's tokens"),
     "reshape_folding_tokens": (loop(f"x = h.reshape(-1, {2 * D})"), "`reshape` on a request's tokens"),
     "stack_before_the_tokens": (loop("x = torch.stack([h, h], dim=-3)"), "`stack` on a request's tokens"),
     "einsum_over_tokens": (loop("x = torch.einsum('td,td->d', h, h)"), "`einsum` on a request's tokens"),
+    # `step` is a tensor here and an int when the block runs once per request.
+    "step_number": (loop("h[:] += (step >= 1) * 1.0 * step * direction"), "Reading the step number"),
+    "unpacked_shape": (loop(f"h[:] = h.reshape(*h.shape[:-1], 2, {D // 2}).reshape(h.size(0), -1)"), "Unpacking arguments with `*`"),
+    # For one request `.contiguous()` of `h[:, ::2][-1]` copies, and of `h[-1]` returns it: which one depends on the layout.
+    "contiguous_of_a_selection": (loop("b = h[:, ::2][-1].contiguous()"), "`contiguous` of a selection of tokens"),
+    "view_before_the_tokens": (loop("x = h.unsqueeze(0)"), "`unsqueeze` on a request's tokens"),
+    "squeeze_without_a_dim": (loop("x = h.squeeze()"), "`squeeze` on a request's tokens"),
 }
+
+
+def source_check(monkeypatch, source):
+    """The source check's refusal of ``source`` as a block of ``model.edit()``, or ``None``, with the names `run` hands it."""
+    engine = Engine(monkeypatch)
+    node = ast.parse("with model.edit() as (tracer, edit):\n" + textwrap.indent(source, "    ")).body[0]
+    names = {"model": engine.model, "tracer": engine.tracer, **constants()}
+    frame = SimpleNamespace(f_globals={"torch": torch, "nnsight": nnsight}, f_locals=names, f_code=SimpleNamespace(co_filename="<edit>"))
+    return outside_form(node, frame)
 
 
 def constants():
@@ -223,6 +246,7 @@ def constants():
 @pytest.mark.parametrize("name", ACCEPTED)
 @pytest.mark.parametrize("schedule", [TOGETHER, STAGGERED], ids=["together", "staggered"])
 def test_an_accepted_block_gives_each_request_what_it_gets_alone(monkeypatch, name, schedule):
+    assert source_check(monkeypatch, ACCEPTED[name]) is None
     (ref_out, ref_saves, _), (out, saves, groups) = run(monkeypatch, ACCEPTED[name], schedule, **constants())
     assert_close(ref_out, out)
     assert_close(ref_saves, saves)
@@ -233,10 +257,15 @@ def test_an_accepted_block_gives_each_request_what_it_gets_alone(monkeypatch, na
 @torch.no_grad()
 @pytest.mark.parametrize("name", REFUSED)
 def test_a_block_outside_the_form_is_refused_and_says_why(monkeypatch, name):
+    # As at install: the source check first; a block it passes is left to the tensor rules of the vectorized run.
     source, message = REFUSED[name]
-    ((_, errors, _),) = run(monkeypatch, source, modes=(True,), expect_error=True, **constants())
-    for rid, messages in errors.items():
-        assert messages and message in messages[0] and "a vectorized edit does not accept it" in messages[0], (rid, messages)
+    refusal = source_check(monkeypatch, source)
+    if refusal is not None:
+        reasons = [refusal["message"]]
+    else:
+        ((_, errors, _),) = run(monkeypatch, source, modes=(True,), expect_error=True, **constants())
+        reasons = [messages[0] if messages else "" for messages in errors.values()]
+    assert reasons and all(message in reason and "a vectorized edit does not accept it" in reason for reason in reasons), reasons
 
 
 def test_a_module_value_that_is_not_one_row_per_token_is_refused():
@@ -251,7 +280,7 @@ def test_a_module_value_that_is_not_one_row_per_token_is_refused():
 
 
 @torch.no_grad()
-@pytest.mark.parametrize("name", ["token_norm_steering", "mean_norm_steering", "last_token", "monitor_with_where", "logit_lens", "step_number"])
+@pytest.mark.parametrize("name", ["token_norm_steering", "mean_norm_steering", "last_token", "monitor_with_where", "logit_lens"])
 def test_one_requests_tokens_do_not_reach_another_requests_results(monkeypatch, name):
     torch.manual_seed(5)
     inputs = [torch.randn(sum(n for _, n in spans), D) for spans in TOGETHER]
@@ -445,7 +474,6 @@ ROW_WISE_FLOAT = {
         for call in (x.std(0, correction=correction), x.var(correction=correction), x.var(0, keepdim=True, correction=correction))
     ),
     "one_number_per_token_std_var": lambda x, y, r: ((v := x[:, 0]).std(keepdim=True), v.var(0, True, True), v.std(0)),
-    "view_as_a_dtype_of_the_same_size": lambda x, y, r: x.view(torch.int32 if x.dtype is torch.float32 else torch.int16),
     "einsum_trace_scalar_and_implicit_capital": lambda x, y, r: (
         torch.einsum("tii->t", x[:, :4].reshape(-1, 2, 2)),
         torch.einsum("td,->td", x, r[0]),
@@ -501,6 +529,7 @@ REFUSED_ON_TOKENS = {
     "stack_before_the_tokens": lambda x: torch.stack([x, x]),
     "stack_before_the_tokens_negative": lambda x: torch.stack([x, x], dim=-3),
     "reshape_folding_pairs_of_tokens": lambda x: x.reshape(-1, 2 * D),
+    "view_as_another_dtype": lambda x: x.view(torch.int32),  # not in the list of views
     "reshape_splitting_a_token": lambda x: x.reshape(-1, D // 2),
     "reshape_by_a_computed_count": lambda x: x.reshape(x.shape[0] + 1, 2, D // 2),
     "reshape_with_two_inferred_sizes": lambda x: x.view(-1, -1, 2),
@@ -1215,14 +1244,14 @@ def test_every_place_nnsight_acts_for_the_running_block_has_a_decision():
 
 
 ACCEPTED_ON_TOKENS = [
-    'abs', 'acos', 'acosh', 'add', 'all', 'amax', 'amin', 'aminmax', 'angle', 'any', 'argmax', 'argmin', 'argsort', 'asin', 'asinh', 'atan', 'atan2', 'atanh',
-    'bfloat16', 'bool', 'ceil', 'clamp', 'clamp_max', 'clamp_min', 'clip', 'clone', 'conj', 'conj_physical', 'contiguous', 'copysign', 'cos', 'cosh',
-    'count_nonzero', 'cpu', 'deg2rad', 'dequantize', 'detach', 'digamma', 'div', 'double', 'eq', 'erf', 'erfc', 'erfinv', 'exp', 'exp2', 'expm1',
+    'abs', 'acos', 'acosh', 'add', 'all', 'amax', 'amin', 'angle', 'any', 'argmax', 'argmin', 'argsort', 'asin', 'asinh', 'atan', 'atan2', 'atanh',
+    'bfloat16', 'bool', 'ceil', 'chunk', 'clamp', 'clamp_max', 'clamp_min', 'clip', 'clone', 'conj_physical', 'contiguous', 'copysign', 'cos', 'cosh',
+    'count_nonzero', 'cpu', 'deg2rad', 'detach', 'digamma', 'div', 'double', 'eq', 'erf', 'erfc', 'erfinv', 'exp', 'exp2', 'expm1',
     'flatten', 'float', 'float_power', 'floor', 'floor_divide', 'fmax', 'fmin', 'fmod', 'frac', 'frexp', 'ge', 'gt', 'half', 'hardshrink', 'heaviside', 'hypot', 'i0',
-    'igamma', 'igammac', 'index', 'int', 'isfinite', 'isinf', 'isnan', 'isneginf', 'isposinf', 'ldexp', 'le', 'lgamma', 'log', 'log10', 'log1p',
+    'igamma', 'igammac', 'int', 'isfinite', 'isinf', 'isnan', 'isneginf', 'isposinf', 'ldexp', 'le', 'lgamma', 'log', 'log10', 'log1p',
     'log2', 'log_softmax', 'logaddexp', 'logaddexp2', 'logical_and', 'logical_not', 'logical_or', 'logical_xor', 'logit', 'logsumexp', 'long', 'lt',
-    'matmul', 'max', 'maximum', 'mean', 'median', 'min', 'minimum', 'module_load', 'mul', 'mvlgamma', 'nan_to_num', 'nansum', 'narrow', 'ne', 'neg',
-    'nextafter', 'norm', 'permute', 'polygamma', 'positive', 'pow', 'prod', 'rad2deg', 'reciprocal', 'relu', 'remainder', 'reshape', 'resolve_conj',
-    'resolve_neg', 'round', 'rsqrt', 'select', 'sgn', 'sigmoid', 'sign', 'signbit', 'sin', 'sinc', 'sinh', 'softmax', 'sort', 'sqrt', 'square', 'squeeze',
-    'std', 'sub', 'sum', 'tan', 'tanh', 'to', 'topk', 'true_divide', 'trunc', 'unfold', 'unsqueeze', 'var', 'view', 'xlogy',
+    'matmul', 'max', 'maximum', 'mean', 'median', 'min', 'minimum', 'mul', 'mvlgamma', 'nan_to_num', 'nanmean', 'nansum', 'narrow', 'ne', 'neg',
+    'nextafter', 'norm', 'permute', 'polygamma', 'positive', 'pow', 'prod', 'rad2deg', 'reciprocal', 'relu', 'remainder', 'reshape',
+    'round', 'rsqrt', 'select', 'sgn', 'sigmoid', 'sign', 'signbit', 'sin', 'sinc', 'sinh', 'softmax', 'sort', 'split', 'sqrt', 'square', 'squeeze',
+    'std', 'sub', 'sum', 'tan', 'tanh', 'to', 'topk', 'true_divide', 'trunc', 'unsqueeze', 'var', 'view', 'xlogy',
 ]
