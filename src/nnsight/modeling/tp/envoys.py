@@ -70,7 +70,7 @@ class TPEnvoy(Envoy):
 
     Inert on an unsharded model and on a one-rank mesh — `TPFragments` records
     a rule only for a module actually split — so this is a safe envoy class for
-    every ``Linear`` and ``Embedding`` in a tree that was loaded across ranks.
+    every module in a tree that was loaded across ranks.
     """
 
     def __call__(self, *args: Any, hook: bool = False, **kwargs: Any) -> Any:
@@ -116,17 +116,15 @@ class TPEnvoy(Envoy):
 
 
 def tp_envoys() -> dict:
-    """The ``envoys`` map pairing shardable module types with `TPEnvoy`.
+    """The ``envoys`` map giving every module `TPEnvoy`.
 
-    Keyed by type rather than by style because a style belongs to the *instance*
-    — the same ``nn.Linear`` class is ``colwise`` in one place and ``rowwise`` in
-    another — while the map is consulted per module as the tree is built.
-    `TPEnvoy` asks `TPFragments` which style its own path got.
+    A style belongs to the *instance*, and the sharded classes are not only
+    ``nn.Linear`` and ``nn.Embedding``: a ``sequence_parallel`` norm or a model's
+    own linear class that does not subclass ``nn.Linear`` is split too. `TPEnvoy`
+    asks `TPFragments` which style its own path got, and runs a module with none
+    (``(None, None)``) as a plain envoy with no collectives.
     """
-    return {
-        torch.nn.Linear: TPEnvoy,
-        torch.nn.Embedding: TPEnvoy,
-    }
+    return {torch.nn.Module: TPEnvoy}
 
 
 def wants_tensor_parallel(target: Any, load_kwargs: dict) -> bool:

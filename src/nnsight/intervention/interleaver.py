@@ -926,4 +926,10 @@ class Interleaver:
         # place they would tie the model to its own interleaver in a cycle.
         self.observers = {}
         self.batcher = None
+        # A program run arms the interleaver by hand (`_handing_off` in
+        # program/hf_executor.py); an exception raised into its thread from outside
+        # (a server killing a timed-out job) can skip that restore, so reset here too.
+        self.__dict__.pop("handle", None)
+        self.interleaving = False
+        self.busy = False
 

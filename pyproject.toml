@@ -32,6 +32,8 @@ dependencies = [
     "pydantic",
     "pyyaml",
     "cloudpickle",
+    # Programs: frozen IR structs and the pickle-free wire codec.
+    "msgspec",
     # HuggingFace models (TransformersModel, tokenizers, hub access). Unpinned:
     # only tensor parallelism needs a floor, and it checks for itself at load
     # (see `nnsight.modeling.tp.fragments.MINIMUM_TRANSFORMERS`) rather than

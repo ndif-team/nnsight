@@ -31,6 +31,9 @@ _SERVER_MODULES = {
     "einops",
     "peft",
     "nnsight",
+    # nnsight's own wire dependencies: program payloads decode with them.
+    "msgspec",
+    "zstandard",
 }
 
 
