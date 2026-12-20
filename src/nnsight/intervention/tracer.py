@@ -223,7 +223,7 @@ class InterleavingTracer(Tracer):
             modules: Envoys or path strings to capture; ``None`` captures every module.
             device: Device to move captured tensors to (default CPU); ``None`` leaves them.
             dtype: Optional dtype to cast captured floating-point tensors to;
-                integer and bool tensors (token ids, masks) keep their dtype.
+                other tensors (integer, bool, complex) keep their dtype.
             detach: Detach captured tensors from the autograd graph.
             include_output: Capture each module's output.
             include_inputs: Capture each module's inputs.

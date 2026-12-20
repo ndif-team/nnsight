@@ -848,25 +848,35 @@ class TestCache:
         assert torch.equal(cache.l1.output, cache["model.l1"].output)
 
     def test_dtype_casts_floating_tensors_and_keeps_token_ids(self):
-        # A cache cast to bfloat16 to save memory must not turn token ids into
-        # floats: bfloat16 holds integers exactly only up to 256.
-        class Embed(nn.Module):
+        # A cache cast to bfloat16 to save memory must not turn token ids or a
+        # mask into floats: bfloat16 holds integers exactly only up to 256.
+        class Masked(nn.Module):
             def __init__(self):
                 super().__init__()
                 self.emb = nn.Embedding(1000, 4)
 
-            def forward(self, ids):
-                return self.emb(ids)
+            def forward(self, ids, mask):
+                return self.emb(ids) * mask.unsqueeze(-1)
 
-        envoy = Envoy(Embed())
+        class Outer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.inner = Masked()
+
+            def forward(self, ids, mask):
+                return self.inner(ids, mask)
+
+        envoy = Envoy(Outer())
         ids = torch.tensor([[1, 257, 999]])
-        with envoy.trace(ids) as tracer:
+        mask = torch.tensor([[True, False, True]])
+        with envoy.trace(ids, mask) as tracer:
             cache = tracer.cache(dtype=torch.bfloat16, include_inputs=True)
 
-        captured = cache["model.emb"].inputs[0][0]
-        assert captured.dtype == torch.int64
-        assert torch.equal(captured, ids)
-        assert cache["model.emb"].output.dtype == torch.bfloat16
+        (got_ids, got_mask), _ = cache["model.inner"].inputs
+        assert got_ids.dtype == torch.int64
+        assert torch.equal(got_ids, ids)
+        assert got_mask.dtype == torch.bool
+        assert cache["model.inner"].output.dtype == torch.bfloat16
 
     # -- one Entry per visit, whatever the value is ------------------------
 
