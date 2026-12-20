@@ -847,6 +847,27 @@ class TestCache:
         assert torch.equal(cache.model.l1.output, cache["model.l1"].output)
         assert torch.equal(cache.l1.output, cache["model.l1"].output)
 
+    def test_dtype_casts_floating_tensors_and_keeps_token_ids(self):
+        # A cache cast to bfloat16 to save memory must not turn token ids into
+        # floats: bfloat16 holds integers exactly only up to 256.
+        class Embed(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.emb = nn.Embedding(1000, 4)
+
+            def forward(self, ids):
+                return self.emb(ids)
+
+        envoy = Envoy(Embed())
+        ids = torch.tensor([[1, 257, 999]])
+        with envoy.trace(ids) as tracer:
+            cache = tracer.cache(dtype=torch.bfloat16, include_inputs=True)
+
+        captured = cache["model.emb"].inputs[0][0]
+        assert captured.dtype == torch.int64
+        assert torch.equal(captured, ids)
+        assert cache["model.emb"].output.dtype == torch.bfloat16
+
     # -- one Entry per visit, whatever the value is ------------------------
 
     def test_repeated_module_records_one_entry_per_visit(self, x):

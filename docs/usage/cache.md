@@ -44,7 +44,7 @@ Renamed modules work in both path and tree access; see
 tracer.cache(
     modules=None,                 # None | list[Envoy | str]; None = every module
     device=torch.device("cpu"),   # where captures go; None leaves them in place
-    dtype=None,                   # optional cast
+    dtype=None,                   # optional cast of floating-point tensors
     detach=True,                  # cut captures off from autograd
     include_output=True,
     include_inputs=False,         # True adds .inputs / .input to each entry
