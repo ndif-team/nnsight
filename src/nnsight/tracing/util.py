@@ -22,6 +22,7 @@ inline:
 from __future__ import annotations
 
 import ctypes
+import inspect
 import os
 import sys
 import types
@@ -189,6 +190,9 @@ def push(frame: FrameType, variables: dict[str, Any]) -> None:
     results have to be copied back for assignments to be visible after the
     ``with`` statement.
 
+    A name the frame's function declares ``global`` is written to the module's
+    namespace instead.
+
     On Python < 3.13, ``frame.f_locals`` is a snapshot and updating it doesn't
     reach the interpreter's fast-locals array, so we call the C-API
     ``PyFrame_LocalsToFast`` to flush the change through. From 3.13 on,
@@ -206,6 +210,15 @@ def push(frame: FrameType, variables: dict[str, Any]) -> None:
         variables: Names and values to set on that frame.
     """
     target = frame.f_locals
+    code = frame.f_code
+    # A function assigns a name as a local, a closure variable, or a module
+    # variable it declared ``global``. Only the first two have a slot in its frame.
+    if isinstance(frame, FrameType) and code.co_flags & inspect.CO_OPTIMIZED:
+        local = {*code.co_varnames, *code.co_cellvars, *code.co_freevars}
+        declared = variables.keys() - local
+        if declared:
+            frame.f_globals.update({name: variables[name] for name in declared})
+            variables = {k: v for k, v in variables.items() if k in local}
     target.update(variables)
     # A block's own frame (an invoke body running under exec) has a Scope for its
     # locals, and dict.update bypasses Scope.__setitem__: mark what a nested trace
