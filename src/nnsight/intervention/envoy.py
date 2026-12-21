@@ -669,6 +669,41 @@ class Envoy:
         self._module.cuda(*args, **kwargs)
         return self
 
+    def train(self, mode: bool = True) -> Envoy:
+        """Set the wrapped module's training mode (in place); return this envoy."""
+        self._module.train(mode)
+        return self
+
+    def eval(self) -> Envoy:
+        """Put the wrapped module in evaluation mode (in place); return this envoy."""
+        self._module.eval()
+        return self
+
+    def requires_grad_(self, requires_grad: bool = True) -> Envoy:
+        """Set ``requires_grad`` on the module's parameters (in place); return this envoy."""
+        self._module.requires_grad_(requires_grad)
+        return self
+
+    def half(self) -> Envoy:
+        """Cast the module's floating-point parameters to ``float16``; return this envoy."""
+        self._module.half()
+        return self
+
+    def float(self) -> Envoy:
+        """Cast the module's floating-point parameters to ``float32``; return this envoy."""
+        self._module.float()
+        return self
+
+    def double(self) -> Envoy:
+        """Cast the module's floating-point parameters to ``float64``; return this envoy."""
+        self._module.double()
+        return self
+
+    def bfloat16(self) -> Envoy:
+        """Cast the module's floating-point parameters to ``bfloat16``; return this envoy."""
+        self._module.bfloat16()
+        return self
+
     @property
     def device(self) -> torch.device | None:
         """The device of the module's first parameter, or ``None`` if it has none."""
