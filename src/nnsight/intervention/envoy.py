@@ -890,16 +890,10 @@ class Envoy:
         module = self.__dict__.get("_module")
         if isinstance(value, torch.nn.Module) and not name.startswith("_"):
             self._add_envoy(name, value)
-        elif (
-            module is not None
-            and not name.startswith("_")
-            and name not in self.__dict__
-            and not hasattr(type(self), name)
-            and (isinstance(value, torch.nn.Parameter) or hasattr(module, name))
-        ):
-            # A read of this name falls through to the module, so the write does
-            # too: kept on the envoy it would shadow what the forward reads. A new
-            # parameter is registered on the module the same way.
+        elif not name.startswith("_") and not hasattr(type(self), name) and hasattr(module, name):
+            # A public name the module has is the module's: kept on the envoy it
+            # would shadow what the forward reads. A name the envoy class defines
+            # (`output`, `input`) keeps its own setter.
             setattr(module, name, value)
         else:
             object.__setattr__(self, name, value)

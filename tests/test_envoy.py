@@ -229,12 +229,6 @@ class TestSetattr:
         assert scaled(torch.ones(4)).sum() == 0
         assert "scale" in scaled._buffers
 
-    def test_a_new_parameter_is_registered_on_the_module(self, envoy, module):
-        extra = nn.Parameter(torch.zeros(3))
-        envoy.extra = extra
-        assert module.extra is extra
-        assert extra in list(module.parameters())
-
     def test_a_plain_attribute_the_module_has_reaches_the_module(self, envoy, module):
         envoy.head.training = False
         assert module.head.training is False
