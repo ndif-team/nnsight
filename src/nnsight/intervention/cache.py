@@ -189,7 +189,11 @@ class Cache:
             value = apply(
                 value,
                 lambda t: t.to(
-                    device=self.device, dtype=self.dtype, non_blocking=self.non_blocking
+                    device=self.device,
+                    # Only floating-point tensors take the cast: token ids and
+                    # masks keep their dtype, and so their values.
+                    dtype=self.dtype if t.is_floating_point() else None,
+                    non_blocking=self.non_blocking,
                 ),
                 torch.Tensor,
             )
