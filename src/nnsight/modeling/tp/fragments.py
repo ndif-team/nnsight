@@ -642,6 +642,11 @@ class TPFragments(Fragments):
         style = plan.get(envoy.path[len(root) + 1 :])
         return None if style is None else (style, mesh)
 
+    @property
+    def mesh(self) -> Any:
+        """The tp submesh the model's collectives run on; ``None`` before a sharded root is seen."""
+        return None if self._plan is None else self._plan[2]
+
     def style_at(self, path: str) -> "tuple[str | None, Any]":
         """The parallel style and mesh recorded for the module at ``path``.
 
