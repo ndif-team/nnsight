@@ -235,6 +235,12 @@ class TestSetattr:
         assert module.extra is extra
         assert extra in list(module.parameters())
 
+    def test_a_plain_attribute_the_module_has_reaches_the_module(self, envoy, module):
+        envoy.head.training = False
+        assert module.head.training is False
+        envoy.label = "tag"
+        assert not hasattr(module, "label")
+
     def test_a_plain_tensor_for_a_parameter_name_is_torchs_error(self, envoy):
         with pytest.raises(TypeError, match="cannot assign"):
             envoy.head.weight = torch.zeros(8, 8)
