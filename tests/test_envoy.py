@@ -816,6 +816,10 @@ class TestChainingMethods:
             assert getattr(envoy, method)() is envoy
             assert all(p.dtype == dtype for p in module.parameters())
 
+    def test_any_method_that_returns_the_module_returns_the_envoy(self, envoy, module):
+        assert envoy.apply(lambda m: None) is envoy
+        assert envoy.get_submodule("head") is module.head
+
     def test_a_chained_envoy_still_traces(self):
         envoy = Envoy(nn.Sequential(nn.Linear(4, 4)))
         with envoy.eval().requires_grad_(False).trace(torch.ones(1, 4)):
