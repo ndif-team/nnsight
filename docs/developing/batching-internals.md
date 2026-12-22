@@ -82,6 +82,13 @@ that marker to tell a batch slice from a user-made view: the slice isn't in the 
 graph (the model runs on the full batch), so the hook redirects to the
 storage-owning base that is (`intervention/backward.py`).
 
+The slice is a view, so an in-place edit of it (`out[:] = 0`) edits the tensor the
+model holds. A layout whose rows no single view covers has to serve a copy instead:
+its `_narrow_tensor` appends `(parts, copy)` to `self.copies`, `parts` being the
+views the copy concatenates, and `narrow` starts the list afresh. `Mediator.handle`
+passes that list to `Batcher.write_back` once the worker moves on, which repeats an
+in-place edit of the copy on the model's tensor.
+
 ### widen — splicing a block's edit back into the batch
 
 `Batcher.widen(full, group, edited)` (`batching.py`) walks `full` and `edited` in

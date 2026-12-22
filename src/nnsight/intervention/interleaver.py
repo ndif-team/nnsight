@@ -503,7 +503,12 @@ class Mediator:
                 self.iteration = None
             if pending.event is Event.VALUE:  # serve this worker only its rows
                 served = value if batcher is None else batcher.narrow(value, self.batch_group)
+                # Taken before the switch: a module the worker calls itself can serve
+                # another worker, and that read replaces the batcher's list.
+                copies = None if batcher is None else batcher.copies
                 self.pending = self.switch(served)
+                if copies:
+                    batcher.write_back(copies)
             elif pending.event is Event.SWAP:  # splice its edit back into the batch
                 if batcher is None:
                     value = pending.value
