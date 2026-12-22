@@ -76,20 +76,35 @@ def _grad_property(
         # in the graph), recover exactly this view's elements from the base gradient
         # by its own strided geometry, and splice any edit back. Using the base (not a
         # stored parent tensor) keeps the marked view cheap to serialize.
+        #
+        # That geometry only addresses the right elements in memory laid out like the
+        # base, and autograd promises nothing about a gradient's layout: a transpose
+        # hands back transposed strides, a sum an expanded scalar, a cat a slice of a
+        # larger gradient. So a gradient whose strides differ is copied into the
+        # base's before it is sliced.
         if getattr(tensor, "_nnsight_batch", False) and tensor._base is not None:
             base = tensor._base
-            geometry = (tensor.shape, tensor.stride(), tensor.storage_offset())
+            base_shape, base_stride = base.shape, base.stride()
+            shape, stride = tensor.shape, tensor.stride()
+            offset = tensor.storage_offset() - base.storage_offset()
+
+            def rows(grad: torch.Tensor) -> torch.Tensor:
+                return grad.as_strided(shape, stride, grad.storage_offset() + offset)
 
             def hook(grad: torch.Tensor) -> torch.Tensor:
                 try:
-                    sliced = grad.as_strided(*geometry)
+                    if grad.stride() != base_stride:
+                        grad = torch.empty_strided(
+                            base_shape, base_stride, dtype=grad.dtype, device=grad.device
+                        ).copy_(grad)
+                    sliced = rows(grad)
                     served = interleaver.handle(f"{location}.grad", sliced)
                     # A pure read returns the slice unchanged; an edit (swap) returns
                     # a new tensor to write back into the base gradient.
                     if served is sliced:
                         return grad
                     updated = grad.clone()
-                    updated.as_strided(*geometry).copy_(served)
+                    rows(updated).copy_(served)
                     return updated
                 finally:
                     handle.remove()
