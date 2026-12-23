@@ -519,7 +519,9 @@ def make_op(locate: Callable[[], tuple]) -> Callable:
     brackets the call via `run_op` under ``{path}.{location}``.
     """
 
-    def op(location: str, fn: Callable, *args: Any, **kwargs: Any) -> Any:
+    # Positional-only: the call's own keywords ride in ``kwargs``, and one named
+    # ``fn`` or ``location`` must not collide with the wrapper's parameters.
+    def op(location: str, fn: Callable, /, *args: Any, **kwargs: Any) -> Any:
         interleaver, path = locate()
         if interleaver is None:
             return fn(*args, **kwargs)
