@@ -222,6 +222,15 @@ class Rooted(nn.Module):
         return x[0].exp() + (x * 2).sum()
 
 
+def _transform(x, fn=None, location=None):
+    return x if fn is None else fn(x)
+
+
+class Keyworded(nn.Module):
+    def forward(self, x):
+        return _transform(x, fn=torch.relu, location=0)
+
+
 @pytest.fixture
 def x():
     return torch.randn(2, 8)
@@ -398,6 +407,17 @@ class TestCapture:
             captured["fc2_out"] = envoy.fc2.output
         assert torch.allclose(captured["relu"], torch.relu(model.fc1(x)))
         assert torch.allclose(captured["fc2_out"], model(x))
+
+    def test_call_with_fn_and_location_keywords(self, x):
+        # The call's own keywords pass through the op wrapper, whatever their names.
+        model = Keyworded()
+        envoy = Envoy(model)
+        with envoy.trace(x):
+            kwargs = nnsight.save(envoy.source._transform_0.inputs[1])
+            captured = nnsight.save(envoy.source._transform_0.output)
+        assert torch.allclose(captured, torch.relu(x))
+        assert kwargs == {"fn": torch.relu, "location": 0}
+        assert torch.allclose(model(x), torch.relu(x))  # and outside a trace
 
     def test_out_of_order_source_request_raises(self, x):
         envoy = Envoy(MLP())
