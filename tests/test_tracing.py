@@ -97,7 +97,7 @@ class TestParseBlock:
         assert node.body[0].lineno == 3
 
     def test_deeply_indented_block(self):
-        # Dedenting has to bring an arbitrarily-indented block to column 0.
+        # An arbitrarily-indented block has to parse on its own.
         src = (
             "if a:\n"
             "    if b:\n"
@@ -129,6 +129,15 @@ class TestParseBlock:
         src = "with ctx:\n    x = 1\n# done\ny = 2\n"
         node = self._with(src, 1)
         assert [s.lineno for s in node.body] == [2]
+
+    def test_multiline_string_keeps_its_indentation(self):
+        # The leading spaces of a string's continuation lines are part of its
+        # value, however far the block itself is indented.
+        with Tracer():
+            text = save("""first
+    second
+                    third""")
+        assert text == "first\n    second\n                    third"
 
     def test_parse_falls_back_to_whole_file(self, monkeypatch):
         # When the slice can't isolate the block, parse() still finds it by parsing

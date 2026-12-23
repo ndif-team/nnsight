@@ -109,8 +109,9 @@ once and cached in `SOURCES`. It handles three contexts:
 the line the tracer's own item starts on from 3.12, which in a parenthesized or
 backslash-continued header sits below the `with`. It first tries `_parse_block`
 (`tracer.py`), which slices just the block out by indentation and bracket depth,
-dedents it, parses it, and shifts line numbers back; an unparseable slice falls
-back to parsing the whole file. The one dangerous error is a slice that ends early
+parses it (under an `if 1:` when indented, so multi-line strings keep their
+whitespace), and shifts line numbers back; an unparseable slice falls back to
+parsing the whole file. The one dangerous error is a slice that ends early
 yet still parses (a `with` missing part of its body), which is why blank lines and
 comments never end the slice. `parse` returns `None` if there is no `with` at that
 line.
