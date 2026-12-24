@@ -41,8 +41,11 @@ unless the client declared `taps`. Then graphs are on and the worker's interleav
 `VLLMInterleaver` (`interleaver.py`): at each tap it registers its own `handle`
 with vLLM's breakable graph capture (`add_eager`), so the handoff is replayed
 with the graph. Only piecewise graphs are breakable, so `_load` defaults a tapped
-engine to `cudagraph_mode="PIECEWISE"` and `capture_model` refuses one whose
-resolved mode has full graphs. The tap set reaches the worker in
+engine to `cudagraph_mode="FULL_AND_PIECEWISE"` and the runner chooses per step
+(`_choose_graph`, before vLLM's dispatch): a full graph only when no scheduled
+request runs nnsight, the breakable graph otherwise, and no graph when a request
+carries `extra_args["nnsight_eager"]`; then `VLLMInterleaver.untapped` names the
+workers served off the taps. The tap set reaches the worker in
 `vllm_config.additional_config["nnsight_taps"]`; an edit at a tap is copied back
 into the recording's tensor, since the callable's return is discarded.
 

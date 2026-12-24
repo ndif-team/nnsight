@@ -808,12 +808,12 @@ What changes under graphs, and why:
   `RuntimeError: Engine core initialization failed`, and the message that names the ops the forward
   *does* have is in the EngineCore subprocess's output above it (see [When the engine builds, or
   does not](#when-the-engine-builds-or-does-not)). Ops inside a fused kernel are still not locations.
-- **Only taps are reachable.** A location you didn't declare is never visited by a replayed step, so a block that reads one parks until the request ends and the request's error says `'...' is not a tap on this engine`. Declare it, or drop `taps` for the eager engine. `model.taps` lists the resolved set after dispatch. Keep the set small: each tap splits the graph, and a break at every module would cost what replay bought.
+- **Only taps are reachable.** A location you didn't declare is never visited by a replayed step, so a block that reads one parks until the request ends and the request's error says `'...' is not a tap on this engine`. Declare it, pass `eager=True` on that trace, invoke or `generate` (below), or drop `taps` for the eager engine. `model.taps` lists the resolved set after dispatch. Keep the set small: each tap splits the graph, and a break at every module would cost what replay bought.
 - **Edits land in place.** The next kernel reads the tap's tensor from a fixed address, so an in-place edit (`output[0][:] += v`, `output[0][:, i] = 0`) is exactly right and a replacement (`output = t`) is copied back into that memory, so it has to keep the rows it
   replaces — see [Replacing a value](#replacing-a-value-keeps-its-rows).
 - **A kept read is its own step's.** The graph's memory at a tap is rewritten next step, and the value served is a copy of it, so entries appended under `tracer.iter` each hold their step's values. See [A read is a copy, written back](#a-read-is-a-copy-written-back).
 - **`torch.compile` is off.** Breakable graphs keep replay and drop the compiled path; that is most of the throughput, not all of it. The flag is process-wide, so one process holds either graph engines or compiled ones.
-- **The graphs are piecewise.** A tapped engine sets `cudagraph_mode="PIECEWISE"`, since a tap is a break in a piecewise graph and a full graph has none. A `compilation_config` of your own that asks for full graphs is refused while the engine builds.
+- **Each step picks its graph.** A tapped engine records full and breakable piecewise graphs (`cudagraph_mode="FULL_AND_PIECEWISE"`). A full graph has no taps in it, so it runs only steps where no request runs nnsight (no trace, no installed edit it selects). Any other step replays the breakable graph. A step with a request that asked for `eager=True` runs with no graph, and only that request's blocks are served the locations off the taps; another request in the same step that reads one gets the error above.
 
 ## A read is a copy, written back
 

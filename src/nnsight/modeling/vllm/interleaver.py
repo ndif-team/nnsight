@@ -95,6 +95,8 @@ class VLLMInterleaver(Interleaver):
     def __init__(self, taps: Iterable[str] = (), **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.taps = frozenset(taps)
+        #: Ids of the workers served off the taps this step: an eager step's ``eager=True`` requests'.
+        self.untapped: frozenset[int] = frozenset()
         # A module's controller hands off ``{path}.skip`` just before its body and
         # ``{path}.output`` just after (`Controller.__call__`), which is where the
         # callables around a kernel tap's body are recorded.
@@ -201,7 +203,9 @@ class VLLMInterleaver(Interleaver):
         """
         while self._running:
             kernel.pop(self._running.pop())
-        if output is not None and output not in self.taps and self.interleaving:
+        # On a step serving `untapped` workers the visit goes on to the base
+        # handoff, which counts it.
+        if output is not None and output not in self.taps and self.interleaving and not self.untapped:
             self.counts[output] = self.counts.get(output, 0) + 1
 
     def handle(self, provider: str, value: Any) -> Any:
@@ -228,11 +232,12 @@ class VLLMInterleaver(Interleaver):
                 live = _weak(value)
                 capture.add_eager(lambda: self.replay(provider, live))
                 return value
-        elif self.taps and provider.rsplit(".", 1)[-1] in ("input", "output", "skip"):
+        elif self._off_taps(provider) and not self.untapped:
             # A module location that is not a tap. A replayed graph never reaches
             # it — but a prompt too long for any graph runs eagerly through here,
             # and would be served on that step and not the next. Skipped either
             # way, so what a tapped engine serves does not depend on prompt length.
+            # An eager step serves it to the `eager=True` requests alone (`_ready`).
             return value
         # A visit that a worker or cache reads is served from one copy, so a kept
         # read holds what was computed rather than what vLLM's in-place kernels
@@ -250,6 +255,17 @@ class VLLMInterleaver(Interleaver):
             _copy_into(value, private)
             return value
         return super().handle(provider, value)
+
+    def _off_taps(self, provider: str) -> bool:
+        """Whether ``provider`` is a module location this tapped engine has no tap at."""
+        return bool(self.taps) and provider not in self.taps and provider.rsplit(".", 1)[-1] in ("input", "output", "skip", "kernel")
+
+    def _ready(self, provider: str) -> list:
+        """The workers parked on this visit; off the taps, only those of ``eager=True`` requests."""
+        ready = super()._ready(provider)
+        if self._off_taps(provider):
+            ready = [mediator for mediator in ready if id(mediator) in self.untapped]
+        return ready
 
     def replay(self, location: str, live: Any, handle: Any = None) -> None:
         """Serve ``location`` from a replayed graph: `handle`, then land any edit in place.

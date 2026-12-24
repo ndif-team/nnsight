@@ -443,10 +443,13 @@ class VLLM(Remotable):
             # The flag is read by the worker processes, which inherit the environment.
             os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "1"
             # Breakable graphs are piecewise ones: a full graph is an ordinary
-            # recording that no tap is registered in. A caller's own setting wins.
+            # recording that no tap is registered in. Both are recorded, and the
+            # runner picks per step: a full graph only for a step where no
+            # request runs nnsight (`NNsightGPUModelRunner._choose_graph`). A
+            # caller's own setting wins.
             compilation = kwargs.setdefault("compilation_config", {})
             if isinstance(compilation, dict):
-                compilation.setdefault("cudagraph_mode", "PIECEWISE")
+                compilation.setdefault("cudagraph_mode", "FULL_AND_PIECEWISE")
             kwargs["additional_config"] = {
                 **(kwargs.get("additional_config") or {}),
                 "nnsight_taps": list(self.taps),
@@ -597,13 +600,18 @@ class VLLM(Remotable):
             # Which installed edits this request runs — nnsight's, not a sampling
             # setting; it rides `extra_args` (see `_attach_mediators`).
             edits = kwargs.pop("edits", None)
+            eager = kwargs.pop("eager", None)
             param = SamplingParams(**kwargs)
             # Which settings this invoke named, for `_attach_mediators` to leave
             # alone. Recorded rather than inferred: the value a caller passed
             # cannot be told from the one it would have had by default, and half
             # of vLLM's defaults are the obvious thing to type.
-            param.nnsight_named = frozenset(kwargs) | named_adapter | ({"edits"} if edits is not None else set())
+            param.nnsight_named = (
+                frozenset(kwargs) | named_adapter
+                | ({"edits"} if edits is not None else set()) | ({"eager"} if eager is not None else set())
+            )
             param.nnsight_edits = self._edit_names(edits)
+            param.nnsight_eager = bool(eager)
             params.append(param)
 
         return (prompts, params, lora_requests), {}
@@ -1196,9 +1204,12 @@ class VLLM(Remotable):
         # field a trace's block does, so the worker reads it the same way.
         edits = self._edit_names(kwargs.pop("edits", None))
         self._check_edit_names(edits)
+        eager = kwargs.pop("eager", False)
         params = SamplingParams(**kwargs)
         if edits is not None:
             params.extra_args = {**(params.extra_args or {}), "nnsight_edits": edits}
+        if eager:
+            params.extra_args = {**(params.extra_args or {}), "nnsight_eager": True}
 
         prompts = inputs[0] if len(inputs) == 1 else list(inputs)
         if self._async_engine:
@@ -1481,6 +1492,9 @@ class VLLM(Remotable):
         # the check below and rides `extra_args` beside the block.
         kwargs = dict(kwargs)
         trace_edits = self._edit_names(kwargs.pop("edits", None))
+        # `eager=True`: this request's steps run with no CUDA graph on a tapped
+        # engine, so it is served every location (see `_choose_graph`).
+        trace_eager = bool(kwargs.pop("eager", False))
         trace_adapter = kwargs.pop("lora_request", None)
         self._check_edit_names(trace_edits)
         for param in params:
@@ -1505,6 +1519,8 @@ class VLLM(Remotable):
             edits = getattr(param, "nnsight_edits", None) if "edits" in named else trace_edits
             if edits is not None:
                 param.extra_args["nnsight_edits"] = edits
+            if (param.nnsight_eager if "eager" in named else trace_eager):
+                param.extra_args["nnsight_eager"] = True
             # A prefix-cached token is served from the KV cache without a forward
             # pass, so no hook fires for it and the intervention silently sees a
             # short activation — the trace reads only the tokens that were

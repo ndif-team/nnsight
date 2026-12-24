@@ -75,7 +75,7 @@ class Request:
 
     __slots__ = (
         "id", "stem", "engine_id", "index", "mediator", "copies", "harvested", "error", "eos", "groups", "shelf",
-        "tracked", "target", "failed",
+        "tracked", "target", "failed", "eager",
     )
 
     def __init__(self, request_id: str) -> None:
@@ -101,6 +101,9 @@ class Request:
         self.groups: list[str] = []
         self.shelf: dict[str, dict] = {}
         self.tracked, self.target, self.failed = False, None, False
+        # Asked for eager steps (``eager=True``): on a tapped engine its steps
+        # run with no CUDA graph and its workers are served every location.
+        self.eager = False
 
     def __repr__(self) -> str:
         return self.id
@@ -368,6 +371,7 @@ class Requests:
                 except Exception as exception:
                     request.error = capture_exception(exception)
             # Where its exports go when it ends (`store.settle`).
+            request.eager = bool(extra_args.get("nnsight_eager"))
             request.tracked = "nnsight_export" in extra_args
             request.target = extra_args.get("nnsight_export")
             for mediator in request.workers():
@@ -779,6 +783,9 @@ class NNsightSampler(Sampler):
 class NNsightGPUModelRunner(GPUModelRunner):
     """A vLLM model runner that interleaves interventions with the forward."""
 
+    #: The graph this step must run in on a tapped engine (see `_choose_graph`); ``None`` leaves it to vLLM.
+    _step_graph: Any = None
+
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         super().load_model(*args, **kwargs)
 
@@ -1061,20 +1068,82 @@ class NNsightGPUModelRunner(GPUModelRunner):
         the forward outside any step — so open the interleaver (with no workers)
         for the recording, which is what lets `VLLMInterleaver.handle` register
         each tap's replay into the graph.
+
+        A full graph has no tap in it, so on a tapped engine it runs only the
+        steps where no request runs nnsight; `_step_graph` keeps the others off it.
         """
         interleaver = self.nnsight_model.interleaver
-        mode = self.cudagraph_manager.cudagraph_mode
-        if interleaver.taps and mode.has_full_cudagraphs():
-            raise ValueError(
-                f"cudagraph_mode={mode.name} records full CUDA graphs, which no tap "
-                "can be registered in, so the steps they run would serve none. "
-                "Drop it from compilation_config (a tapped engine defaults to "
-                "PIECEWISE), or drop `taps` for the eager engine."
-            )
+        if interleaver.taps:
+            self._route_graphs()
         with interleaver:
             # No workers, but the handoff must run: it is what registers the taps.
             interleaver.busy = True
             return super().capture_model(**kwargs)
+
+    def _route_graphs(self) -> None:
+        """Have vLLM's choice of graph for a step follow `_step_graph`.
+
+        vLLM picks the step's graph from the batch's shape, a full graph first
+        where one was recorded. ``PIECEWISE`` takes the breakable graph for the
+        same shape instead, which replays the taps; ``NONE`` runs the step
+        eagerly, as vLLM does for a step larger than any graph.
+        """
+        from vllm.config import CUDAGraphMode
+        from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, _is_compatible
+
+        manager = self.cudagraph_manager
+        dispatch = manager.dispatch
+
+        def routed(num_reqs, num_tokens, uniform_token_count, num_active_loras, max_query_len=None, num_ubatches=1):
+            desc = dispatch(num_reqs, num_tokens, uniform_token_count, num_active_loras, max_query_len, num_ubatches)
+            graph = self._step_graph
+            if graph is None or desc.cg_mode == CUDAGraphMode.NONE:
+                return desc
+            if graph == CUDAGraphMode.PIECEWISE:
+                if desc.cg_mode == CUDAGraphMode.PIECEWISE:
+                    return desc
+                # ponytail: reads vLLM 0.33's candidate table; re-check on a vLLM bump.
+                for candidate in manager._candidates.get((num_tokens, desc.num_active_loras), ()):
+                    if candidate.cg_mode == CUDAGraphMode.PIECEWISE and _is_compatible(
+                        candidate, num_reqs, num_tokens, uniform_token_count,
+                        desc.num_active_loras, max_query_len, num_ubatches,
+                    ):
+                        return candidate
+            # No breakable graph for this shape, or the step asked for none.
+            return BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE, num_tokens=num_tokens, num_reqs=num_reqs,
+                num_active_loras=desc.num_active_loras, num_ubatches=num_ubatches,
+            )
+
+        manager.dispatch = routed
+
+    def _choose_graph(self, scheduler_output: "SchedulerOutput") -> None:
+        """Set `_step_graph` for this step on a tapped engine, from the requests it runs.
+
+        A request asking for ``eager`` makes the step eager, and its workers alone
+        are served locations off the taps (`VLLMInterleaver.untapped`). Any other
+        nnsight work keeps the step off a full graph. A step of plain requests
+        is left to vLLM. Every rank reads the same scheduler output, so every
+        rank chooses alike.
+        """
+        from vllm.config import CUDAGraphMode
+
+        interleaver = self.nnsight_model.interleaver
+        interleaver.untapped = frozenset()
+        self._step_graph = None
+        if not interleaver.taps:
+            return
+        requests = self.nnsight_requests
+        # vLLM picks the graph before it lays out the batch (where `prepare_inputs`
+        # takes the new requests), so take them now; taking them again is a no-op.
+        requests.add(scheduler_output.scheduled_new_reqs, self.nnsight_persistent_objects)
+        running = [requests.requests[req] for req in scheduler_output.num_scheduled_tokens if req in requests.requests]
+        eager = [request for request in running if request.eager]
+        if eager:
+            self._step_graph = CUDAGraphMode.NONE
+            interleaver.untapped = frozenset(id(worker) for request in eager for worker in request.workers())
+        elif any(request.mediator is not None or request.copies or request.groups for request in running):
+            self._step_graph = CUDAGraphMode.PIECEWISE
 
     def prepare_inputs(self, scheduler_output: "SchedulerOutput", *args: Any, **kwargs: Any) -> "InputBatch":
         batch = super().prepare_inputs(scheduler_output, *args, **kwargs)
@@ -1097,6 +1166,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
             self.nnsight_requests.harvest(scheduler_output.finished_req_ids)
         # Every tensor-parallel rank runs this once per step (see `begin_step`).
         begin_step()
+        self._choose_graph(scheduler_output)
 
         # The worker runs each block directly as a mediator greenlet, with no Tracer
         # to open a trace scope, so a block's `.save()` would see no trace and raise.

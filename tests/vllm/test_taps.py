@@ -103,6 +103,36 @@ def test_untapped_location_is_named(vllm_gpt2_taps, ET_prompt):
 
 
 @torch.no_grad()
+def test_eager_request_reads_untapped_locations(vllm_gpt2_taps, vllm_gpt2, MSG_prompt):
+    # `eager=True` runs the request's steps with no CUDA graph, so a location
+    # off the taps is served on every step, prefill and decode alike.
+    with vllm_gpt2_taps.trace(MSG_prompt, temperature=0.0, top_p=1, max_tokens=3, eager=True) as tracer:
+        tapped = list().save()
+        for _ in tracer.iter[:3]:
+            tapped.append(vllm_gpt2_taps.transformer.h[8].mlp.output.clone())
+    with vllm_gpt2.trace(MSG_prompt, temperature=0.0, top_p=1, max_tokens=3) as tracer:
+        eager = list().save()
+        for _ in tracer.iter[:3]:
+            eager.append(vllm_gpt2.transformer.h[8].mlp.output.clone())
+
+    assert len(tapped) == 3
+    for a, b in zip(tapped, eager):
+        assert torch.allclose(a.float(), b.float(), atol=1e-2, rtol=1e-2)
+
+
+@torch.no_grad()
+def test_untapped_location_is_named_beside_an_eager_request(vllm_gpt2_taps, ET_prompt, MSG_prompt):
+    # The eager request's steps serve off the taps to its own block only; a
+    # request in the same step that did not ask is refused as on any other step.
+    with pytest.raises(RuntimeError, match="is not a tap on this engine"):
+        with vllm_gpt2_taps.trace(temperature=0.0, top_p=1) as tracer:
+            with tracer.invoke(ET_prompt, eager=True):
+                vllm_gpt2_taps.transformer.h[8].mlp.output.save()
+            with tracer.invoke(MSG_prompt):
+                vllm_gpt2_taps.transformer.h[8].mlp.output.save()
+
+
+@torch.no_grad()
 def test_untapped_kernel_site_is_named(vllm_gpt2_taps, ET_prompt):
     with pytest.raises(RuntimeError, match="is not a tap on this engine"):
         with vllm_gpt2_taps.trace(ET_prompt, temperature=0.0, top_p=1):
@@ -204,18 +234,6 @@ def test_source_tap_in_place_edit_lands(vllm_gpt2_source_taps, ET_prompt):
         edited = model.logits.clone().save()
 
     assert not torch.allclose(plain.float(), edited.float())
-
-
-def test_full_graphs_are_refused():
-    """A full graph records no tap, so the steps it runs would serve none: a load error."""
-    from nnsight.modeling.vllm import VLLM
-
-    if GPU_COUNT < 1:
-        pytest.skip("vLLM tests need a GPU")
-    with pytest.raises(Exception):
-        VLLM("gpt2", gpu_memory_utilization=0.1, dispatch=True,
-             taps=["transformer.h.*.output"],
-             compilation_config={"cudagraph_mode": "FULL_AND_PIECEWISE"})
 
 
 def test_source_tap_on_a_missing_op_is_refused():
