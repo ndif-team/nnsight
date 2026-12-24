@@ -105,6 +105,29 @@ with model.trace() as tracer:
 Tokenizer kwargs on an invoke apply to that invoke's tokenization (not the
 model): `tracer.invoke("word " * 50, truncation=True, max_length=4)`.
 
+### Forward keywords are the batch's, not an invoke's
+
+Everything that reaches the model does so in **one** forward call, so it takes one
+set of keywords. Keywords from every invoke are merged into that call and the last
+invoke to pass one decides it for every row:
+
+```python
+with model.trace() as tracer:
+    with tracer.invoke(P1, output_hidden_states=True):
+        ...
+    with tracer.invoke(P2, output_hidden_states=False):   # wins, for both rows
+        ...
+# UserWarning: Invokes disagree on the forward keyword 'output_hidden_states' ...
+```
+
+Disagreeing invokes warn; agreeing ones (and a keyword only one invoke passes) are
+quiet. Anything that has to differ per row belongs in that invoke's *input* rather
+than its keywords — passing `{"input_ids": ..., "attention_mask": ...}` as the
+invoke's positional input collates per row correctly, while
+`attention_mask=` as a keyword replaces the collated mask for the whole batch (on
+CUDA, usually as a device-side assert from somewhere inside the model). The same
+applies to generation parameters: `max_new_tokens` on an invoke is the batch's.
+
 ## Cross-invoke value sharing
 
 Invokes of one trace share the scope they were written in, so a name one invoke
@@ -191,6 +214,45 @@ with model.trace() as tracer:
 Rows sit in the batch in invoke **declaration** order: concatenating each
 invoke's saved activation in the order the invokes were written reproduces what an
 empty invoke sees.
+
+### Which values are scoped to your rows
+
+Scoping is decided by a value's **leading dimension**, not by where the value came
+from. A tensor is narrowed to the invoke's rows when its leading dim is the
+combined batch size, or a whole multiple of it. The multiple is what covers a model
+that folds tokens into the batch axis before a module — every transformers MoE
+block does, ahead of its router, so `mlp.gate.output` and `mlp.experts.input` are
+`(batch*seq, ...)` and an invoke owns `seq` of those rows for each row of batch it
+contributed. Values reached through `.source` below such a reshape are scoped the
+same way. A leading dim that is a multiple by *coincidence* — four experts against
+two invokes — is sliced too; the shape is all there is to go on.
+
+Anything else is handed to every invoke **whole**. That is correct for a value that
+is not batched at all (a causal mask, rotary `cos`/`sin`, a constant built inside
+the forward), and wrong for one that is batched along an axis nnsight cannot
+recognize: a time-major `(seq, batch, hidden)` activation, a vision tower's
+`(patches, hidden)`, a list of per-sequence tensors (containers are not split;
+only the tensors inside them are). For those, three things follow:
+
+- a **read** sees the whole batch rather than this invoke's part of it;
+- an **in-place edit** applies to every invoke;
+- a **replacement** replaces the whole value, for every invoke.
+
+Both writes warn, naming the location, its leading dim and the batch size:
+
+```
+UserWarning: An in-place edit to `model.visual.merger.output` applies to every
+invoke: its leading dimension (256) is neither the batch size (2) nor a multiple
+of it, so nnsight served the whole batch rather than this invoke's rows.
+```
+
+A read does **not** warn: from a shape alone a value that isn't batched is
+indistinguishable from one that is batched on an axis nnsight can't read, and most
+values in that state are the former. When the warning does fire, trace that input
+on its own — or, if the model's batch layout is genuinely a different shape, give
+it a `_batcher_class` that knows it (see
+[extending.md](extending.md#4-custom-batcher-for-non-standard-batch-layouts)),
+which is how diffusion's guidance doubling and vLLM's flat token axis are handled.
 
 ### Every invoke is padded to the whole batch's length
 
@@ -290,8 +352,9 @@ with model.generate(max_new_tokens=5, do_sample=False) as tracer:
 
 Everything an invoke reads is narrowed the same way: `.input`, `.output`,
 `tracer.result`, and a `tracer.cache(...)` opened inside the block all carry that
-invoke's rows alone. In a 1 + 2 row batch the two input invokes see
-`[1, seq, 768]` and `[2, seq, 768]`, and an empty invoke sees `[3, seq, 768]`.
+invoke's rows alone, for every value the [row rules](#which-values-are-scoped-to-your-rows)
+can scope. In a 1 + 2 row batch the two input invokes see `[1, seq, 768]` and
+`[2, seq, 768]`, and an empty invoke sees `[3, seq, 768]`.
 
 ## Batching a custom model
 
@@ -311,10 +374,16 @@ Empty invokes always work.
   `tracer.invoke(y)` inside `with model.trace(x)` raises `ValueError: Cannot invoke
   while the model is already running.`, because the direct input already started
   the run. The same error covers nesting two invokes.
-- **A batched write has to keep its rows.** A whole-tensor write is spliced back
-  into the invoke's rows as given, and nothing checks the height: a block owning
-  one row of two that assigns a two-row tensor builds a 3-row batch, rows shift
-  under the other invokes, and the mismatch surfaces later or not at all.
+- **Only values whose leading dim is the batch size or a multiple of it are scoped
+  to an invoke.** Anything else is served whole; a write to one, in place or by
+  replacement, applies batch-wide and warns. See
+  [Which values are scoped to your rows](#which-values-are-scoped-to-your-rows).
+- **Forward keywords on an invoke are batch-wide.** One forward call takes one set
+  of them, so invokes that disagree warn and the last one written wins.
+- **A batched write has to keep its rows.** A block owns its invoke's rows of the
+  combined batch, so a replacement must have their shape: a block that owns rows
+  `0:1` of 2 and assigns a two-row tensor raises `ValueError: A replacement has to
+  keep the shape of the rows it replaces`, as that invoke's error.
 - **Batching only narrows with two or more input invokes.** A lone invoke *is* the
   whole batch, so it sees every row untouched — and, since nothing is spliced back,
   a write from a lone invoke (or from an empty invoke) may change the leading dim

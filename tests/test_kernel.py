@@ -1757,14 +1757,18 @@ class TestWorkloads:
         short, long = _ids(4, batch=1), _ids(7, batch=2)
         with moe.trace() as tracer:
             with tracer.invoke(short):
-                index = experts.inputs[0][1].save()  # flattened over the padded batch: [3 * 7, top_k]
+                # Flattened over the padded batch, [3 * 7, top_k], and scoped to this
+                # invoke's 1 * 7 rows: a leading dim that is a multiple of the batch.
+                index_a = experts.inputs[0][1].save()
                 a = experts.kernel.expert_activation(expert=2).save()  # [1, 7, intermediate], left-padded
                 a_slots = experts.kernel.expert_activation().save()  # [1, 7, top_k, intermediate]
             with tracer.invoke(long):
+                index_b = experts.inputs[0][1].save()  # this invoke's 2 * 7 rows
                 b = experts.kernel.expert_activation(expert=2).save()
                 b_slots = experts.kernel.expert_activation().save()
-        routed = index.view(3, 7, 2) == 2  # [batch, seq, top_k]
-        for act, slots, mask in ((a, a_slots, routed[:1]), (b, b_slots, routed[1:])):
+        # [batch, seq, top_k]
+        routed_a, routed_b = index_a.view(1, 7, 2) == 2, index_b.view(2, 7, 2) == 2
+        for act, slots, mask in ((a, a_slots, routed_a), (b, b_slots, routed_b)):
             hit = mask.any(-1)
             assert act.shape == (*slots.shape[:2], slots.shape[3])
             assert hit.sum() > 0

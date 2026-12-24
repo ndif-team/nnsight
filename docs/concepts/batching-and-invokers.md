@@ -36,8 +36,8 @@ dimension is the combined batch size, or a whole multiple of it (a flattened
 a vision tower's patch axis — is served whole to every invoke, and *writing* to it
 warns, because the write would apply to every invoke. A coincidental multiple (four
 experts against two invokes) is sliced as if it were rows. A replacement for a scoped
-value must keep the invoke's row count; one of the wrong height is spliced in as
-given and fails later, or not at all.
+value must keep the invoke's row count; one of the wrong height raises `ValueError`
+as that invoke's error.
 
 Merging two or more input invokes is the model class's job: `TransformersModel` does
 it; bare `NNsight` raises

@@ -63,7 +63,7 @@ message means the same thing: give `trace()` an input, or open an invoke.
 
 ## Multiple invokes and remote
 
-Several prompts in one forward, each with its own block, go through `tracer.invoke(...)`: see [invoke-and-batching](invoke-and-batching.md). `remote=True` (and `blocking=False`) runs the trace on NDIF: see [remote-trace](../remote/remote-trace.md).
+Several prompts in one forward, each with its own block, go through `tracer.invoke(...)`: see [invoke-and-batching](invoke-and-batching.md). Each invoke's body sees its own rows of every value whose leading dimension is the combined batch size or a whole multiple of it; a value shaped otherwise (a vision tower's patches) is served to every invoke whole, and a write to one warns that it applies to every invoke. `remote=True` (and `blocking=False`) runs the trace on NDIF: see [remote-trace](../remote/remote-trace.md).
 
 ## Input formats
 
