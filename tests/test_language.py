@@ -1501,6 +1501,35 @@ class TestPeft:
         assert out.shape[-1] == 768
         assert torch.isfinite(out).all()
 
+    def test_load_adapter_before_dispatch_on_an_edit_copy(self, tiny_peft_bundle):
+        base_path, adapter_a, _ = tiny_peft_bundle
+        model = TransformersModel(base_path, task="text-generation")
+        with model.edit() as (_, edited):
+            edited.transformer.h[0].output[:] = 0
+        edited.load_adapter(adapter_a)
+
+        model.dispatch()
+        assert edited.dispatched is True
+        assert edited._module is model._module
+        assert edited.pipeline is model.pipeline
+        assert model.peft == edited.peft == adapter_a
+        assert _has_lora(model)
+
+        edited.load_adapter(None)  # and once dispatched, a swap reaches both too
+        assert model.peft is edited.peft is None
+        assert not _has_lora(model)
+
+    def test_a_failed_load_adapter_leaves_edit_copies_agreeing(self, tiny_peft_bundle, tmp_path):
+        base_path, adapter_a, _ = tiny_peft_bundle
+        model = TransformersModel(base_path, task="text-generation")
+        with model.edit() as (_, edited):
+            edited.transformer.h[0].output[:] = 0
+        with pytest.raises(Exception):
+            edited.load_adapter(str(tmp_path / "missing"), autocast_adapter_dtype=False)
+        edited.load_adapter(adapter_a, autocast_adapter_dtype=False)
+        assert model.peft == edited.peft == adapter_a
+        assert model.autocast_adapter_dtype is edited.autocast_adapter_dtype is False
+
     def test_load_adapter_before_dispatch_removed_again(self, lora_adapter):
         model = TransformersModel("gpt2", task="text-generation")
         model.load_adapter(lora_adapter)

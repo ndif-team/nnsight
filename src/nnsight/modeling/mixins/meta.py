@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import weakref
 from typing import Any, Callable, Iterator
 
 import torch
@@ -162,6 +163,8 @@ class Meta(Loadable):
         **kwargs: Any,
     ) -> None:
         self.dispatched = False
+        # This model and its `edit()` copies, which all hold this one set.
+        self._copies = weakref.WeakSet([self])
 
         # Envoy's kwargs thread to the Envoy and stay out of self.kwargs, so
         # they aren't replayed into _load on dispatch; aliases survive dispatch
@@ -188,17 +191,41 @@ class Meta(Loadable):
         """
         raise NotImplementedError()
 
+    def _shallow_copy(self) -> Meta:
+        copy = super()._shallow_copy()
+        self._copies.add(copy)
+        return copy
+
+    @contextlib.contextmanager
+    def _on_every_copy(self) -> Iterator[None]:
+        # Copies share the envoy tree, so a swap of its module has to reach the
+        # attributes each keeps of its own (`_module`, `dispatched`, `pipeline`, ...).
+        # A swap that fails part way has moved the tree too, so it is passed on as well.
+        before = dict(self.__dict__)
+        try:
+            yield
+        finally:
+            changed = {
+                name: value
+                for name, value in self.__dict__.items()
+                if name not in before or value is not before[name]
+            }
+            for copy in self._copies:
+                copy.__dict__.update(changed)
+
     def dispatch(self) -> None:
         """Load real weights via ``_load`` and swap them into the envoy tree.
 
         Idempotent — a no-op once dispatched. Triggered automatically on the first
-        real (non-scan) `interleave`; call it directly to load eagerly.
+        real (non-scan) `interleave`; call it directly to load eagerly. The copies
+        [`edit`][nnsight.intervention.envoy.Envoy.edit] made of this model are dispatched with it, by the same load.
         """
         if self.dispatched:
             return
-        model = self._load(*self.args, **self.kwargs)
-        self._update(model)
-        self.dispatched = True
+        with self._on_every_copy():
+            model = self._load(*self.args, **self.kwargs)
+            self._update(model)
+            self.dispatched = True
 
     def scan(
         self, *args: Any, fn: Any = None, backend: Any = None, **kwargs: Any
@@ -252,10 +279,12 @@ class Meta(Loadable):
         # side never loads from them (see `__setstate__`).
         state.pop("args", None)
         state.pop("kwargs", None)
+        state.pop("_copies", None)
         return state
 
     def __setstate__(self, state):
         super().__setstate__(state)
+        self._copies = weakref.WeakSet([self])
         # A deserialized model resolves to the server's already-loaded module, so
         # it is dispatched — never re-run the lazy meta build for it.
         self.dispatched = True

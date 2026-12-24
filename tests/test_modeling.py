@@ -241,6 +241,40 @@ class TestMeta:
         assert captured["out"].device.type == "cpu"
         assert torch.isfinite(captured["out"]).all()
 
+    @pytest.mark.parametrize("copy_first", [True, False])
+    def test_edit_copy_shares_one_load(self, copy_first):
+        loads = []
+
+        class Counting(MetaModel):
+            def _load(self, *args, **kwargs):
+                loads.append(super()._load(*args, **kwargs))
+                self.pipeline = object()  # state a real `_load` leaves on the model
+                return loads[-1]
+
+        model = Counting("id", n_layers=1)
+        with model.edit() as (_, edited):
+            edited.layers[0].output[:] = 0
+        assert loads == []
+
+        x = torch.randn(2, 8)
+        first, second = (edited, model) if copy_first else (model, edited)
+        with first.trace(x):
+            nnsight.save(first.output)
+        with second.scan(x):
+            shape = nnsight.save(second.layers[0].output.shape)
+        assert shape == (2, 8)
+        with model.trace(x):
+            out = nnsight.save(model.output)
+        with edited.trace(x):
+            edited_out = nnsight.save(edited.output)
+
+        assert len(loads) == 1
+        assert model._module is edited._module is loads[0]
+        assert model.layers[0]._module is loads[0].layers[0]
+        assert model.pipeline is edited.pipeline
+        assert torch.equal(out, loads[0](x))
+        assert torch.equal(edited_out, torch.zeros_like(x))
+
     def test_default_load_meta_not_implemented(self):
         with pytest.raises(NotImplementedError):
             Meta("id")

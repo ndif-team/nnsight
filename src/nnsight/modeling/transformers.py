@@ -779,7 +779,8 @@ class TransformersModel(HuggingFaceModel):
                 one this model cannot switch to.
         """
         env = env or {}
-        peft.swap(self, env.get("peft"))
+        with self._on_every_copy():
+            peft.swap(self, env.get("peft"))
         if self.peft is not None:
             peft.set_enabled(self._module, env.get("adapters_enabled", True))
         requested = env.get("attn_implementation")
@@ -849,20 +850,22 @@ class TransformersModel(HuggingFaceModel):
                 computes its adapter in its own dtype.
         """
         if self.dispatched:
-            peft.swap(self, peft_id, autocast_adapter_dtype)
+            with self._on_every_copy():
+                peft.swap(self, peft_id, autocast_adapter_dtype)
             return
         if (peft_id, autocast_adapter_dtype) == (self.peft, self.autocast_adapter_dtype):
             return
         from .mixins.meta import MetaDevice
 
-        self.peft = peft_id
-        self.autocast_adapter_dtype = autocast_adapter_dtype
-        # Rebuild the meta skeleton exactly as construction would have built it
-        # with this adapter: `_load_meta` reads `self.peft` and grafts the
-        # adapter's architecture from its config alone.
-        with MetaDevice():
-            module = self._load_meta(*self.args, **self.kwargs)
-        self._update(module)
+        with self._on_every_copy():
+            self.peft = peft_id
+            self.autocast_adapter_dtype = autocast_adapter_dtype
+            # Rebuild the meta skeleton exactly as construction would have built it
+            # with this adapter: `_load_meta` reads `self.peft` and grafts the
+            # adapter's architecture from its config alone.
+            with MetaDevice():
+                module = self._load_meta(*self.args, **self.kwargs)
+            self._update(module)
         if self.pipeline is not None:
             self.pipeline.model = module
 
