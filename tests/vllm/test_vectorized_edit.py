@@ -1072,7 +1072,7 @@ def test_head_reshape_topk_and_mean_ablation_on_a_live_engine_match_per_request(
 
 def test_a_block_outside_the_form_is_refused_when_installed_and_taken_off(vllm_gpt2_uncached):
     model = vllm_gpt2_uncached
-    with pytest.raises(RuntimeError, match="NotVectorizable: A Python value"):
+    with pytest.raises(RuntimeError, match="NotVectorizable: A branch on a value that is not fixed for the edit"):
         with model.edit(_form="vectorized") as (tracer, edit):
             for step in tracer.all():
                 h = model.transformer.h[5].output
@@ -1092,7 +1092,7 @@ def test_a_block_outside_the_form_runs_once_per_request_and_matches_a_per_reques
 
     runs = []
     for form in ("request", "auto"):
-        with pytest.warns(UserWarning, match="once per request.*A Python value") if form == "auto" else nullcontext():
+        with pytest.warns(UserWarning, match="once per request.*A branch on a value that is not fixed") if form == "auto" else nullcontext():
             with model.edit(_form=form) as (tracer, edit):
                 norms = nnsight.save([])
                 for step in tracer.all():
@@ -1117,11 +1117,11 @@ def test_a_helper_that_takes_only_tensors_runs_once_per_request_by_default_and_r
     model = vllm_gpt2_uncached
 
     def halve(x):
-        if not isinstance(x, torch.Tensor):
-            raise TypeError(f"halve takes a tensor, got {type(x).__name__}")
         return x * 0.5
 
-    with pytest.warns(UserWarning, match="once per request.*halve takes a tensor") if form == "auto" else pytest.raises(RuntimeError, match="TypeError: halve takes a tensor"):
+    # The source check refuses a call of a helper function before anything runs.
+    refused = "Calling `halve`, which is not a torch function or a module"
+    with pytest.warns(UserWarning, match=f"once per request.*{refused}") if form == "auto" else pytest.raises(RuntimeError, match=f"NotVectorizable: {refused}"):
         with model.edit(_form=form) as (tracer, edit):
             norms = nnsight.save([])
             for step in tracer.all():

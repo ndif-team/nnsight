@@ -334,7 +334,12 @@ class Registration:
         return refusal
 
     def outside(self, refusal: dict) -> None:
-        """Install a block whose source is outside the vectorized form once per request, or refuse it."""
+        """Install a block whose source is outside the vectorized form once per request, or refuse it.
+
+        A refused block was never installed, so it is cleared already: nothing of it runs.
+        """
+        if not self._fallback:
+            self._forget()
         self._per_request(refusal)
         self.form = "request"
 

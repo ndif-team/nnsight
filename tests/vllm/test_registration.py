@@ -194,12 +194,14 @@ class TestAnEditThatRaises:
         assert after[0].outputs[0].token_ids
 
     @torch.no_grad()
-    def test_by_default_it_is_refused_when_installed_and_taken_off(self, vllm_gpt2_uncached):
+    def test_by_default_an_error_of_the_check_run_is_raised_and_the_edit_taken_off(self, vllm_gpt2_uncached):
+        # In the vectorized form, so the install check runs it, and it fails there:
+        # a [T, 768] activation times a [3, 3] constant.
         model = vllm_gpt2_uncached
-        with pytest.raises(RuntimeError, match="ValueError: boom, every request"):
+        with pytest.raises(RuntimeError, match="cannot be multiplied"):
             with model.edit() as (tracer, edit):
-                hidden = model.transformer.h[5].output.save()
-                raise ValueError("boom, every request")
+                h = model.transformer.h[5].output
+                h[:] = h @ torch.ones(3, 3, device="cuda")
         assert edit.cleared and edit not in model._installed_edits
 
     @torch.no_grad()

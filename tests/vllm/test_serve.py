@@ -407,7 +407,7 @@ class TestServeEdit:
 
     @torch.no_grad()
     def test_the_server_runs_an_edit_outside_the_form_once_per_request(self, serve_client, serve_url, ET_prompt):
-        with pytest.warns(UserWarning, match="once per request.*A Python value"):
+        with pytest.warns(UserWarning, match="once per request.*A branch on a value that is not fixed"):
             with serve_client.edit(serve=serve_url) as (tracer, edit):
                 hidden = serve_client.transformer.h[5].output
                 norm = (hidden[-1].norm() if hidden[-1].norm() > 0 else hidden[0].norm()).save()

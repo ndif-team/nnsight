@@ -28,7 +28,9 @@ ONE_RANK: dict = {}
 def engine(request):
     from nnsight.modeling.vllm import VLLM
 
-    os.environ["VLLM_MLA_DISABLE"] = "1"
+    # Read when the engine is built; put back afterwards, or every later engine in
+    # this process is built without MLA (test_kernel_mla.py then finds no `mla_attn`).
+    previous = os.environ.get("VLLM_MLA_DISABLE")
     kwargs = {}
     if request.param == "expert_parallel":
         if torch.cuda.device_count() < 2:
@@ -44,15 +46,22 @@ def engine(request):
         # CUDA graphs, broken at the MoE layer's kernel sites and at the module locations the tests read.
         mlp = "model.layers.3.mlp"
         kwargs = {"taps": [f"{mlp}.experts.kernel", f"{mlp}.experts.input", f"{mlp}.experts.output", f"{mlp}.gate.output"]}
-    return VLLM(
-        REPO,
-        gpu_memory_utilization=0.6,
-        max_model_len=2048,
-        trust_remote_code=True,
-        dispatch=True,
-        compilation_config={"custom_ops": ["-rotary_embedding"]},
-        **kwargs,
-    )
+    os.environ["VLLM_MLA_DISABLE"] = "1"
+    try:
+        yield VLLM(
+            REPO,
+            gpu_memory_utilization=0.6,
+            max_model_len=2048,
+            trust_remote_code=True,
+            dispatch=True,
+            compilation_config={"custom_ops": ["-rotary_embedding"]},
+            **kwargs,
+        )
+    finally:
+        if previous is None:
+            os.environ.pop("VLLM_MLA_DISABLE", None)
+        else:
+            os.environ["VLLM_MLA_DISABLE"] = previous
 
 
 def test_rows_match_the_layers_weights(engine, request):
