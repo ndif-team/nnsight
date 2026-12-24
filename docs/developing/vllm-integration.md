@@ -133,8 +133,11 @@ recomputed every step:
   skipped: its workers continue, because the engine replays the tokens they already
   saw inside one recompute step, and a fresh block would be short by exactly those
   steps. `scope` notes the interleaver's occurrence counts when a worker's request
-  leaves the batch (`Requests.out`) and moves the worker's `base` past the visits it
-  sat out when it returns, so its next `tracer.iter` step is the recompute step.
+  is out of the batch (`Requests.out`), and `exclude_missed_steps`, at the top of
+  the next `execute_model`, moves the worker's `counts_at_start` past the visits it
+  sat out, so its next `tracer.iter` step is the recompute step. It runs before
+  any parked worker is resumed (pipeline parallelism resumes workers at the start
+  of a step, and a resumed worker's next request is tagged with its count).
 - `scope(model)` sets each scheduled worker's `batch_group = [start,
   tokens]`, `mediator.start(interleaver)` on first schedule, and keeps finished
   workers scheduled only if they still hold caches. It orders by the step's

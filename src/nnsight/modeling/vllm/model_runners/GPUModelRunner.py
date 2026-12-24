@@ -249,9 +249,10 @@ class Requests:
         self.groups: list = []
         self.serial = 0
         self.device = device
-        # Workers whose request is out of the batch (preempted), and the
-        # interleaver's counts when that was last noted, so the visits they sit
-        # out are subtracted from their own count (see `scope`).
+        # Workers whose request is out of the batch (preempted, or waiting for its
+        # turn under pipeline parallelism), and the interleaver's counts when that
+        # was last noted, so the visits they sit out are kept out of their own
+        # count (see `exclude_missed_steps`).
         self.out: set = set()
         self.counts: dict[str, int] = {}
         # Rows in this step's batch, for `unflatten`.
@@ -418,6 +419,25 @@ class Requests:
         """Every worker this engine is carrying, traced and registered alike."""
         return [mediator for request in self.requests.values() for mediator in request.workers()]
 
+    def exclude_missed_steps(self, counts: dict[str, int]) -> None:
+        """Keep the visits of the last step out of the count of each worker whose request was not in it.
+
+        The interleaver counts every visit, whichever requests ran; a worker's
+        count is meant to be the visits of the steps its own request ran
+        (preempted, or under pipeline parallelism waiting for its turn, it ran
+        none in that step). So the visits since `scope` noted the counts are
+        added to the worker's start. Called at the start of each step, before
+        any parked worker is resumed: a resumed worker's next request is
+        tagged with its count.
+        """
+        for mediator in self.out:
+            for location, count in counts.items():
+                mediator.counts_at_start[location] = mediator.counts_at_start.get(location, 0) + count - self.counts.get(location, 0)
+        # Noted again: a step that `scope` does not reach leaves `out` as it is,
+        # and the next call then covers that step's visits too.
+        if self.out:
+            self.counts = dict(counts)
+
     def scope(self, model: "VLLM", spans: list[tuple[str, int]]) -> None:
         """Point every worker at its own tokens within this step's batch.
 
@@ -531,17 +551,11 @@ class Requests:
         if self.groups:
             self.serial += 1
 
-        # A started worker whose request is out of this step (vLLM preempted it)
-        # must not count the step's visits as its own: move its `base` past
-        # whatever passed since the last time this was noted, then note it again
-        # for whoever is out now.
-        counts = interleaver.counts
-        for mediator in self.out:
-            for location, count in counts.items():
-                mediator.counts_at_start[location] = mediator.counts_at_start.get(location, 0) + count - self.counts.get(location, 0)
+        # Note who is out of this step, and the counts now, for
+        # `exclude_missed_steps` at the start of the next step.
         self.out = {m for m in workers if m.worker is not None and m.batch_group is None and m.alive}
         if self.out:
-            self.counts = dict(counts)
+            self.counts = dict(interleaver.counts)
 
         # Every scheduled request's tokens, nnsight's or not — the leading dim of
         # the activations a worker will be narrowed out of.
@@ -1185,6 +1199,8 @@ class NNsightGPUModelRunner(GPUModelRunner):
         # of the step is over.
         self._pipeline_waiting = False
         self._pipeline_waiters = []
+        # Before any parked worker is resumed below: each worker counts the steps its own request ran.
+        self.nnsight_requests.exclude_missed_steps(interleaver.counts)
         if self.nnsight_pp and scheduler_output.total_num_scheduled_tokens == 0:
             # No forward runs and vLLM calls no `sample_tokens` for the step:
             # nothing is served, closed or exchanged.
