@@ -299,19 +299,27 @@ class CacheView:
 
     def __getitem__(self, key: str | int) -> CacheView:
         if isinstance(key, int):
+            if self._envoy is None:
+                raise KeyError(
+                    f"Cannot index {key!r} without an attached module envoy"
+                )
             return self._navigate(self._envoy[key])
-        if "." in key:  # absolute dotted path, resolved from the virtual root
-            # A path that names a cached module directly is addressable without an
-            # envoy (a deserialized cache has no model to navigate); fall back to
-            # tree navigation for partial paths / when a model is present.
+        if self._cache.model is None:
+            # A deserialized cache drops its live model reference; allow direct
+            # path lookup for any cached path (including the root module path).
             if key in self._cache.entries:
                 return CacheView(self._cache, None, path=key)
-            node: Any = None
-            view = CacheView(self._cache, None)
-            for part in key.split("."):
-                node = view._child(part)
-                view = CacheView(self._cache, node)
-            return view
+            raise KeyError(f"{key!r} was not cached")
+        if "." in key:  # absolute dotted path, resolved from the virtual root
+            try:
+                view = CacheView(self._cache, None)
+                for part in key.split("."):
+                    view = view._navigate(view._child(part))
+                return view
+            except (AttributeError, IndexError, KeyError, ValueError):
+                if key in self._cache.entries:
+                    return CacheView(self._cache, None, path=key)
+                raise
         return self._navigate(self._child(key))  # single component, relative
 
     def __contains__(self, key: str) -> bool:
@@ -338,6 +346,11 @@ class CacheView:
         attribute lookup on the current envoy (which resolves renames).
         """
         if self._envoy is None:
+            if self._path is not None or self._cache.model is None:
+                raise AttributeError(
+                    f"Cannot navigate to {name!r} without an attached module envoy; "
+                    "access a deserialized cache by full path string."
+                )
             model = self._cache.model
             if name == model.path:
                 return model
