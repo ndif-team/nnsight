@@ -1046,6 +1046,59 @@ class TestCache:
         outputs = cache["model.block"].output  # list, one per visit
         assert len(outputs) == 5
 
+    def test_string_lookup_preserves_envoy_for_chained_navigation(self):
+        class Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj = nn.Linear(4, 4, bias=False)
+                nn.init.eye_(self.proj.weight)
+                self.proj.weight.data *= 2.0
+
+            def forward(self, x):
+                return self.proj(x)
+
+        class Net(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.block = Block()
+                self.proj = nn.Linear(4, 4, bias=False)
+                nn.init.eye_(self.proj.weight)
+                self.proj.weight.data *= 5.0
+                self.layers = nn.Sequential(
+                    nn.Linear(4, 4, bias=False),
+                    nn.Linear(4, 4, bias=False),
+                )
+
+            def forward(self, x):
+                return self.layers(self.proj(self.block(x)))
+
+        net = Envoy(Net())
+        x = torch.ones(1, 4)
+        with net.trace(x) as tracer:
+            cache = tracer.cache()
+
+        assert torch.equal(cache["model.block"].proj.output, cache.block.proj.output)
+        assert not torch.equal(cache["model.block"].proj.output, cache.proj.output)
+        assert torch.equal(cache["model.layers"][0].output, cache.layers[0].output)
+        assert torch.equal(cache["model.layers"][1].output, cache.layers[1].output)
+
+    def test_deserialized_cache_root_and_missing_key_lookup(self, envoy, x):
+        import pickle
+
+        with envoy.trace(x) as tracer:
+            cache = tracer.cache()
+
+        loaded = pickle.loads(pickle.dumps(cache))
+        assert "model" in loaded
+        assert torch.equal(loaded["model"].output, cache["model"].output)
+        assert "model.l1" in loaded
+        assert torch.equal(loaded["model.l1"].output, cache["model.l1"].output)
+        assert "model.missing" not in loaded
+        with pytest.raises(KeyError, match="was not cached"):
+            _ = loaded["model.missing"]
+        with pytest.raises(AttributeError, match="without an attached module envoy"):
+            _ = loaded["model.l1"].missing
+
 
 class OutputBlock(nn.Module):
     """A block with a submodule literally named `output` (BERT-style)."""
