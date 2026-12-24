@@ -639,7 +639,74 @@ class PickedForward(nn.Module):
         return self.fc(x)
 
 
+GAIN = 2.0
+CALLS = 0
+
+
+def _shift(x):
+    return x + 1
+
+
+def _passes_through(func):
+    def wrapper(self, x):
+        return func(self, x) * GAIN
+
+    return wrapper
+
+
+class ReadsGlobals(nn.Module):
+    def forward(self, x):
+        global CALLS
+        CALLS += 1
+        return _shift(x) * GAIN
+
+
+class DecoratedReadsGlobals(nn.Module):
+    @_passes_through
+    def forward(self, x):
+        return _shift(x)
+
+
+class DefinesHelper(nn.Module):
+    def forward(self, x):
+        def double(h):
+            y = h * 2
+            return y
+
+        return double(x) + 1
+
+
 class TestInstall:
+    def test_drill_into_function_defined_in_forward(self, x):
+        envoy = Envoy(DefinesHelper())
+        with envoy.trace(x):
+            y = nnsight.save(envoy.source.double_0.source.y_0.output)
+            out = nnsight.save(envoy.output)
+        assert torch.allclose(y, x * 2)
+        assert torch.allclose(out, x * 2 + 1)
+
+    @pytest.mark.parametrize("cls", [ReadsGlobals, DecoratedReadsGlobals])
+    def test_sourced_forward_sees_rebound_globals(self, cls, x, monkeypatch):
+        model = cls()
+        envoy = Envoy(model)
+        envoy.source
+        assert torch.allclose(model(x), (x + 1) * 2)
+        monkeypatch.setitem(globals(), "GAIN", 3.0)
+        monkeypatch.setitem(globals(), "_shift", lambda x: x - 1)
+        assert torch.allclose(model(x), (x - 1) * 3)
+        with envoy.trace(x):
+            shifted = nnsight.save(envoy.source._shift_0.output)
+            out = nnsight.save(envoy.output)
+        assert torch.allclose(shifted, x - 1)
+        assert torch.allclose(out, (x - 1) * 3)
+
+    def test_sourced_forward_writes_module_globals(self, x):
+        model = ReadsGlobals()
+        Envoy(model).source
+        before = CALLS
+        model(x)
+        assert CALLS == before + 1
+
     def test_forward_installed_permanently(self, x):
         model = MLP()
         envoy = Envoy(model)

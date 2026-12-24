@@ -73,11 +73,13 @@ wrapper's; going through the code object gets the text that actually belongs to 
 frame being instrumented.
 
 The rewritten definition is then compiled *nested inside a shell function* whose
-parameters are the original code object's `co_freevars`. Recompiled at module level a
-free variable would become a global and break; as a parameter of an enclosing
-function it compiles as a free variable again, and `instrument` can attach the
-original cells. Every function goes through the shell — one with no free variables
-simply gets a shell with no parameters.
+parameters are the original code object's `co_freevars`, plus `__nnsight_op__` and
+`__nnsight_bind__`. Recompiled at module level a free variable would become a global
+and break; as a parameter of an enclosing function it compiles as a free variable
+again, and `instrument` can attach the original cells. Every function goes through
+the shell — one with no free variables simply gets a shell with those two parameters. A
+function defined inside an instrumented one already closes over them, so the names
+are deduplicated.
 
 Two details around it:
 
@@ -93,7 +95,8 @@ tracebacks through an instrumented forward point into the real file.
 
 `instrument` is the single entry point: it peels decorators, compiles the innermost
 function, rebuilds the decorators around the result, and binds `__nnsight_op__` and
-`__nnsight_bind__` into its globals. Closure cells are matched **by name**, not by
+`__nnsight_bind__` as closure cells, so the copy runs on the module's own globals and
+sees a name rebound after it was built. Closure cells are matched **by name**, not by
 position — the shell can order `co_freevars` differently from the original. A bound
 method is rebuilt from its function and re-bound to the same instance, and a
 callable *instance* is taken through its `__call__`, which is where its Python
