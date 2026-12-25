@@ -21,6 +21,14 @@ HIDDEN = 10
 OUTPUT_SIZE = 2
 
 
+@pytest.fixture(autouse=True)
+def deterministic_cpu_rng():
+    """Keep the toy models nondegenerate and preserve the suite's RNG state."""
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(0)
+        yield
+
+
 @pytest.fixture
 def model():
     return torch.nn.Sequential(

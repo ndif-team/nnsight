@@ -855,16 +855,18 @@ class TransformersModel(HuggingFaceModel):
             return
         from .mixins.meta import MetaDevice
 
-        self.peft = peft_id
-        self.autocast_adapter_dtype = autocast_adapter_dtype
         # Rebuild the meta skeleton exactly as construction would have built it
         # with this adapter: `_load_meta` reads `self.peft` and grafts the
         # adapter's architecture from its config alone.
-        with MetaDevice():
-            module = self._load_meta(*self.args, **self.kwargs)
+        with self._restore_on_error() as before:
+            self.peft = peft_id
+            self.autocast_adapter_dtype = autocast_adapter_dtype
+            with MetaDevice():
+                module = self._load_meta(*self.args, **self.kwargs)
         self._update(module)
         if self.pipeline is not None:
             self.pipeline.model = module
+        self._share_changes(before)
 
     def disable_adapters(self) -> None:
         """Switch the attached PEFT adapter off, keeping it attached.

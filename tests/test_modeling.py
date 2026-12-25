@@ -241,6 +241,67 @@ class TestMeta:
         assert captured["out"].device.type == "cpu"
         assert torch.isfinite(captured["out"]).all()
 
+    @pytest.mark.parametrize("copy_first", [True, False])
+    def test_edit_copy_shares_one_load(self, copy_first):
+        loads = []
+
+        class Counting(MetaModel):
+            def _load(self, *args, **kwargs):
+                loads.append(super()._load(*args, **kwargs))
+                self.pipeline = object()  # state a real `_load` leaves on the model
+                return loads[-1]
+
+        model = Counting("id", n_layers=1)
+        model.extra = nn.Identity()
+        with model.edit() as (_, edited):
+            edited.layers[0].output[:] = 0
+        assert loads == []
+
+        x = torch.randn(2, 8)
+        first, second = (edited, model) if copy_first else (model, edited)
+        with first.trace(x):
+            first_out = nnsight.save(first.output)
+        with second.scan(x):
+            shape = nnsight.save(second.layers[0].output.shape)
+        assert shape == (2, 8)
+        with second.trace(x):
+            second_out = nnsight.save(second.output)
+        out, edited_out = (second_out, first_out) if copy_first else (first_out, second_out)
+
+        assert len(loads) == 1
+        assert model._module is edited._module is loads[0]
+        assert model.layers[0]._module is loads[0].layers[0]
+        assert model.pipeline is edited.pipeline
+        assert not hasattr(model, "extra") and not hasattr(edited, "extra")
+        assert torch.equal(out, loads[0](x))
+        assert torch.equal(edited_out, torch.zeros_like(x))
+
+    def test_failed_dispatch_keeps_edit_copy_on_meta(self):
+        fail = True
+
+        class Failing(MetaModel):
+            def _load(self, *args, **kwargs):
+                self.pipeline = getattr(self, "pipeline", None) or object()
+                if fail:
+                    raise RuntimeError("load failed")
+                return super()._load(*args, **kwargs)
+
+        model = Failing("id")
+        with model.edit() as (_, edited):
+            pass
+        with pytest.raises(RuntimeError, match="load failed"):
+            model.dispatch()
+
+        assert not hasattr(model, "pipeline") and not hasattr(edited, "pipeline")
+        assert not edited.dispatched
+        assert next(edited._module.parameters()).is_meta
+
+        fail = False
+        model.dispatch()
+        assert edited.dispatched
+        assert edited.pipeline is model.pipeline
+        assert edited._module is model._module
+
     def test_default_load_meta_not_implemented(self):
         with pytest.raises(NotImplementedError):
             Meta("id")

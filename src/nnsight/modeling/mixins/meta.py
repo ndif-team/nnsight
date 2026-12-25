@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import weakref
 from typing import Any, Callable, Iterator
 
 import torch
@@ -188,6 +189,44 @@ class Meta(Loadable):
         """
         raise NotImplementedError()
 
+    def _shallow_copy(self) -> Meta:
+        def forget(ref: weakref.ReferenceType[Meta]) -> None:
+            copies.remove(ref)
+
+        copies = self.__dict__.setdefault("_edit_copies", [weakref.ref(self, forget)])
+        copy = super()._shallow_copy()
+        copies.append(weakref.ref(copy, forget))
+        return copy
+
+    def _share_changes(self, before: dict[str, Any]) -> None:
+        if (copies := self.__dict__.get("_edit_copies")) is None:
+            return
+
+        # The envoy tree is shared, but root attributes live on each copy.
+        changed = {
+            name: value
+            for name, value in self.__dict__.items()
+            if name not in before or value is not before[name]
+        }
+        removed = before.keys() - self.__dict__.keys()
+        for ref in copies.copy():
+            copy = ref()
+            if copy is not None and copy is not self:
+                copy.__dict__.update(changed)
+                for name in removed:
+                    copy.__dict__.pop(name, None)
+
+    @contextlib.contextmanager
+    def _restore_on_error(self) -> Iterator[dict[str, Any]]:
+        before = self.__dict__.copy()
+        try:
+            yield before
+        except BaseException:
+            for name in self.__dict__.keys() - before.keys() - {"_edit_copies"}:
+                del self.__dict__[name]
+            self.__dict__.update(before)
+            raise
+
     def dispatch(self) -> None:
         """Load real weights via ``_load`` and swap them into the envoy tree.
 
@@ -196,9 +235,11 @@ class Meta(Loadable):
         """
         if self.dispatched:
             return
-        model = self._load(*self.args, **self.kwargs)
+        with self._restore_on_error() as before:
+            model = self._load(*self.args, **self.kwargs)
         self._update(model)
         self.dispatched = True
+        self._share_changes(before)
 
     def scan(
         self, *args: Any, fn: Any = None, backend: Any = None, **kwargs: Any
@@ -252,6 +293,7 @@ class Meta(Loadable):
         # side never loads from them (see `__setstate__`).
         state.pop("args", None)
         state.pop("kwargs", None)
+        state.pop("_edit_copies", None)
         return state
 
     def __setstate__(self, state):
