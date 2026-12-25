@@ -1519,16 +1519,31 @@ class TestPeft:
         assert model.peft is edited.peft is None
         assert not _has_lora(model)
 
-    def test_a_failed_load_adapter_leaves_edit_copies_agreeing(self, tiny_peft_bundle, tmp_path):
+    def test_failed_adapter_load_before_and_after_dispatch(self, tiny_peft_bundle, tmp_path):
         base_path, adapter_a, _ = tiny_peft_bundle
         model = TransformersModel(base_path, task="text-generation")
         with model.edit() as (_, edited):
             edited.transformer.h[0].output[:] = 0
-        with pytest.raises(Exception):
+        pipeline = model.pipeline
+
+        with pytest.raises(ValueError, match="adapter_config.json"):
             edited.load_adapter(str(tmp_path / "missing"), autocast_adapter_dtype=False)
+        assert model.peft is edited.peft is None
+        assert model.autocast_adapter_dtype is edited.autocast_adapter_dtype is True
+        assert model.pipeline is edited.pipeline is pipeline
+
         edited.load_adapter(adapter_a, autocast_adapter_dtype=False)
         assert model.peft == edited.peft == adapter_a
         assert model.autocast_adapter_dtype is edited.autocast_adapter_dtype is False
+        model.dispatch()
+        edited.dispatch()
+        assert model._module is edited._module
+
+        with pytest.raises(ValueError, match="adapter_config.json"):
+            edited.load_adapter(str(tmp_path / "missing"))
+        assert model.peft is edited.peft is None
+        assert model.autocast_adapter_dtype is edited.autocast_adapter_dtype is True
+        assert not _has_lora(model)
 
     def test_load_adapter_before_dispatch_removed_again(self, lora_adapter):
         model = TransformersModel("gpt2", task="text-generation")
