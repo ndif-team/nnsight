@@ -133,9 +133,10 @@ with model.trace("The Eiffel Tower is in") as tracer:
 ## Saving a cache to disk
 
 A `CacheView` pickles without the model, so `torch.save` / `torch.load` don't drag
-the weights along. Path access works on the loaded view; **tree navigation needs
-the model re-attached**, or it raises
-`AttributeError: 'NoneType' object has no attribute 'path'`:
+the weights along; a cache from a remote trace arrives the same way. Path access
+works on the loaded view; **tree navigation needs the model re-attached**, or it
+raises `AttributeError: Cannot navigate to 'transformer' without an attached module
+envoy`:
 
 ```python
 back = torch.load(path, weights_only=False)

@@ -235,8 +235,8 @@ class CacheView:
 
     The object handed back is a *virtual root* above the model: its child is the
     model itself, reached by the model's name (``cache.model``), mirroring the
-    full paths used as keys. ``_envoy`` is ``None`` there and a real envoy at every
-    node below.
+    full paths used as keys. ``_envoy`` is ``None`` there, and on a view opened by a
+    recorded path, which looks its envoy up when navigated from.
     """
 
     def __init__(
@@ -298,34 +298,23 @@ class CacheView:
         return self._navigate(self._child(name))
 
     def __getitem__(self, key: str | int) -> CacheView:
-        if isinstance(key, int):
-            if self._envoy is None:
-                raise KeyError(
-                    f"Cannot index {key!r} without an attached module envoy"
-                )
-            return self._navigate(self._envoy[key])
-        if self._cache.model is None:
-            # A deserialized cache drops its live model reference; allow direct
-            # path lookup for any cached path (including the root module path).
+        key = str(key)
+        if "." in key or self._node_path() is None:
+            # A recorded path names its entry directly, with no tree to walk (a
+            # deserialized cache has none).
             if key in self._cache.entries:
                 return CacheView(self._cache, None, path=key)
-            raise KeyError(f"{key!r} was not cached")
-        if "." in key:  # absolute dotted path, resolved from the virtual root
-            try:
-                view = CacheView(self._cache, None)
-                for part in key.split("."):
-                    view = view._navigate(view._child(part))
-                return view
-            except (AttributeError, IndexError, KeyError, ValueError):
-                if key in self._cache.entries:
-                    return CacheView(self._cache, None, path=key)
-                raise
-        return self._navigate(self._child(key))  # single component, relative
+            if self._cache.model is None:
+                raise KeyError(f"{key!r} was not cached")
+        view = self
+        for part in key.split("."):
+            view = view._navigate(view._child(part))
+        return view
 
     def __contains__(self, key: str) -> bool:
         try:
             node = self[key]
-        except (AttributeError, IndexError, KeyError):
+        except (AttributeError, IndexError, KeyError, ValueError):
             return False
         path = node._node_path()
         return path is not None and path in self._cache.entries
@@ -341,23 +330,28 @@ class CacheView:
     def _child(self, name: str) -> Any:
         """Resolve one path component to a child envoy, alias- and index-aware.
 
-        At the virtual root the model's own name descends to the model; elsewhere
-        a numeric component indexes a ``ModuleList`` and any other name is an
-        attribute lookup on the current envoy (which resolves renames).
+        At the virtual root the model's own name descends to the model. A child's
+        own name comes first, since an envoy serves some names itself (``output``);
+        then a negative index, then an attribute lookup (which resolves renames).
         """
-        if self._envoy is None:
-            if self._path is not None or self._cache.model is None:
+        envoy, model = self._envoy, self._cache.model
+        if envoy is None:
+            if model is None:
                 raise AttributeError(
                     f"Cannot navigate to {name!r} without an attached module envoy; "
-                    "access a deserialized cache by full path string."
+                    "access it by full path (see `keys()`), or re-attach the model."
                 )
-            model = self._cache.model
-            if name == model.path:
+            if self._path is None and name == model.path:
                 return model
-            return getattr(model, name)  # short form: skip the leading model name
+            envoy = model  # short form: skip the leading model name
+            if self._path not in (None, model.path):  # opened by path: its parent has it
+                parent, _, own = self._path.rpartition(".")
+                envoy = CacheView(self._cache, None, parent or None)._child(own)
+        if name in envoy._child_map:
+            return envoy._child_map[name]
         if name.lstrip("-").isdigit():
-            return self._envoy[int(name)]
-        return getattr(self._envoy, name)
+            return envoy[int(name)]
+        return getattr(envoy, name)
 
     def _navigate(self, node: Any) -> CacheView:
         from .envoy import Envoy
