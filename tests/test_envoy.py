@@ -788,6 +788,41 @@ class TestDevice:
         assert envoy.cpu() is envoy
 
 
+class TestChainingMethods:
+    def test_eval_returns_self_and_sets_eval_mode(self, envoy, module):
+        assert envoy.eval() is envoy
+        assert not module.training
+
+    def test_train_returns_self_and_sets_the_mode(self, envoy, module):
+        envoy.eval()
+        assert envoy.train() is envoy
+        assert module.training
+        assert envoy.train(False) is envoy
+        assert not module.training
+
+    def test_requires_grad_returns_self_and_sets_the_flag(self, envoy, module):
+        assert envoy.requires_grad_(False) is envoy
+        assert not any(p.requires_grad for p in module.parameters())
+        assert envoy.requires_grad_() is envoy
+        assert all(p.requires_grad for p in module.parameters())
+
+    def test_dtype_methods_return_self_and_cast_the_module(self, envoy, module):
+        for method, dtype in [
+            ("double", torch.float64),
+            ("float", torch.float32),
+            ("half", torch.float16),
+            ("bfloat16", torch.bfloat16),
+        ]:
+            assert getattr(envoy, method)() is envoy
+            assert all(p.dtype == dtype for p in module.parameters())
+
+    def test_a_chained_envoy_still_traces(self):
+        envoy = Envoy(nn.Sequential(nn.Linear(4, 4)))
+        with envoy.eval().requires_grad_(False).trace(torch.ones(1, 4)):
+            out = envoy.output.save()
+        assert out.shape == (1, 4)
+
+
 class TwoLayer(nn.Module):
     def __init__(self):
         super().__init__()
