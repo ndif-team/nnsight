@@ -193,15 +193,6 @@ def _bracket_depth(line: str) -> int:
     )
 
 
-def _strip_indent(line: str, indent: int) -> str:
-    """Remove up to ``indent`` leading spaces, keeping the rest (blank lines and
-    their newlines included), so a sliced block dedents to column 0."""
-    i = 0
-    while i < indent and i < len(line) and line[i] == " ":
-        i += 1
-    return line[i:]
-
-
 def skippable(node: ast.With | ast.AsyncWith) -> bool:
     """Whether the block has real code worth intercepting.
 
@@ -507,9 +498,11 @@ class Tracer:
         """Parse only the ``with`` block at ``lineno``, or ``None`` to fall back.
 
         Slices from ``lineno`` — the block's (possibly multi-line) header and its
-        body, bounded by indentation and open brackets — dedents it to column 0 so
-        it stands alone, parses that, and shifts the line numbers back to the file
-        so tracebacks and the skip hook still point at the real source.
+        body, bounded by indentation and open brackets — parses that on its own,
+        and shifts the line numbers back to the file so tracebacks and the skip
+        hook still point at the real source. An indented slice is parsed as the
+        body of an ``if`` rather than dedented: dedenting would also strip the
+        leading whitespace inside its multi-line strings.
 
         Getting the bound wrong is mostly safe: collecting *too much* just parses a
         few trailing statements past the block (``body[0]`` is still the ``with``),
@@ -539,15 +532,16 @@ class Tracer:
             collected.append(line)
             depth += _bracket_depth(line)
 
-        chunk = "".join(_strip_indent(line, indent) for line in collected)
+        wrapper = "if 1:\n" if indent else ""
         try:
-            tree = ast.parse(chunk)
+            tree = ast.parse(wrapper + "".join(collected))
         except SyntaxError:
             return None
-        node = tree.body[0] if tree.body else None
+        body = tree.body[0].body if wrapper else tree.body
+        node = body[0] if body else None
         if not isinstance(node, (ast.With, ast.AsyncWith)):
             return None
-        ast.increment_lineno(node, lineno - 1)
+        ast.increment_lineno(node, lineno - (2 if wrapper else 1))
         return node
 
     def build(self, node: ast.With | ast.AsyncWith) -> ast.Module:
