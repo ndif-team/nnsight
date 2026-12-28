@@ -71,10 +71,10 @@ from .util import first_input, replace_first_input
 if TYPE_CHECKING:
     from .envoy import Envoy
 
-#: Global name the instrumented forward calls to bracket each operation.
+#: Name the instrumented forward calls to bracket each operation.
 OP = "__nnsight_op__"
 
-#: Global name of the identity an instrumented assignment routes its value through.
+#: Name of the identity an instrumented assignment routes its value through.
 BIND = "__nnsight_bind__"
 
 
@@ -327,7 +327,9 @@ def compile_source(func: Callable) -> Compiled:
     The definition is compiled inside a shell function whose parameters are
     ``func``'s free variables: recompiled at module level they would become
     globals and break; as a nested definition they compile as free variables
-    again, and `instrument` attaches the original cells. The caller has peeled
+    again, and `instrument` attaches the original cells. `OP` and `BIND` are
+    parameters too, so they reach the copy as cells and its globals stay the
+    module's own dict. The caller has peeled
     ``func``'s decorators and rebuilds them around the result, so the ``@`` lines
     (which ``getsourcelines`` includes) are dropped rather than doubled.
     """
@@ -344,7 +346,8 @@ def compile_source(func: Callable) -> Compiled:
         name=SHELL,
         args=ast.arguments(
             posonlyargs=[],
-            args=[ast.arg(arg=name) for name in code_object.co_freevars],
+            # A function defined inside an instrumented one already closes over OP.
+            args=[ast.arg(arg=name) for name in dict.fromkeys((*code_object.co_freevars, OP, BIND))],
             kwonlyargs=[],
             kw_defaults=[],
             defaults=[],
@@ -440,9 +443,9 @@ def rewrap(chain: list[tuple[Callable, int]], innermost: Callable) -> Callable:
     return innermost
 
 
-def function_like(fn: Callable, code: CodeType, closure: tuple | None, **globals_: Any) -> Callable:
+def function_like(fn: Callable, code: CodeType, closure: tuple | None) -> Callable:
     """A new function with ``fn``'s globals, defaults and names but ``code`` and ``closure``."""
-    new = FunctionType(code, {**fn.__globals__, **globals_}, fn.__name__, fn.__defaults__, closure)
+    new = FunctionType(code, fn.__globals__, fn.__name__, fn.__defaults__, closure)
     new.__kwdefaults__ = fn.__kwdefaults__
     new.__qualname__ = fn.__qualname__
     return new
@@ -470,8 +473,12 @@ def instrument(fn: Callable, op: Callable) -> tuple[Callable, Compiled]:
     inner, chain = decorator_chain(fn.__func__ if receiver is not None else fn)
     result = compiled(inner)
     cells = dict(zip(inner.__code__.co_freevars, inner.__closure__ or ()))
+    # Cells, not globals: adding the names to a copy of the globals would freeze
+    # the copy at this moment, and a helper or constant the module rebinds later
+    # would keep its old value here for the life of the process.
+    cells.update({OP: CellType(op), BIND: CellType(bind)})
     closure = tuple(cells[name] for name in result.code.co_freevars) or None
-    built = rewrap(chain, function_like(inner, result.code, closure, **{OP: op, BIND: bind}))
+    built = rewrap(chain, function_like(inner, result.code, closure))
     return (built.__get__(receiver) if receiver is not None else built), result
 
 
