@@ -157,9 +157,17 @@ class Config(BaseModel):
         path.write_text(yaml.safe_dump(self.model_dump()))
 
     def set_default_api_key(self, api_key: str) -> None:
-        """Set the NDIF API key and persist it to the user config file."""
+        """Set the NDIF API key and write it to the user config file.
+
+        Only the key is written. `save` would also write what the environment or
+        command line set for this run (``NDIF_HOST``, ``-v``).
+        """
         self.API.APIKEY = api_key
-        self.save()
+        path = _user_config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            yaml.safe_dump(_merge(_read_yaml(path), {"API": {"APIKEY": api_key}}))
+        )
 
 
 CONFIG = Config.load()
