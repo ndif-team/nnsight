@@ -448,6 +448,72 @@ class TestBatching:
                 dog = sd.unet.output[0].save()
         assert bool((dog != 0).any())
 
+    @pytest.mark.parametrize(
+        "grad_mode, guidance_scale, images",
+        [
+            (torch.no_grad, 7.5, 1),
+            (torch.no_grad, 7.5, 2),
+            (torch.no_grad, 1.0, 2),
+            (torch.inference_mode, 7.5, 1),
+        ],
+    )
+    def test_in_place_edit_matches_assignment(self, sd, grad_mode, guidance_scale, images):
+        # Guidance splits an invoke's rows in two, so they are served as a copy.
+        def run(edit):
+            with sd.generate(
+                guidance_scale=guidance_scale,
+                num_images_per_prompt=images,
+                seed=0,
+                **KWARGS,
+            ) as tracer:
+                with tracer.invoke("a cat"):
+                    pass
+                with tracer.invoke(["a dog", "a fox"]):
+                    edit(sd.unet.mid_block)
+                with tracer.invoke():
+                    whole = sd.unet.mid_block.output.clone().save()
+            return whole
+
+        def in_place(module):
+            module.output[:, :2] = 5
+
+        def assign(module):
+            edited = module.output.clone()
+            edited[:, :2] = 5
+            module.output = edited
+
+        with grad_mode():
+            unedited, edited, expected = run(lambda _: None), run(in_place), run(assign)
+        assert not torch.equal(edited, unedited)
+        assert torch.equal(edited, expected)
+
+    @torch.no_grad()
+    def test_in_place_edit_reaches_aliases_of_the_tensor(self, sd):
+        # A down block returns its last hidden state twice: on its own, and among
+        # the residuals the up blocks take. An edit of one is an edit of both.
+        block = sd.unet.down_blocks[-1]
+        with sd.generate(**KWARGS) as tracer:
+            with tracer.invoke("a cat"):
+                block.output[0][:] = 5
+            with tracer.invoke("a dog"):
+                pass
+            with tracer.invoke():
+                hidden, residuals = block.output
+                hidden, residual = hidden.clone().save(), residuals[-1].clone().save()
+        # Rows are cat, dog under each half of guidance.
+        assert bool((hidden[::2] == 5).all()) and not bool((hidden[1::2] == 5).any())
+        assert torch.equal(hidden, residual)
+
+    @torch.no_grad()
+    def test_reading_a_tensor_that_cannot_be_written_to(self, sd):
+        # The timestep is expanded over the batch.
+        with sd.generate(**KWARGS) as tracer:
+            with tracer.invoke("a cat"):
+                steps = sd.unet.time_proj.input.save()
+            with tracer.invoke("a dog"):
+                pass
+        assert steps.shape == (2,)
+
     @torch.no_grad()
     def test_each_invoke_encodes_its_own_negative_prompt(self, sd):
         # The text encoder's second call encodes the negative prompts.

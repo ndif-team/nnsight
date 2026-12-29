@@ -104,6 +104,9 @@ class Batcher:
         # assemble() lays them over the combined call.
         self.extra_kwargs: dict = {}
         self.total = 0
+        # The tensors the last `narrow` served as a copy, for a layout whose rows no
+        # single view covers; the base layout serves only views.
+        self.copies: list[tuple[list[torch.Tensor], torch.Tensor]] = []
 
     def narrow(self, value: Any, group: BatchGroup) -> Any:
         """Slice every batched tensor in ``value`` down to ``group``'s rows.
@@ -139,6 +142,29 @@ class Batcher:
             view._nnsight_batch = True
             return view
         return tensor
+
+    @staticmethod
+    def write_back(copies: list[tuple[list[torch.Tensor], torch.Tensor]]) -> None:
+        """Carry in-place edits of served copies into the rows they were made from.
+
+        ``out[:] = 0`` on a view edits the tensor the model holds. On a copy it edits
+        only the copy, so the same edit is repeated on the model's tensor, in place:
+        whatever else aliases that tensor sees it, as with a view. Each entry of
+        ``copies`` is the views a copy concatenates, in order, and the copy.
+
+        An unedited copy is left alone rather than written back unchanged, since a
+        read may be of a tensor that cannot be written to (an expanded one).
+        """
+        for parts, copy in copies:
+            edits = copy.split([len(part) for part in parts])
+            # The version counter answers without a sync; an inference tensor has none.
+            if copy.is_inference():
+                edited = not all(map(torch.equal, parts, edits))
+            else:
+                edited = copy._version > 0
+            if edited:
+                for part, edit in zip(parts, edits):
+                    part.copy_(edit)
 
     def widen(self, full: Any, group: BatchGroup, edited: Any) -> Any:
         """Splice ``edited`` (a block's rows) back into ``full`` (the whole batch).

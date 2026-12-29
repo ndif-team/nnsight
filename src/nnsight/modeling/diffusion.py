@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
-from ..intervention.batching import Batcher
+from ..intervention.batching import Batcher, BatchGroup
 from ..intervention.envoy import traceable
 from .huggingface import HuggingFaceModel
 from .mixins.meta import MetaDevice
@@ -98,6 +98,10 @@ class DiffusionBatcher(Batcher):
         self.images = kwargs.get("num_images_per_prompt", 1)
         return args, kwargs
 
+    def narrow(self, value: Any, group: BatchGroup) -> Any:
+        self.copies = []
+        return super().narrow(value, group)
+
     def _narrow_tensor(self, tensor: torch.Tensor, group: list) -> torch.Tensor:
         images = self.images
         start, size = group
@@ -110,7 +114,10 @@ class DiffusionBatcher(Batcher):
         if rows == total * 2:  # + classifier-free guidance (uncond|cond)
             uncond = tensor.narrow(0, start, size)
             cond = tensor.narrow(0, start + total, size)
-            return torch.cat([uncond, cond], dim=0)
+            # The halves are apart in memory, so no view holds both.
+            rows = torch.cat([uncond, cond], dim=0)
+            self.copies.append(([uncond, cond], rows))
+            return rows
         return tensor
 
     def _widen_tensor(
