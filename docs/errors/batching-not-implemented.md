@@ -15,7 +15,7 @@ NotImplementedError: NNsight does not support batching multiple invokes
 ```
 
 The class name is whatever model you used. `TransformersModel` batches ordinary
-text inputs; it raises its own messages only for un-batchable multimodal inputs:
+text and image-text inputs; it raises its own messages only for inputs it cannot batch:
 
 ```
 NotImplementedError: Batching multimodal generate inputs isn't supported; pass a single text/images payload.

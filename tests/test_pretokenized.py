@@ -459,17 +459,16 @@ def test_id_forms_count_and_split_into_the_same_rows(model, ids):
 
 
 @torch.no_grad()
-def test_a_tensor_outside_the_table_passes_the_input_through_in_every_form(causal):
-    # Not known to be per-row, so the input is handed over whole — whichever
-    # way it was written — and such invokes do not batch.
+def test_a_tensor_outside_the_table_reaches_the_model_in_every_form(causal):
     ids, extra = torch.tensor([[2, 5, 6]]), torch.arange(3)
-    for args, kwargs in (((ids,), {}), ((), {"input_ids": ids}), (({"input_ids": ids},), {})):
-        data = args[0] if args else None
-        rows, _ = processing.preprocess_invoke(causal, data, {**kwargs, "cache_position": extra})
-        assert rows is None
-    # Ids written as lists still reach the model as the tensors it takes.
     expected = causal._module(input_ids=ids, cache_position=extra).logits
-    for args, kwargs in ((([2, 5, 6],), {}), (({"input_ids": [[2, 5, 6]]},), {})):
+    for args, kwargs in (
+        ((ids,), {}),
+        ((), {"input_ids": ids}),
+        (({"input_ids": ids},), {}),
+        (([2, 5, 6],), {}),
+        (({"input_ids": [[2, 5, 6]]},), {}),
+    ):
         with causal.trace(*args, **kwargs, cache_position=extra):
             logits = nnsight.save(causal.output.logits)
         torch.testing.assert_close(logits, expected)

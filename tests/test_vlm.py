@@ -231,18 +231,14 @@ class TestScan:
 
 
 class TestInputRouting:
-    """A multimodal encoding must pass straight to the model, not be re-tokenized
-    and left-pad batched as if it were plain text (which corrupts image tokens)."""
+    """A multimodal encoding reaches the model with every field as it was built,
+    not re-tokenized as if it were plain text (which corrupts image tokens)."""
 
-    def test_multimodal_encoding_passes_through_whole(self, llava):
+    def test_multimodal_encoding_reaches_the_model_unchanged(self, llava):
         enc = _encoding(llava)
-        assert "pixel_values" in enc
-        # A multimodal encoding is passed to the model as-is (every field), rather
-        # than re-batched as text — which would drop pixel_values / corrupt ids.
-        rows, (args, kwargs) = processing.preprocess_invoke(llava, None, dict(enc))
-        assert rows is None and args == ()
-        assert set(kwargs) == set(enc)
-        assert kwargs["pixel_values"] is enc["pixel_values"]
+        args, kwargs = processing.batch_forward(llava, [((), dict(enc))])
+        assert args == () and set(kwargs) == set(enc)
+        assert all(torch.equal(kwargs[key], enc[key]) for key in enc)
 
     def test_text_only_encoding_is_split_into_rows(self, llava):
         text_only = {
@@ -418,3 +414,60 @@ class TestProcessorInputs:
             logits = llava.output.logits.save()
 
         assert logits.shape[0] == 1
+
+
+INKLING = "hf-internal-testing/tiny-inkling2-mini"
+
+
+@pytest.fixture(scope="module", params=[REPO, INKLING], ids=["per-row", "flattened"])
+def layout(request):
+    """Llava's ``pixel_values`` holds an entry per image, Inkling 2 Mini's the
+    patches of every image on one axis. In float32, where a row's output does
+    not change with the batch around it."""
+    if request.param == INKLING:
+        pytest.importorskip("transformers", minversion="5.24")
+    return TransformersModel(
+        request.param, task=TASK, dispatch=True, dtype=torch.float32
+    )
+
+
+class TestBatchedImageInvokes:
+    @torch.no_grad()
+    def test_each_invoke_matches_its_own_trace(self, layout):
+        blue = Image.new("RGB", (64, 64), (10, 20, 200))
+        content = [{"type": "image"}] * 2 + [{"type": "text", "text": "Compare these"}]
+        two_images = layout.processor.apply_chat_template(
+            [{"role": "user", "content": content}], add_generation_prompt=True
+        )
+        prompt = _prompt(layout)
+        invokes = [
+            ((_encoding(layout),), {}),
+            ((two_images,), {"images": [_image(), blue]}),
+            (("just text",), {}),
+            (([prompt, prompt],), {"images": [[blue], [_image()]]}),
+        ]
+
+        alone = []
+        for args, kwargs in invokes:
+            with layout.trace(*args, **kwargs):
+                logits = layout.output.logits.save()
+            alone.append(logits)
+        with layout.trace() as tracer:
+            batched = list().save()
+            for args, kwargs in invokes:
+                with tracer.invoke(*args, **kwargs):
+                    batched.append(layout.output.logits)
+
+        assert [len(rows) for rows in batched] == [1, 1, 1, 2]
+        for one, rows in zip(alone, batched):
+            # Padded on the left, so an invoke's own tokens are its rows' last.
+            assert torch.allclose(rows[:, -one.shape[1] :], one, atol=1e-4)
+
+    @pytest.mark.parametrize(
+        "key, shapes",
+        [("pixel_values", [(1, 3, 8, 8), (1, 3, 4, 4)]), ("bbox", [(2, 3, 4), (1, 5, 4)])],
+        ids=["an-image-is-not-padded", "nor-a-tensor-of-several-rows"],
+    )
+    def test_tensors_of_different_shapes_are_refused_by_name(self, llava, key, shapes):
+        with pytest.raises(ValueError, match=f"Can't batch `{key}`"):
+            processing.concat(llava, key, [torch.zeros(shape) for shape in shapes])

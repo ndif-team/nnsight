@@ -209,7 +209,7 @@ other invokes pass:
 |---|---|
 | `input_ids`, `decoder_input_ids` | the pad token |
 | `inputs_embeds`, `decoder_inputs_embeds` | zeros |
-| `attention_mask`, `decoder_attention_mask`, `global_attention_mask`, `token_type_ids`, `position_ids`, `decoder_position_ids` | 0 |
+| `attention_mask`, `decoder_attention_mask`, `global_attention_mask`, `token_type_ids`, `mm_token_type_ids`, `position_ids`, `decoder_position_ids` | 0 |
 | `special_tokens_mask` | 1 |
 | `labels` | -100, which the loss ignores |
 | `start_positions`, `end_positions`, `next_sentence_label` | one per row, no padding |
@@ -235,11 +235,28 @@ other invokes pass:
 
 Other keywords are forward arguments, passed on as they are.
 
-**Opaque inputs don't batch.** A *tensor* outside the table (`pixel_values`,
-`input_features`, `cache_position`, ...) or a raw float feature tensor is not
-known to be per-row, so the input is handed to the model whole and must be a
-lone invoke; a second invoke raises `NotImplementedError: Can't batch these
-inputs; pass text or token ids.` (`processing.py`, `preprocess_invoke`).
+**Images follow their rows.** A *tensor* outside the table (`pixel_values`,
+`image_grid_thw`, ...) is the invoke's images in its processor's layout, so
+the invokes' tensors are concatenated along the first axis in row order, and
+an invoke without one adds none.
+
+- Image tensors whose other axes differ (a processor that pads its images to
+  the batch) raise `ValueError: Can't batch `pixel_values`: ...`; run the
+  processor once over those inputs and pass its encoding in one invoke.
+- A tensor with an entry per row or per token rather than per image
+  (LayoutLM's `bbox`, Llama 3.2 Vision's `cross_attention_mask`) has to be in
+  every invoke of the batch: an invoke without it shifts the others' rows.
+- Inside the vision tower an activation has an entry per image or per patch,
+  while an invoke is narrowed by row wherever the first axis is as long as the
+  batch. An invoke reads its own image there only when the layout has an entry
+  per image and every row has exactly one; index those activations yourself
+  otherwise.
+
+**An input without `input_ids` doesn't batch.** Nothing counts its rows (a raw
+float feature tensor, an encoding of `pixel_values` alone), so it is handed to
+the model whole and must be a lone invoke; a second invoke raises
+`NotImplementedError: Can't batch these inputs; pass text or token ids.`
+(`processing.py`, `preprocess_invoke`).
 
 Chat messages are detected and templated automatically (as `Pipeline.__call__` would):
 
@@ -313,7 +330,7 @@ with model.trace(enc):
     logits = model.output.logits.save()
 ```
 
-**Only processor-built ids carry that span.** The same text through `model.tokenizer` alone leaves the placeholder as a single token, and pairing those ids with processor-built `pixel_values` raises `ValueError: Image features and image tokens do not match, tokens: 1, features: ...`. Passing the processor's encoding whole is equivalent to passing the prompt and `images=`. Either way the input is opaque and must be a lone invoke (see [Input forms](#input-forms)).
+**Only processor-built ids carry that span.** The same text through `model.tokenizer` alone leaves the placeholder as a single token, and pairing those ids with processor-built `pixel_values` raises `ValueError: Image features and image tokens do not match, tokens: 1, features: ...`. Passing the processor's encoding whole is equivalent to passing the prompt and `images=`. Either form batches with other invokes, images or not (see [Input forms](#input-forms)).
 
 ## Generation internals: `generator` / streamer
 
