@@ -187,6 +187,69 @@ class Remotable(Meta):
             backend = self._remote_backend(remote, blocking, job_id, verbose)
         return super().session(backend=backend, tracer_cls=tracer_cls)
 
+    def run_program(
+        self,
+        prog: Any,
+        *inputs: Any,
+        bindings: dict[str, Any] | list[dict[str, Any]] | None = None,
+        params: dict[str, Any] | None = None,
+        max_new_tokens: int = 0,
+        fallback: Any = "raise",
+        remote: bool | str = False,
+        blocking: bool = True,
+        job_id: str | None = None,
+        verbose: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        """Run a program here, in a local server simulation, or on NDIF.
+
+        Everything [`Envoy.run_program`][nnsight.intervention.envoy.Envoy.run_program]
+        takes, plus where it runs. No pickle is involved on any route: the request
+        is the program's IR, its inputs and bindings, and any uploaded module as IR
+        plus raw weight bytes.
+
+        Examples:
+            >>> out = model.run_program(lens, "Hello", params={"layer": 6}, remote="local")
+            >>> out = model.run_program(lens, "Hello", params={"layer": 6}, remote=True)
+
+        Args:
+            remote: ``False`` runs here. ``"local"`` encodes the wire payload, hides
+                your local modules as a server would not have them, and runs the
+                server entry point in-process. ``True`` sends it to the configured
+                NDIF host, and a URL string to that host.
+            blocking: With ``remote=True``, ``False`` submits the job and returns
+                the [`RemoteBackend`][nnsight.intervention.backends.remote.RemoteBackend];
+                call its ``poll()`` until it returns the outputs.
+            job_id: Poll an existing job instead of submitting.
+            verbose: Print payload and result sizes.
+
+        Returns:
+            One ``ProgramOutput``, a list of
+            them, or the backend of a non-blocking job.
+        """
+        from ...program.client import make_result_decoder, run_program  # lazy: only programs need the client
+
+        backend = None
+        if remote and remote != "local":
+            backend = self._remote_backend(remote, blocking, job_id, verbose)
+            # Set before any poll, so a program job's result is decoded as a frame, never unpickled.
+            backend.result_decoder = make_result_decoder(backend.compress)
+            if job_id is not None:
+                return backend.poll()
+        return run_program(
+            self,
+            prog,
+            inputs,
+            bindings=bindings,
+            named=kwargs,
+            params=params,
+            max_new_tokens=max_new_tokens,
+            fallback=fallback,
+            remote=remote,
+            backend=backend,
+            verbose=verbose,
+        )
+
     def _remote_backend(
         self, remote: bool | str, blocking: bool, job_id: str | None, verbose: bool
     ) -> Backend:

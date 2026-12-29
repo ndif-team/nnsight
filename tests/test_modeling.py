@@ -871,6 +871,7 @@ class TestSchema:
             "model_key": "m",
             "session_id": "s",
             "compress": False,
+            "format": "pickle",
             "env": {},
         }
 

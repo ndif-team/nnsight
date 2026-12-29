@@ -24,7 +24,7 @@ import json
 import sys
 import time
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
-from typing import TYPE_CHECKING, Any, AsyncIterator, Optional, Union
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Optional, Union
 
 from ...ndif import resolve_host
 from ...schema.config import CONFIG
@@ -98,6 +98,10 @@ class RemoteBackend(Backend):
         self.job_id = job_id
         self.status: Optional[Status] = None
         self.meta: Optional[dict] = None
+        # Decodes a result that is not a pickled trace (a program's msgpack frame).
+        # The caller that builds such a request sets it, so this module needs no
+        # import of the package above it; `None` loads the pickle a trace returns.
+        self.result_decoder: Optional[Callable[[bytes], Any]] = None
         # The per-call host (`remote="http://host:port"`) or the configured one, in
         # the spelling `nnsight.ndif` keys its per-host caches on.
         self.host = resolve_host(host)
@@ -159,16 +163,20 @@ class RemoteBackend(Backend):
         if tracer is not None and tracer.info is not None and tracer.info.frame is not None:
             push(tracer.info.frame, result)
 
-    @staticmethod
-    def parse(message: Union[str, bytes]) -> ResponseModel:
+    def parse(self, message: Union[str, bytes]) -> ResponseModel:
         """Build a [`ResponseModel`][nnsight.schema.response.ResponseModel] from one websocket frame.
 
         A status update arrives as JSON in a text frame. A COMPLETED response
-        may instead arrive as a binary frame — ``torch.save`` bytes whose
-        ``data`` is the result blob itself, sent when the server hands the
-        result back on the socket rather than staging it for download.
+        for a pickled trace may instead arrive as a binary frame — ``torch.save``
+        bytes whose ``data`` is the result blob itself, sent when the server
+        hands the result back on the socket rather than staging it for download.
+        A request carrying a custom ``result_decoder`` (a program, which never
+        unpickles) refuses binary frames so a remote host cannot force a pickle
+        load on the client.
         """
         if isinstance(message, (bytes, bytearray)):
+            if self.result_decoder is not None:
+                raise RemoteError("Refusing binary pickled response frame for a non-pickle request")
             return ResponseModel.unpickle(bytes(message))
         return ResponseModel.model_validate_json(message)
 
@@ -259,6 +267,12 @@ class RemoteBackend(Backend):
         import torch
 
         self._log(f"result: {len(content):,} bytes")
+        # A program's result is a msgpack frame, never a pickle: its decoder inflates
+        # with a size cap and refuses anything else rather than unpickling bytes the
+        # server chose.
+        if self.result_decoder is not None:
+            return self.result_decoder(content)
+
         if self.compress:
             import zstandard as zstd
 
@@ -338,9 +352,19 @@ class RemoteBackend(Backend):
         each status response to the object store for [`poll`][nnsight.intervention.backends.remote.RemoteBackend.poll] to read. Returns
         None — call [`poll`][nnsight.intervention.backends.remote.RemoteBackend.poll] (or the backend again) to fetch the result.
         """
+        # Cleared before serializing, so nothing reads the previous job's meta meanwhile.
         self.meta = None
-        request = self._envelope()
-        blob = self._serialize(tracer)
+        return self.submit_bytes(self._envelope(), self._serialize(tracer))
+
+    def submit_bytes(self, request: RequestModel, blob: bytes) -> None:
+        """Submit an already-serialized payload without a websocket; store the job id.
+
+        The tail of [`submit`][nnsight.intervention.backends.remote.RemoteBackend.submit],
+        for a caller that builds its own payload (a program, whose ``request.format``
+        is ``"program_ir"`` and which sets ``result_decoder``).
+        [`poll`][nnsight.intervention.backends.remote.RemoteBackend.poll] fetches the result.
+        """
+        self.meta = None
         response = self._post(request, blob)
         self.job_id = response.id
         self.status = response.status
@@ -372,9 +396,16 @@ class RemoteBackend(Backend):
         return self.handle(response)
 
     def request(self, request: RequestModel, tracer: Tracer) -> Optional[RESULT]:
-        import websocket  # lazy: only needed for actual remote calls
+        return self.request_bytes(request, self._serialize(tracer))
 
-        blob = self._serialize(tracer)
+    def request_bytes(self, request: RequestModel, blob: bytes) -> Optional[RESULT]:
+        """Run an already-serialized payload as a blocking job and return its result.
+
+        Subscribes to ``/subscribe``, posts ``blob``, and streams status updates
+        until COMPLETED, as a blocking trace does; a program's caller builds
+        ``blob`` itself and nothing is pushed into a frame.
+        """
+        import websocket  # lazy: only needed for actual remote calls
 
         # Subscribe before sending so no update is missed; the server assigns
         # the session id and sends it as the first message.

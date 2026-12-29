@@ -70,6 +70,9 @@ from .source import Source, install_source
 from .tracer import InterleavingTracer
 from .util import first_input, replace_first_input
 
+if TYPE_CHECKING:
+    from ..program.dsl import ModelSchema
+
 
 def traceable(method: Callable) -> Callable:
     """Make an Envoy method usable as a trace context.
@@ -167,6 +170,11 @@ class Envoy:
         # *this* envoy to the real path it resolved from (used by `__repr__`).
         self._rename = rename
         self._aliases: dict[str, str] = {}
+
+        # Programs (see `run_program`): the schema, keyed by the module and alias
+        # count it was built from, and each compiled (program, params) -> (schema, IR).
+        self._program_schema: tuple | None = None
+        self._programs: dict = {}
 
         # Optional map choosing a custom Envoy subclass per child module (by module
         # type or path suffix); inherited by children so it applies all the way
@@ -325,6 +333,8 @@ class Envoy:
         # the same payload re-links its children here, which also covers a child
         # whose parent was rebuilt first; the payload's top envoy has none.
         self.__dict__.setdefault("_parent", None)
+        self.__dict__.setdefault("_program_schema", None)
+        self.__dict__.setdefault("_programs", {})
         for child in self._children:
             child._parent = weakref.ref(self)
 
@@ -334,6 +344,10 @@ class Envoy:
         # them from its own model (Module:<path>) and interleaver (Interleaver).
         state = self.__dict__.copy()
         state.pop("_parent", None)
+        # Program caches are local: they hold the user's program classes, which a
+        # server need not be able to import, and the server builds its own.
+        state.pop("_program_schema", None)
+        state.pop("_programs", None)
         state["interleaver"]._persistent_id = "Interleaver"
         state["_module"]._persistent_id = f"Module:{self.path}"
         return state
@@ -349,6 +363,7 @@ class Envoy:
         # with its edits, class and aliases.
         self.interleaver.envoys.pop(id(self._module), None)
         self._module = module
+        self._program_schema = None
         self.interleaver.envoys[id(module)] = self
         # instrument re-installs the controller and the source/skip gate on the new
         # module (its own forward; the previous module's controller doesn't carry
@@ -530,6 +545,99 @@ class Envoy:
         if tracer_cls is None:
             tracer_cls = Tracer
         return tracer_cls(backend=backend)
+
+    def schema(self) -> ModelSchema:
+        """Describe this model for programs: module paths, aliases, token-wise modules, sizes.
+
+        Built once per wrapped module, alias set, and parameter dtype and device (see
+        ``build_schema``); a re-dispatch, a new
+        alias or a cast builds it again.
+
+        Examples:
+            >>> schema = model.schema()
+            >>> "transformer.h.0" in schema.module_paths
+            True
+
+        Returns:
+            The ``ModelSchema`` programs are traced
+            and verified against.
+        """
+        # (cycle) program/ sits above intervention/ and imports it; this entry point reaches up.
+        from ..program.dsl import _FORWARD_LOCK, build_schema
+
+        # A cast (`model.to(torch.bfloat16)`), move, or in-place PEFT adapter swap (even
+        # between two adapters of different LoRA ranks sharing the same submodule names)
+        # keeps the root module's id, so include each submodule's own parameter shapes,
+        # dtypes and devices. Read under the lock: a schema probe in another thread holds
+        # meta tensors in the parameters' place while it runs.
+        with _FORWARD_LOCK:
+            tree = tuple(
+                (
+                    name,
+                    type(sub),
+                    tuple((tuple(p.shape), p.dtype, p.device) for p in sub.parameters(recurse=False)),
+                )
+                for name, sub in self._module.named_modules()
+            )
+            key = (id(self._module), getattr(self, "peft", None), tree, len(self._aliases))
+            if self._program_schema is None or self._program_schema[0] != key:
+                self._program_schema = (key, build_schema(self))
+            return self._program_schema[1]
+
+    def run_program(
+        self,
+        prog: Any,
+        *inputs: Any,
+        bindings: dict[str, Any] | list[dict[str, Any]] | None = None,
+        params: dict[str, Any] | None = None,
+        max_new_tokens: int = 0,
+        fallback: str | Callable[..., Any] = "raise",
+        **kwargs: Any,
+    ) -> Any:
+        """Run a traced, verified program (see `nnsight.program.dsl`) on this model.
+
+        A program is the restricted, declarative form of a trace: it is traced once
+        into IR, checked by the verifier, and run by an interpreter, so it can run
+        where your Python cannot (a shared server) and never ships as a pickle.
+
+        Examples:
+            >>> @step_program
+            ... def lens(model, *, layer: int = 0):
+            ...     h = model.transformer.h[layer].output
+            ...     save("logits", model.lm_head(model.transformer.ln_f(h))[-1])
+            >>> out = model.run_program(lens, "The Eiffel Tower is in", params={"layer": 6})
+            >>> out.saves["logits"][0].shape
+            torch.Size([50257])
+
+        Args:
+            prog: A ``@program`` class or ``@step_program``-style function, bound
+                (``Steer(layer=3)``) or not.
+            *inputs: One prompt (the result is one ``ProgramOutput``), or several
+                prompts / a list of them (one output per prompt). Token-id lists and
+                ``[B, T]`` id tensors / encodings work too.
+            bindings: Values the program's bindings declare: one dict for every
+                prompt, or one dict per prompt. A module binding is a submodule of
+                this model (called in place) or any ``torch.nn.Module`` (traced and
+                run as IR).
+            params: Compile-time kwargs of the program (``layer=3``).
+            max_new_tokens: Greedy decode steps after the prompt; each runs the
+                program's decode phase.
+            fallback: What to do when the program cannot be traced: ``"raise"``
+                (the ``TraceFallbackError``), ``"trace"``
+                (the same, pointing at ``model.trace``), or a callable run with the
+                inputs instead.
+            **kwargs: More bindings, by name, shared by every prompt.
+
+        Returns:
+            A ``ProgramOutput`` for one prompt,
+            else a list of them.
+        """
+        # (cycle) program/ sits above intervention/ and imports it; this entry point reaches up.
+        from ..program.client import run_program
+
+        return run_program(
+            self, prog, inputs, bindings=bindings, named=kwargs, params=params, max_new_tokens=max_new_tokens, fallback=fallback
+        )
 
     def _shallow_copy(self) -> Envoy:
         # A twin sharing this envoy's module/interleaver/children but with its own

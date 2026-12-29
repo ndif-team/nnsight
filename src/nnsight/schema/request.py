@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel
 
@@ -30,6 +30,9 @@ class RequestModel(BaseModel):
     # _remoteable_get_env(); the server passes it to _remoteable_set_env(). Empty
     # by default, so a model with no env — and an older server — is unaffected.
     env: dict[str, Any] = {}
+    # What the payload is: a pickled trace ("pickle"), or a program's msgpack
+    # frame ("program_ir"), which the server decodes without unpickling anything.
+    format: Literal["pickle", "program_ir"] = "pickle"
 
     def metadata(self) -> str:
         return self.model_dump_json()
