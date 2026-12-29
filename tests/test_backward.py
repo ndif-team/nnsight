@@ -171,3 +171,111 @@ class TestBareBackward:
         t = torch.tensor([2.0], requires_grad=True)
         (t * 3).sum().backward()
         assert torch.equal(t.grad, torch.tensor([3.0]))
+
+
+class _BatchEnvoy(Envoy):
+    """An Envoy that stacks each invoke's tensor input into one batch."""
+
+    def _batch_size(self, *inputs, **kwargs):
+        return inputs[0].shape[0] if inputs else 0
+
+    def _batch(self, invokes, fn):
+        return (torch.cat([inputs[0] for inputs, _ in invokes]),), {}
+
+
+class PatchEmbedding(nn.Module):
+    """A ViT's patches: the gradient reaches `first` transposed."""
+
+    shape = (3, 8, 8)
+
+    def __init__(self):
+        super().__init__()
+        self.first = nn.Conv2d(3, 6, kernel_size=2, stride=2)
+        self.last = nn.Linear(6, 3)
+
+    def forward(self, x):
+        return self.last(self.first(x).flatten(2).transpose(1, 2))
+
+
+class Summed(nn.Module):
+    """The gradient reaches `first` expanded over the summed dimension."""
+
+    shape = (5, 4)
+
+    def __init__(self):
+        super().__init__()
+        self.first = nn.Linear(4, 6)
+
+    def forward(self, x):
+        return self.first(x).sum(-1)
+
+
+class ExtraRows(nn.Module):
+    """The gradient reaches `first` as the end of a larger one."""
+
+    shape = (5, 4)
+
+    def __init__(self):
+        super().__init__()
+        self.first = nn.Linear(4, 6)
+        self.last = nn.Linear(6, 3)
+
+    def forward(self, x):
+        rows = self.first(x)
+        return self.last(torch.cat([torch.ones_like(rows), rows]))[len(rows) :]
+
+
+class TestBatchedGradientLayout:
+    """An invoke's gradient is right whatever memory layout autograd gives it."""
+
+    @pytest.fixture(params=[PatchEmbedding, Summed, ExtraRows])
+    def model(self, request):
+        torch.manual_seed(0)
+        return request.param()
+
+    @staticmethod
+    def solo(model, x, scale=1):
+        """Plain autograd: the gradient at `first`, and at its weight with that scaled."""
+        a = model.first(x)
+        a.register_hook(lambda grad: grad * scale)
+        model.zero_grad()
+        seen = []
+        a.register_hook(lambda grad: seen.append(grad / scale))
+        handle = model.first.register_forward_hook(lambda *_: a)
+        model(x).square().sum().backward()
+        handle.remove()
+        return seen[0], model.first.weight.grad.clone()
+
+    @pytest.mark.parametrize("target", [0, 1])
+    def test_read(self, model, target):
+        xs = [torch.randn(2, *model.shape), torch.randn(1, *model.shape)]
+        expected, _ = self.solo(model, xs[target])
+
+        envoy = _BatchEnvoy(model)
+        captured = {}
+        with envoy.trace() as tracer:
+            for index, x in enumerate(xs):
+                with tracer.invoke(x):
+                    if index == target:
+                        a = envoy.first.output
+                        with envoy.output.square().sum().backward():
+                            captured["grad"] = nnsight.save(a.grad.clone())
+
+        assert torch.allclose(captured["grad"], expected, atol=1e-5)
+
+    @pytest.mark.parametrize("target", [0, 1])
+    def test_edit(self, model, target):
+        xs = [torch.randn(2, *model.shape), torch.randn(1, *model.shape)]
+        _, expected = self.solo(model, xs[target], scale=3)
+
+        model.zero_grad()
+        envoy = _BatchEnvoy(model)
+        with envoy.trace() as tracer:
+            for index, x in enumerate(xs):
+                with tracer.invoke(x):
+                    if index == target:
+                        a = envoy.first.output
+                        with envoy.output.square().sum().backward():
+                            a.grad = a.grad * 3
+
+        assert torch.allclose(model.first.weight.grad, expected, rtol=1e-4, atol=1e-5)
