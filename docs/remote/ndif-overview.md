@@ -62,7 +62,7 @@ meta["max_mem_by_gpu"]      # {'0': 2147483648}
 |---|---|
 | `runtime` | Wall-clock seconds the block ran on the server. |
 | `max_mem_by_gpu` | Peak bytes the block drove *on top of the resident weights*, per card — not the card's total usage. |
-| `max_mem_pct_by_gpu` | `max_mem_by_gpu` against the headroom the job had (its share of the card, less the weights), as a percentage. 100 means it filled everything left for it. |
+| `max_mem_pct_by_gpu` | Peak bytes the allocator reserved on top of the weights, against the headroom the job had (its share of the card, less the weights), as a percentage. Reserved bytes are what the server caps, so this can exceed what `max_mem_by_gpu` alone would give. 100 means it filled everything left for it. |
 | `max_memory_usage` | `max_mem_by_gpu` on the worst-pressured card. |
 | `alloc_shortfall_by_gpu` | Only on an out-of-memory failure; see below. |
 
@@ -80,7 +80,7 @@ except RemoteError:
     print(tracer.backend.meta.get("alloc_shortfall_by_gpu"))   # {'0': 1310000000}
 ```
 
-`alloc_shortfall_by_gpu` gives, per card that ran out, the part of the refused allocation that would not fit — how much you need to free, which neither the allocation size nor the traceback tells you. On a sharded model, *which* card is itself the finding. It is approximate, and `None` when the server could not tell which card refused. Non-blocking `poll()` and `AsyncRemoteBackend` record `meta` the same way, on the backend you hold.
+`alloc_shortfall_by_gpu` gives, per card that ran out, the part of the refused allocation that would not fit — how much you need to free, which neither the allocation size nor the traceback tells you. On a sharded model, *which* card is itself the finding. It is `None` when the server could not measure it. Non-blocking `poll()` and `AsyncRemoteBackend` record `meta` the same way, on the backend you hold.
 
 ## Dry-run the remote path with remote="local"
 
