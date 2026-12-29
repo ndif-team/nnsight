@@ -263,6 +263,22 @@ call input **without running the model**, returning `(mediators, args, kwargs)`.
 Sync collects inside `NNsightLLMEngine.step()`; async has no `step()` and collects
 per request in the stream.
 
+## Traces from other threads
+
+On an async engine, `VLLM.trace` installs the streaming backend only on the engine's own loop
+(`VLLM._threaded`, `vllm.py`, which reads the loop off the engine's output-handler task). From any
+other thread `VLLMTracer.execute` (`tracer.py`) builds the workers under `interleaver.building`,
+a lock, because the threads share the one interleaver while a trace builds; serializes them onto
+the requests; and waits on the engine's loop for `VLLM._generate_async`, which collects as the
+sync path does. Nothing is shared while the engine runs. The wait (`VLLM._wait`) is in short
+steps so an exception raised into the thread lands, and it cancels the coroutine, which aborts the
+requests and frees their workers.
+
+This is also how a received trace runs: a model unpickled from a client has that client's state,
+and its engine is a persistent reference (`"Engine"` in `_remoteable_persistent_objects`, `_Engine`
+in `__getstate__`), so it resolves to the engine of the process that reads it, or to `None` in a
+worker.
+
 ## Registered blocks — the `registration.py` module
 
 `model.edit()` is the persistent counterpart of the per-request transport
