@@ -1046,6 +1046,70 @@ class TestCache:
         outputs = cache["model.block"].output  # list, one per visit
         assert len(outputs) == 5
 
+    def test_string_lookup_preserves_envoy_for_chained_navigation(self):
+        class Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj = nn.Linear(4, 4, bias=False)
+                nn.init.eye_(self.proj.weight)
+                self.proj.weight.data *= 2.0
+
+            def forward(self, x):
+                return self.proj(x)
+
+        class Net(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.block = Block()
+                self.proj = nn.Linear(4, 4, bias=False)
+                nn.init.eye_(self.proj.weight)
+                self.proj.weight.data *= 5.0
+                self.layers = nn.Sequential(
+                    nn.Linear(4, 4, bias=False),
+                    nn.Linear(4, 4, bias=False),
+                )
+
+            def forward(self, x):
+                return self.layers(self.proj(self.block(x)))
+
+        net = Envoy(Net())
+        x = torch.ones(1, 4)
+        with net.trace(x) as tracer:
+            cache = tracer.cache()
+
+        assert torch.equal(cache["model.block"].proj.output, cache.block.proj.output)
+        assert not torch.equal(cache["model.block"].proj.output, cache.proj.output)
+        assert torch.equal(cache["model.layers"][0].output, cache.layers[0].output)
+        assert torch.equal(cache["model.layers"][1].output, cache.layers[1].output)
+
+        # A dotted string that is not a recorded path starts from the view.
+        assert torch.equal(cache.model["layers.0"].output, cache.layers[0].output)
+        with pytest.raises(AttributeError):
+            cache.block["layers.0"]
+
+    def test_string_lookup_navigates_when_a_child_is_traced(self):
+        net = Envoy(nn.Sequential(nn.Sequential(nn.Linear(4, 4), nn.ReLU())))
+        with net[0].trace(torch.ones(1, 4)) as tracer:
+            cache = tracer.cache()
+        assert torch.equal(cache["model.0"][0].output, cache["model.0.0"].output)
+
+    def test_deserialized_cache_root_and_missing_key_lookup(self, envoy, x):
+        import pickle
+
+        with envoy.trace(x) as tracer:
+            cache = tracer.cache()
+
+        loaded = pickle.loads(pickle.dumps(cache))
+        assert "model" in loaded
+        assert torch.equal(loaded["model"].output, cache["model"].output)
+        assert "model.l1" in loaded
+        assert torch.equal(loaded["model.l1"].output, cache["model.l1"].output)
+        assert "model.missing" not in loaded
+        with pytest.raises(KeyError, match="was not cached"):
+            _ = loaded["model.missing"]
+        with pytest.raises(AttributeError, match="without an attached module envoy"):
+            _ = loaded["model.l1"].missing
+
 
 class OutputBlock(nn.Module):
     """A block with a submodule literally named `output` (BERT-style)."""
@@ -1140,6 +1204,26 @@ class TestOverloadedMount:
             collide.block.output = torch.zeros(2, 8)
             out = collide.output.save()
         assert (out == 0).all()
+
+    def test_a_cache_reads_the_submodule_by_its_own_name(self, collide):
+        with collide.trace(torch.randn(2, 8)) as tracer:
+            cache = tracer.cache()
+        want = cache.block.E_output.output
+        assert torch.equal(cache["model.block.output"].output, want)
+        assert torch.equal(cache["block.output"].output, want)
+        assert torch.equal(cache["model.block"]["output"].output, want)
+        assert "model.block.output.nope" not in cache
+
+    def test_a_cache_read_in_the_trace_asks_nothing_of_the_model(self):
+        # The path of a moved submodule spells its parent's served value, so
+        # resolving it by attribute would request that value from the run.
+        with pytest.warns(UserWarning, match="already serves"):
+            net = Envoy(nn.Sequential(OutputBlock(), nn.Linear(8, 8)))
+        with net.trace(torch.randn(2, 8)) as tracer:
+            cache = tracer.cache()
+            net[1].input  # block 0 is done
+            seen = cache["model.0.output"].output.save()
+        assert torch.equal(seen, cache["model.0.output"].output)
 
     def test_the_envoy_class_pickles(self, collide):
         # Why the submodule moves rather than the served value: overriding the
