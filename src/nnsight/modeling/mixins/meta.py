@@ -196,6 +196,11 @@ class Meta(Loadable):
         """
         if self.dispatched:
             return
+        if id(self._module) not in self.interleaver.envoys:
+            raise RuntimeError(
+                "An edit copy of this model already loaded its weights. "
+                "Call model.dispatch() before model.edit()."
+            )
         model = self._load(*self.args, **self.kwargs)
         self._update(model)
         self.dispatched = True

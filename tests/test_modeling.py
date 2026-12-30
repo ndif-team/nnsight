@@ -241,6 +241,19 @@ class TestMeta:
         assert captured["out"].device.type == "cpu"
         assert torch.isfinite(captured["out"]).all()
 
+    def test_dispatch_after_edit_copy_raises(self):
+        with torch.random.fork_rng(devices=[]):
+            model = MetaModel("id", n_layers=1)
+            with model.edit() as (_, edited):
+                pass
+            edited.dispatch()
+            with pytest.raises(
+                RuntimeError,
+                match=r"^An edit copy of this model already loaded its weights\. "
+                r"Call model\.dispatch\(\) before model\.edit\(\)\.$",
+            ):
+                model.dispatch()
+
     def test_default_load_meta_not_implemented(self):
         with pytest.raises(NotImplementedError):
             Meta("id")
