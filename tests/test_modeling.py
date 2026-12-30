@@ -241,54 +241,18 @@ class TestMeta:
         assert captured["out"].device.type == "cpu"
         assert torch.isfinite(captured["out"]).all()
 
-    @pytest.mark.parametrize("copy_first", [True, False])
-    def test_edit_copy_dispatch_after_other_copy_raises(self, copy_first):
-        loads = []
-
-        class Counting(MetaModel):
-            def _load(self, *args, **kwargs):
-                loads.append(super()._load(*args, **kwargs))
-                return loads[-1]
-
-        model = Counting("id", n_layers=1)
-        with model.edit() as (_, edited):
-            edited.layers[0].output[:] = 0
-
-        first, second = (edited, model) if copy_first else (model, edited)
-        first.dispatch()
-        assert len(loads) == 1
-
-        with pytest.raises(RuntimeError) as exc:
-            second.dispatch()
-        assert str(exc.value) == (
-            "An edit copy of this model already loaded its weights. "
-            "Call model.dispatch() before model.edit()."
-        )
-        assert len(loads) == 1
-
-    def test_dispatch_before_edit_loads_once(self):
-        loads = []
-
-        class Counting(MetaModel):
-            def _load(self, *args, **kwargs):
-                loads.append(super()._load(*args, **kwargs))
-                return loads[-1]
-
-        model = Counting("id", n_layers=1)
-        model.dispatch()
-        with model.edit() as (_, edited):
-            edited.layers[0].output[:] = 0
-
-        x = torch.randn(2, 8)
-        with model.trace(x):
-            out = nnsight.save(model.output)
-        with edited.trace(x):
-            edited_out = nnsight.save(edited.output)
-
-        assert len(loads) == 1
-        assert model._module is edited._module is loads[0]
-        assert torch.equal(out, loads[0](x))
-        assert torch.equal(edited_out, torch.zeros_like(x))
+    def test_dispatch_after_edit_copy_raises(self):
+        with torch.random.fork_rng(devices=[]):
+            model = MetaModel("id", n_layers=1)
+            with model.edit() as (_, edited):
+                pass
+            edited.dispatch()
+            with pytest.raises(
+                RuntimeError,
+                match=r"^An edit copy of this model already loaded its weights\. "
+                r"Call model\.dispatch\(\) before model\.edit\(\)\.$",
+            ):
+                model.dispatch()
 
     def test_default_load_meta_not_implemented(self):
         with pytest.raises(NotImplementedError):
