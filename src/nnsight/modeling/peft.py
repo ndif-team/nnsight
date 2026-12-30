@@ -256,7 +256,6 @@ def swap(model, requested: Optional[str], autocast_adapter_dtype: bool = True) -
     if (requested, autocast_adapter_dtype) == (model.peft, model.autocast_adapter_dtype):
         return
 
-    before = model.__dict__.copy()
     if model.peft is not None:
         detach(model._module)
         # The module is the base checkpoint from here; keep `model.peft` honest
@@ -279,4 +278,3 @@ def swap(model, requested: Optional[str], autocast_adapter_dtype: bool = True) -
             model.peft = requested
     finally:
         model._update(model._module)
-        model._share_changes(before)
